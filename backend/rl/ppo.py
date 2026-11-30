@@ -30,7 +30,9 @@ from backend.control.classical_controller import CONTROLLER_TAG, SENSING_TAG
 from .env import OdonataResidualEnv, TASK_NAMES
 
 
-EncoderType = Literal["tcn", "gru"]
+EncoderType = Literal["tcn", "gru", "mlp"]
+BaseMode = Literal["residual", "pure_rl"]
+CriticMode = Literal["asymmetric", "symmetric"]
 
 
 class RunningMeanStd(nn.Module):
@@ -71,7 +73,7 @@ def _ortho_init(layer: nn.Module, gain: float = math.sqrt(2.0)) -> nn.Module:
 
 
 class AsymmetricResidualActorCritic(nn.Module):
-    """Compact TCN/GRU Deployable Actor (<40K params) + RMA Estimator + Privileged Critic."""
+    """Compact GRU/TCN/MLP Deployable Actor (~36-37K params) + RMA Estimator + Critic."""
 
     def __init__(
         self,
@@ -86,6 +88,8 @@ class AsymmetricResidualActorCritic(nn.Module):
         history_len: int = 20,
         est_dim: int = 8,
         encoder_type: EncoderType = "gru",
+        base_mode: BaseMode = "residual",
+        use_gate: bool = True,
     ) -> None:
         super().__init__()
         self.actor_obs_dim = actor_obs_dim
@@ -97,12 +101,17 @@ class AsymmetricResidualActorCritic(nn.Module):
         self.history_len = history_len if (history_len * frame_dim == actor_obs_dim) else max(1, actor_obs_dim // frame_dim)
         self.est_dim = est_dim
         self.encoder_type: EncoderType = encoder_type
+        self.base_mode: BaseMode = base_mode
+        self.use_gate: bool = bool(use_gate) and (base_mode == "residual") and (action_dim >= 9)
         self.latent_dim = 32
 
         self.actor_rms = RunningMeanStd(actor_obs_dim)
         self.critic_rms = RunningMeanStd(self.critic_obs_dim)
 
-        # Temporal History Encoder: lightweight 1-layer GRU or multi-scale dilated 1D-TCN
+        # Temporal / Single-Frame Encoder (parameter-matched ~36.2K-37.1K deployable Actor params)
+        self.gru: Optional[nn.GRU] = None
+        self.tcn: Optional[nn.Sequential] = None
+        self.mlp_enc: Optional[nn.Sequential] = None
         if encoder_type == "gru":
             self.gru = nn.GRU(input_size=frame_dim, hidden_size=64, num_layers=1, batch_first=True)
             for name, param in self.gru.named_parameters():
@@ -112,29 +121,41 @@ class AsymmetricResidualActorCritic(nn.Module):
                     nn.init.orthogonal_(param)
                 elif "bias" in name:
                     nn.init.constant_(param, 0.0)
-            self.tcn = None
             self.latent_proj = nn.Sequential(
                 _ortho_init(nn.Linear(64, self.latent_dim)),
                 nn.ELU(),
             )
-        else:
-            self.gru = None
+        elif encoder_type == "tcn":
+            ch = 48 if self.history_len >= 16 else 60
             layers: List[nn.Module] = [
-                _ortho_init(nn.Conv1d(frame_dim, 48, kernel_size=3, padding=1)),
+                _ortho_init(nn.Conv1d(frame_dim, ch, kernel_size=3, padding=1)),
                 nn.ELU(),
-                _ortho_init(nn.Conv1d(48, 48, kernel_size=3, dilation=2, padding=2)),
+                _ortho_init(nn.Conv1d(ch, ch, kernel_size=3, dilation=2, padding=2)),
                 nn.ELU(),
             ]
             if self.history_len >= 16:
                 layers.extend([
-                    _ortho_init(nn.Conv1d(48, 48, kernel_size=3, dilation=4, padding=4)),
+                    _ortho_init(nn.Conv1d(ch, ch, kernel_size=3, dilation=4, padding=4)),
                     nn.ELU(),
                 ])
             self.tcn = nn.Sequential(*layers)
             self.latent_proj = nn.Sequential(
-                _ortho_init(nn.Linear(96, self.latent_dim)),
+                _ortho_init(nn.Linear(2 * ch, self.latent_dim)),
                 nn.ELU(),
             )
+        elif encoder_type == "mlp":
+            self.mlp_enc = nn.Sequential(
+                _ortho_init(nn.Linear(frame_dim, 116)),
+                nn.ELU(),
+                _ortho_init(nn.Linear(116, 116)),
+                nn.ELU(),
+            )
+            self.latent_proj = nn.Sequential(
+                _ortho_init(nn.Linear(116, self.latent_dim)),
+                nn.ELU(),
+            )
+        else:
+            raise ValueError(f"Unsupported encoder_type '{encoder_type}'")
 
         # Auxiliary RMA Privileged Estimator Head (supervised on 8 identifiable physical targets)
         self.estimator_head = _ortho_init(nn.Linear(self.latent_dim, est_dim), gain=0.5)
@@ -147,17 +168,22 @@ class AsymmetricResidualActorCritic(nn.Module):
             nn.ELU(),
             _ortho_init(nn.Linear(64, action_dim), gain=0.01),
         )
-        # Initialize gate bias in active high-gradient region (g_base ~ 0.77, freely adaptable by PPO)
-        if action_dim >= 9:
-            with torch.no_grad():
-                last_lin = self.actor_head[-1]
-                assert isinstance(last_lin, nn.Linear)
+        with torch.no_grad():
+            last_lin = self.actor_head[-1]
+            assert isinstance(last_lin, nn.Linear)
+            if self.use_gate and action_dim >= 9:
+                # Initialize gate bias in active high-gradient region (g_base ~ 0.77, freely adaptable by PPO)
                 last_lin.bias[8] = -0.15
+            elif self.base_mode == "pure_rl":
+                # Center initial pure-RL output near hover flight trim (~11.7 Hz, ~135 deg) so early
+                # exploration is not handicapped by a zero-centered frequency mapping
+                last_lin.bias[0] = 0.42
+                last_lin.bias[1] = 0.50
 
-        # Moderate initial exploration std (~0.32 in normalized residual space)
+        # Moderate initial exploration std (~0.32 in normalized action space)
         self.log_std = nn.Parameter(torch.full((action_dim,), -1.14, dtype=torch.float32))
 
-        # Privileged Asymmetric Critic with LayerNorm (discarded at deployment)
+        # Critic with LayerNorm (discarded at deployment)
         self.critic_net = nn.Sequential(
             _ortho_init(nn.Linear(self.critic_obs_dim, critic_hidden)),
             nn.LayerNorm(critic_hidden),
@@ -169,8 +195,8 @@ class AsymmetricResidualActorCritic(nn.Module):
         )
 
     def count_actor_parameters(self) -> int:
-        """Count strictly deployable Actor parameters (temporal encoder + latent proj + policy head)."""
-        enc = self.gru if self.gru is not None else self.tcn
+        """Count strictly deployable Actor parameters (encoder + latent proj + policy head)."""
+        enc = self.gru if self.gru is not None else (self.tcn if self.tcn is not None else self.mlp_enc)
         assert enc is not None
         modules = (enc, self.latent_proj, self.actor_head)
         return sum(p.numel() for m in modules for p in m.parameters())
@@ -192,15 +218,23 @@ class AsymmetricResidualActorCritic(nn.Module):
         if self.gru is not None:
             _, h_n = self.gru(seq)                # (1, B, 64)
             z_hist = self.latent_proj(h_n[-1])    # (B, 32)
+        elif self.tcn is not None:
+            feat = self.tcn(seq.transpose(1, 2))  # (B, ch, H)
+            pooled = torch.cat([feat[:, :, -1], feat.mean(dim=-1)], dim=-1)
+            z_hist = self.latent_proj(pooled)     # (B, 32)
         else:
-            assert self.tcn is not None
-            feat = self.tcn(seq.transpose(1, 2))  # (B, 48, H)
-            pooled = torch.cat([feat[:, :, -1], feat.mean(dim=-1)], dim=-1)  # (B, 96)
-            z_hist = self.latent_proj(pooled)                                # (B, 32)
+            assert self.mlp_enc is not None
+            z_hist = self.latent_proj(self.mlp_enc(cur_frame))
 
         est_pred = self.estimator_head(z_hist)
         mean = self.actor_head(torch.cat([cur_frame, z_hist], dim=-1))
         return mean, z_hist, est_pred
+
+    @torch.no_grad()
+    def encode_latent(self, actor_obs: torch.Tensor) -> torch.Tensor:
+        """Return frozen 32-dim latent representation z_hist for linear-probe representation analysis."""
+        _, z_hist, _ = self._encode_actor(actor_obs)
+        return z_hist
 
     def get_value(self, actor_obs: torch.Tensor, critic_obs: torch.Tensor) -> torch.Tensor:
         c_in = self._mask_actor_obs(actor_obs) if self.symmetric_critic else critic_obs
@@ -247,6 +281,8 @@ class PPOConfig:
     minibatch_size: int = 8192
     history_len: int = 20
     encoder_type: EncoderType = "gru"
+    base_mode: BaseMode = "residual"
+    use_gate: bool = True
     randomize_alpha: bool = True
     lr: float = 5.0e-4
     lr_min: float = 2.0e-5
@@ -261,13 +297,26 @@ class PPOConfig:
     mean_reg_coef: float = 0.002
     max_grad_norm: float = 0.75
     eval_interval: int = 15
+    curriculum_ramp_steps: int = 8_500_000
+    rms_freeze_steps: int = 60_000_000
+    checkpoint_updates: Tuple[int, ...] = (90, 150, 200, 250, 300, 350, 400)
     symmetric_critic: bool = False
+    critic_mode: Optional[CriticMode] = None
     no_history_actor: bool = False
     device: str = "cuda"
 
+    def __post_init__(self) -> None:
+        if self.critic_mode is not None:
+            self.symmetric_critic = self.critic_mode == "symmetric"
+        else:
+            self.critic_mode = "symmetric" if self.symmetric_critic else "asymmetric"
+        if self.base_mode == "pure_rl":
+            self.use_gate = False
+            self.randomize_alpha = False
+
 
 class ResidualPPOTrainer:
-    """Curriculum-scheduled GPU-vectorized Asymmetric TCN/GRU-RMA Residual PPO trainer."""
+    """Curriculum-scheduled GPU-vectorized Asymmetric GRU/TCN/MLP PPO trainer."""
 
     def __init__(self, aero_cfg: OdonataConfig, ppo_cfg: PPOConfig) -> None:
         self.aero_cfg = aero_cfg
@@ -287,6 +336,8 @@ class ResidualPPOTrainer:
             alpha_rl=1.0,
             sensor_noise=True,
             randomize_alpha=ppo_cfg.randomize_alpha,
+            base_mode=ppo_cfg.base_mode,
+            use_gate=ppo_cfg.use_gate,
         )
         self.policy = AsymmetricResidualActorCritic(
             actor_obs_dim=self.env.actor_obs_dim,
@@ -298,11 +349,18 @@ class ResidualPPOTrainer:
             history_len=self.env.history_len,
             est_dim=self.env.est_dim,
             encoder_type=ppo_cfg.encoder_type,
+            base_mode=ppo_cfg.base_mode,
+            use_gate=self.env.use_gate,
         ).to(self.device)
 
         self.optimizer = torch.optim.Adam(self.policy.parameters(), lr=ppo_cfg.lr, eps=1e-5)
 
-    def train(self, save_dir: Optional[Path] = None, verbose: bool = True) -> Dict[str, object]:
+    def train(
+        self,
+        save_dir: Optional[Path] = None,
+        verbose: bool = True,
+        resume_from: Optional[Path] = None,
+    ) -> Dict[str, object]:
         cfg = self.cfg
         dev = self.device
         t_steps = cfg.rollout_steps
@@ -317,23 +375,50 @@ class ResidualPPOTrainer:
         done_buf = torch.zeros((t_steps, n_envs), device=dev)
         val_buf = torch.zeros((t_steps, n_envs), device=dev)
 
-        self.env.set_curriculum(0.20)
-        next_obs_a, next_obs_c = self.env.reset()
-        next_done = torch.zeros(n_envs, device=dev)
+        start_update = 1
         lr_now = cfg.lr
-
-        history: List[Dict[str, float]] = []
-        t0 = time.perf_counter()
-        eval_time_acc = 0.0
+        history: List[Dict[str, object]] = []
         best_eval_score = -1e9
         best_train_rew = -1e9
+        prev_elapsed = 0.0
 
-        for update in range(1, cfg.total_updates + 1):
-            frac = (update - 1) / max(1, cfg.total_updates - 1)
-            # Reach full curriculum (1.0) within the first 35% of updates, leaving 65% for full-difficulty mastery
-            curr = min(1.0, 0.20 + (0.80 / 0.35) * frac)
+        if resume_from is not None:
+            rdir = Path(resume_from)
+            ckpt = torch.load(rdir / "final_policy.pt", map_location=dev, weights_only=True)
+            self.policy.load_state_dict(ckpt["policy_state_dict"])
+            state_path = rdir / "trainer_state.pt"
+            if state_path.exists():
+                st = torch.load(state_path, map_location=dev, weights_only=False)
+                self.optimizer.load_state_dict(st["optimizer_state_dict"])
+                start_update = int(st["update"]) + 1
+                lr_now = float(st["lr_now"])
+                best_eval_score = float(st.get("best_eval_score", -1e9))
+                best_train_rew = float(st.get("best_train_rew", -1e9))
+                prev_elapsed = float(st.get("elapsed_s", 0.0))
+                for pg in self.optimizer.param_groups:
+                    pg["lr"] = lr_now
+            hist_path = rdir / "train_history.json"
+            if hist_path.exists():
+                history = json.loads(hist_path.read_text(encoding="utf-8"))
+
+        init_steps = (start_update - 1) * t_steps * n_envs
+        init_curr = min(1.0, 0.20 + 0.80 * (init_steps / max(1, cfg.curriculum_ramp_steps)))
+        self.env.set_curriculum(init_curr)
+        next_obs_a, next_obs_c = self.env.reset()
+        next_done = torch.zeros(n_envs, device=dev)
+
+        t0 = time.perf_counter()
+        eval_time_acc = 0.0
+        ckpt_set = set(cfg.checkpoint_updates)
+
+        for update in range(start_update, cfg.total_updates + 1):
+            env_steps_prev = (update - 1) * t_steps * n_envs
+            # Lock curriculum ramp to absolute environment steps (~8.5M steps / ~33 updates at 4096x64)
+            # independent of total_updates so extending training never stretches the curriculum.
+            curr = min(1.0, 0.20 + 0.80 * (env_steps_prev / max(1, cfg.curriculum_ramp_steps)))
             self.env.set_curriculum(curr)
-            freeze_rms = frac >= 0.78
+            frac = (update - 1) / max(1, cfg.total_updates - 1)
+            freeze_rms = (env_steps_prev >= cfg.rms_freeze_steps) if cfg.total_updates >= 50 else (frac >= 0.78)
 
             pos_errs, powers, stalls, crashes, gates = [], [], [], [], []
 
@@ -405,7 +490,7 @@ class ResidualPPOTrainer:
             batch_size = b_obs_a.shape[0]
             inds = torch.arange(batch_size, device=dev)
             pg_losses, vf_losses, est_losses, ent_vals, kl_vals = [], [], [], [], []
-            use_est = (not cfg.symmetric_critic) and (cfg.est_coef > 0.0)
+            use_est = cfg.est_coef > 0.0
 
             for _ in range(cfg.num_epochs):
                 perm = inds[torch.randperm(batch_size, device=dev)]
@@ -478,8 +563,13 @@ class ResidualPPOTrainer:
 
             mean_rew = float(rew_buf.mean().item())
             total_env_steps = update * t_steps * n_envs
-            elapsed = max(1e-3, (time.perf_counter() - t0) - eval_time_acc)
-            rec = {
+            elapsed = prev_elapsed + max(1e-3, (time.perf_counter() - t0) - eval_time_acc)
+            with torch.no_grad():
+                act_std = torch.exp(torch.clamp(self.policy.log_std, -3.2, 0.15))
+                std_mean = float(act_std.mean().item())
+                std_min = float(act_std.min().item())
+                std_max = float(act_std.max().item())
+            rec: Dict[str, object] = {
                 "update": update,
                 "env_steps": total_env_steps,
                 "curriculum": round(curr, 3),
@@ -495,14 +585,16 @@ class ResidualPPOTrainer:
                 "kl": round(mean_kl, 5),
                 "lr": round(lr_now, 6),
                 "entropy": round(float(np.mean(ent_vals)), 4),
+                "action_std_mean": round(std_mean, 4),
+                "action_std_min": round(std_min, 4),
+                "action_std_max": round(std_max, 4),
                 "fps": round(total_env_steps / elapsed, 1),
             }
             history.append(rec)
 
-            # Periodic deterministic 4-task evaluation (batched across all 4 tasks; excluded from train FPS)
+            # Periodic deterministic 4-task evaluation (from update 15 onward for early sample-efficiency curves)
             do_eval = (
                 save_dir is not None
-                and curr >= 0.99
                 and cfg.eval_interval > 0
                 and cfg.total_updates >= 10
                 and (update % cfg.eval_interval == 0 or update == cfg.total_updates)
@@ -517,33 +609,64 @@ class ResidualPPOTrainer:
                 eval_ret = float(np.mean([ev[tn]["return_mean"] for tn in TASK_NAMES.values()]))
                 eval_err = float(np.mean([ev[tn]["pos_err_m"] for tn in TASK_NAMES.values()]))
                 eval_surv = float(np.mean([ev[tn]["survival_rate"] for tn in TASK_NAMES.values()]))
+                eval_pwr = float(np.mean([ev[tn]["power_W"] for tn in TASK_NAMES.values()]))
+                eval_stall = float(np.mean([ev[tn]["stall_pct"] for tn in TASK_NAMES.values()]))
                 rec["eval_return_mean"] = round(eval_ret, 2)
-                rec["eval_pos_err_m"] = round(eval_err, 3)
-                rec["eval_survival_pct"] = round(eval_surv, 1)
-                if eval_ret > best_eval_score:
+                rec["eval_pos_err_m"] = round(eval_err, 4)
+                rec["eval_survival_pct"] = round(eval_surv, 2)
+                rec["eval_power_W"] = round(eval_pwr, 3)
+                rec["eval_stall_pct"] = round(eval_stall, 2)
+                rec["eval_tasks"] = {
+                    tn: {
+                        "return_mean": ev[tn]["return_mean"],
+                        "pos_err_m": ev[tn]["pos_err_m"],
+                        "survival_rate": ev[tn]["survival_rate"],
+                        "power_W": ev[tn]["power_W"],
+                        "stall_pct": ev[tn]["stall_pct"],
+                    }
+                    for tn in TASK_NAMES.values()
+                }
+                if curr >= 0.99 and eval_ret > best_eval_score:
                     best_eval_score = eval_ret
                     self.save_checkpoint(save_dir / "best_policy.pt")
                 if verbose:
                     print(
                         f"   >> [EVAL Upd {update:3d}] ret={eval_ret:+7.1f} | posErr={eval_err:.3f}m | "
-                        f"surv={eval_surv:5.1f}% | tasks: "
-                        + " ".join(f"T{i}:{ev[tn]['pos_err_m']:.2f}m/{ev[tn]['survival_rate']:.0f}%" for i, tn in TASK_NAMES.items())
+                        f"surv={eval_surv:5.1f}% | P={eval_pwr:5.2f}W | st={eval_stall:4.1f}% | std={std_mean:.3f} | "
+                        + " ".join(f"T{i}:{ev[tn]['pos_err_m']:.2f}m/{ev[tn]['survival_rate']:.0f}%" for i, tn in TASK_NAMES.items()),
+                        flush=True,
                     )
             elif save_dir is not None and best_eval_score <= -1e8 and mean_rew > best_train_rew and curr >= 0.85:
                 best_train_rew = mean_rew
                 self.save_checkpoint(save_dir / "best_policy.pt")
+
+            if save_dir is not None and update in ckpt_set:
+                self.save_checkpoint(save_dir / f"ckpt_upd{update:03d}.pt")
+                (save_dir / "train_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
 
             if verbose and (update == 1 or update % 10 == 0 or update == cfg.total_updates):
                 print(
                     f"[Upd {update:3d}/{cfg.total_updates}] steps={total_env_steps/1e6:5.2f}M "
                     f"curr={curr:.2f} rew={mean_rew:+.3f} posErr={rec['mean_pos_err_m']:.3f}m "
                     f"gate={rec['mean_base_gate']:.2f} st={rec['mean_stall_ratio']:.3f} "
-                    f"crash={rec['crash_rate']:.4f} est={rec['est_loss']:.4f} kl={mean_kl:.4f} lr={lr_now:.1e} fps={rec['fps']:.0f}"
+                    f"crash={rec['crash_rate']:.4f} est={rec['est_loss']:.4f} std={std_mean:.3f} kl={mean_kl:.4f} lr={lr_now:.1e} fps={rec['fps']:.0f}",
+                    flush=True,
                 )
 
         if save_dir is not None:
             save_dir.mkdir(parents=True, exist_ok=True)
             self.save_checkpoint(save_dir / "final_policy.pt")
+            torch.save(
+                {
+                    "optimizer_state_dict": self.optimizer.state_dict(),
+                    "update": cfg.total_updates,
+                    "lr_now": lr_now,
+                    "best_eval_score": best_eval_score,
+                    "best_train_rew": best_train_rew,
+                    "elapsed_s": prev_elapsed + max(1e-3, (time.perf_counter() - t0) - eval_time_acc),
+                },
+                save_dir / "trainer_state.pt",
+            )
             if not (save_dir / "best_policy.pt").exists():
                 self.save_checkpoint(save_dir / "best_policy.pt")
             (save_dir / "train_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
@@ -560,8 +683,12 @@ class ResidualPPOTrainer:
         path.parent.mkdir(parents=True, exist_ok=True)
         torch.save(
             {
-                "arch": f"{self.cfg.encoder_type}_rma_gated",
+                "arch": f"{self.cfg.encoder_type}_{self.cfg.base_mode}_{'gated' if self.env.use_gate else 'nogate'}",
                 "encoder_type": self.cfg.encoder_type,
+                "base_mode": self.cfg.base_mode,
+                "use_gate": self.env.use_gate,
+                "est_coef": float(self.cfg.est_coef),
+                "critic_mode": self.cfg.critic_mode,
                 "policy_state_dict": self.policy.state_dict(),
                 "actor_obs_dim": self.env.actor_obs_dim,
                 "critic_obs_dim": self.env.critic_obs_dim,
@@ -574,7 +701,7 @@ class ResidualPPOTrainer:
                 "actor_params": self.policy.count_actor_parameters(),
                 # Residual policies are only valid on the base controller and sensor front-end they were
                 # trained with; load_policy_checkpoint refuses a mismatch.
-                "base_controller": CONTROLLER_TAG,
+                "base_controller": CONTROLLER_TAG if self.cfg.base_mode == "residual" else "none",
                 "sensing": SENSING_TAG,
             },
             path,
@@ -583,27 +710,33 @@ class ResidualPPOTrainer:
 
 def load_policy_checkpoint(path: Path, device: str | torch.device = "cpu") -> AsymmetricResidualActorCritic:
     ckpt = torch.load(path, map_location=device, weights_only=True)
+    base_mode: BaseMode = ckpt.get("base_mode", "residual")  # type: ignore[assignment]
     got_ctrl, got_sens = ckpt.get("base_controller"), ckpt.get("sensing")
-    if got_ctrl != CONTROLLER_TAG or got_sens != SENSING_TAG:
+    expected_ctrl = CONTROLLER_TAG if base_mode == "residual" else "none"
+    if got_ctrl != expected_ctrl or got_sens != SENSING_TAG:
         raise ValueError(
             f"Checkpoint {path} was trained on base controller '{got_ctrl}' / sensing '{got_sens}', "
-            f"but this code runs '{CONTROLLER_TAG}' / '{SENSING_TAG}'. Refusing to load: retrain the "
-            f"residual policy on the current classical base."
+            f"but this code runs '{expected_ctrl}' / '{SENSING_TAG}'. Refusing to load: retrain the "
+            f"policy on the current setup."
         )
     frame_dim = int(ckpt.get("frame_dim", 42))
     actor_obs_dim = int(ckpt["actor_obs_dim"])
     history_len = int(ckpt.get("history_len", max(1, actor_obs_dim // frame_dim)))
     encoder_type: EncoderType = ckpt.get("encoder_type", "tcn")  # type: ignore[assignment]
+    action_dim = int(ckpt["action_dim"])
+    use_gate = bool(ckpt.get("use_gate", action_dim >= 9 and base_mode == "residual"))
     policy = AsymmetricResidualActorCritic(
         actor_obs_dim=actor_obs_dim,
         critic_obs_dim=int(ckpt["critic_obs_dim"]),
-        action_dim=int(ckpt["action_dim"]),
+        action_dim=action_dim,
         symmetric_critic=bool(ckpt.get("symmetric_critic", False)),
         no_history_actor=bool(ckpt.get("no_history_actor", False)),
         frame_dim=frame_dim,
         history_len=history_len,
         est_dim=int(ckpt.get("est_dim", 8)),
         encoder_type=encoder_type,
+        base_mode=base_mode,
+        use_gate=use_gate,
     ).to(device)
     policy.load_state_dict(ckpt["policy_state_dict"])
     policy.eval()
@@ -627,6 +760,8 @@ def evaluate_policy_across_tasks(
     n_per = num_episodes_per_task
     n_tot = 4 * n_per
     hist_len = policy.history_len if policy is not None else 20
+    base_mode = policy.base_mode if policy is not None else "residual"
+    use_gate = policy.use_gate if policy is not None else True
     env = OdonataResidualEnv(
         aero_cfg,
         num_envs=n_tot,
@@ -635,6 +770,8 @@ def evaluate_policy_across_tasks(
         alpha_rl=alpha_rl,
         sensor_noise=True,
         randomize_alpha=False,
+        base_mode=base_mode,
+        use_gate=use_gate,
     )
     env.set_curriculum(1.0)
 

@@ -87,7 +87,11 @@ class OdonataResidualEnv:
         alpha_rl: float = 1.0,
         sensor_noise: bool = True,
         randomize_alpha: bool = False,
+        base_mode: str = "residual",   # "residual" | "pure_rl"
+        use_gate: bool = True,         # False -> 8-DoF pure residual (g_eff == 1.0)
     ) -> None:
+        if base_mode not in ("residual", "pure_rl"):
+            raise ValueError(f"Unsupported base_mode '{base_mode}', expected 'residual' or 'pure_rl'")
         self.cfg = cfg
         self.num_envs = num_envs
         self.device = torch.device(device)
@@ -96,9 +100,12 @@ class OdonataResidualEnv:
         self.substeps = max(1, int(round(control_dt / physics_dt)))
         self.history_len = history_len
         self.max_steps = int(round(episode_length_s / control_dt))
-        self._alpha_rl = float(alpha_rl)
-        self.alpha_rl_env = torch.full((num_envs,), float(alpha_rl), dtype=torch.float32, device=self.device)
-        self.randomize_alpha = randomize_alpha
+        self.base_mode = base_mode
+        self.use_gate = bool(use_gate) and (base_mode == "residual")
+        eff_alpha_init = 1.0 if base_mode == "pure_rl" else float(alpha_rl)
+        self._alpha_rl = eff_alpha_init
+        self.alpha_rl_env = torch.full((num_envs,), eff_alpha_init, dtype=torch.float32, device=self.device)
+        self.randomize_alpha = bool(randomize_alpha) and (base_mode == "residual")
         self.sensor_noise = sensor_noise
 
         self.sim = VectorizedDragonflySim(cfg, num_envs=num_envs, dt=physics_dt, device=self.device)
@@ -119,6 +126,30 @@ class OdonataResidualEnv:
             dtype=torch.float32,
             device=self.device,
         )
+        # Full-range deadzone-free linear mapping for pure_rl: a in [-1, 1]^8 -> physical envelope limits
+        self.pure_center = torch.tensor(
+            [
+                0.5 * (cfg.freq_min + cfg.freq_max),
+                0.5 * (cfg.dphi_min + cfg.dphi_max),
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ],
+            dtype=torch.float32,
+            device=self.device,
+        )
+        self.pure_half = torch.tensor(
+            [
+                0.5 * (cfg.freq_max - cfg.freq_min),
+                0.5 * (cfg.dphi_max - cfg.dphi_min),
+                cfg.pitch_servo_max,
+                cfg.pitch_servo_max,
+                cfg.pitch_servo_max,
+                cfg.pitch_servo_max,
+                cfg.abdomen_pitch_max,
+                cfg.abdomen_yaw_max,
+            ],
+            dtype=torch.float32,
+            device=self.device,
+        )
 
         # Observation & action dimensions
         self.frame_dim = 42
@@ -126,7 +157,7 @@ class OdonataResidualEnv:
         self.priv_dim = 31
         self.est_dim = 8  # [wind_x, wind_y, wind_z, lift_to_weight_ratio, h_FL, h_FR, h_HL, h_HR]
         self.critic_obs_dim = self.actor_obs_dim + self.priv_dim
-        self.action_dim = 9  # 8-DoF envelope residuals + 1 dynamic base-mixer attenuation gate
+        self.action_dim = 9 if self.use_gate else 8
 
         # Per-env task & episode buffers
         self.curriculum_level = 1.0
@@ -419,19 +450,23 @@ class OdonataResidualEnv:
         # Initialize observation history buffer with initial frame repeated
         goal = self._compute_goal()
         self.sense(env_ids)
-        sensed = self.sensed
-        self.last_base_cmd[env_ids] = self.base_ctrl.compute_action(
-            sensed.pos[env_ids], sensed.vel[env_ids], sensed.quat[env_ids], sensed.omega[env_ids],
-            FlightGoal(
-                goal.target_pos[env_ids], goal.target_vel[env_ids], goal.target_yaw[env_ids],
-                goal.target_speed[env_ids], goal.glide_flag[env_ids], goal.use_pos_ctrl[env_ids],
-                lookahead_pos=goal.lookahead_pos[env_ids] if goal.lookahead_pos is not None else None,
-            ),
-            update_latch=False,
-            state_ids=env_ids,
-            flap_freq=sensed.f_act[env_ids],
-        )
-        self.last_base_trim[env_ids] = self.base_ctrl.last_trim
+        if self.base_mode == "pure_rl":
+            self.last_base_cmd[env_ids] = 0.0
+            self.last_base_trim[env_ids] = 0.0
+        else:
+            sensed = self.sensed
+            self.last_base_cmd[env_ids] = self.base_ctrl.compute_action(
+                sensed.pos[env_ids], sensed.vel[env_ids], sensed.quat[env_ids], sensed.omega[env_ids],
+                FlightGoal(
+                    goal.target_pos[env_ids], goal.target_vel[env_ids], goal.target_yaw[env_ids],
+                    goal.target_speed[env_ids], goal.glide_flag[env_ids], goal.use_pos_ctrl[env_ids],
+                    lookahead_pos=goal.lookahead_pos[env_ids] if goal.lookahead_pos is not None else None,
+                ),
+                update_latch=False,
+                state_ids=env_ids,
+                flap_freq=sensed.f_act[env_ids],
+            )
+            self.last_base_trim[env_ids] = self.base_ctrl.last_trim
         frame = self._build_sensor_frame(goal)
         self.obs_history[env_ids] = frame[env_ids].unsqueeze(1).expand(-1, self.history_len, -1).clone()
         return self._get_obs(goal)
@@ -640,6 +675,13 @@ class OdonataResidualEnv:
             g_base = torch.ones((action.shape[0],), dtype=action.dtype, device=action.device)
         return res_8, g_base
 
+    def decode_pure_rl(self, action: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Map full-range normalized 8-DoF action in [-1, 1]^8 directly to physical actuator limits."""
+        a8 = torch.clamp(action[:, :8], -1.0, 1.0)
+        u_total = self.clamp_command(self.pure_center.unsqueeze(0) + a8 * self.pure_half.unsqueeze(0))
+        g_one = torch.ones((action.shape[0],), dtype=action.dtype, device=action.device)
+        return u_total, a8, g_one
+
     def combine_base_and_residual(
         self,
         u_base: torch.Tensor,
@@ -647,13 +689,16 @@ class OdonataResidualEnv:
         alpha_env: Optional[torch.Tensor] = None,
         u_trim: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Blend classical base with dynamic base-mixer gate and 8-DoF residual.
+        """Blend classical base with optional dynamic base-mixer gate and 8-DoF residual.
 
-        Guarantees exact u_total == u_base whenever alpha_env == 0.0. The gate scales only the
-        feedback part (servo increments) of the base; the trim part is kept, so a gate below 1
-        attenuates the base's reaction without removing the identified trim.
+        Guarantees exact u_total == u_base whenever alpha_env == 0.0. When `use_gate=False`,
+        `eff_gate == 1.0` strictly and only the 8-DoF residual is added.
         """
-        res_8, g_base = self.decode_base_gate(action)
+        if self.use_gate:
+            res_8, g_base = self.decode_base_gate(action)
+        else:
+            res_8 = torch.clamp(action[:, :8], -1.0, 1.0)
+            g_base = torch.ones((action.shape[0],), dtype=action.dtype, device=action.device)
         a_vec = self.alpha_rl_env if alpha_env is None else alpha_env
         eff_gate = 1.0 - a_vec * (1.0 - g_base)
         trim = self.last_base_trim if u_trim is None else u_trim
@@ -689,7 +734,14 @@ class OdonataResidualEnv:
             self.sim.servo_stuck_val[idx_f, w_idx] = self.fault_stuck_rad[idx_f]
             self.fault_applied[idx_f] = True
 
-        # 3) Classical base on the same onboard sample as the network; its integrators run at (1 - alpha)
+        # 3) Control law: pure RL direct envelope vs classical base + residual
+        if self.base_mode == "pure_rl":
+            u_base = torch.zeros((self.num_envs, 8), dtype=torch.float32, device=self.device)
+            self.last_base_cmd = u_base
+            self.last_base_trim = u_base
+            u_total, res_8, g_base = self.decode_pure_rl(res_action)
+            return goal, u_total, u_base, res_8, g_base
+
         sensed = self.sensed
         u_base = self.base_ctrl.compute_action(
             sensed.pos, sensed.vel, sensed.quat, sensed.omega, goal,
@@ -756,7 +808,11 @@ class OdonataResidualEnv:
         r_rate = -0.016 * torch.clamp(rate_sq, max=40.0)
         act_diff = torch.sum((res_clipped - self.prev_res_action) ** 2, dim=-1)
         gate_diff = (g_base - self.prev_base_gate) ** 2
-        r_smooth = -0.032 * act_diff - 0.008 * torch.sum(res_clipped ** 2, dim=-1) - 0.002 * (1.0 - g_base) ** 2 - 0.01 * gate_diff
+        if self.base_mode == "pure_rl":
+            # Do not penalize non-zero nominal flapping frequency / phase offset in direct full-range control
+            r_smooth = -0.032 * act_diff - 0.008 * torch.sum(res_clipped[:, 2:8] ** 2, dim=-1)
+        else:
+            r_smooth = -0.032 * act_diff - 0.008 * torch.sum(res_clipped ** 2, dim=-1) - 0.002 * (1.0 - g_base) ** 2 - 0.01 * gate_diff
 
         reward = r_pos + r_vel + r_yaw + r_att + r_power + r_stall + r_rate + r_smooth + 0.10
 

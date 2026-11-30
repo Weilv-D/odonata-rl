@@ -83,9 +83,11 @@ def evaluate_tasks(
     np.random.seed(seed)
     n_per, n_tot = n_episodes, 4 * n_episodes
     hist_len = policy.history_len if policy is not None else 20
+    base_mode = policy.base_mode if policy is not None else "residual"
+    use_gate = policy.use_gate if policy is not None else True
     env = OdonataResidualEnv(
         cfg, num_envs=n_tot, device=dev, history_len=hist_len, alpha_rl=alpha_rl,
-        sensor_noise=sensor_noise, randomize_alpha=False,
+        sensor_noise=sensor_noise, randomize_alpha=False, base_mode=base_mode, use_gate=use_gate,
     )
     env.set_curriculum(1.0)
     slices = {}
@@ -184,10 +186,9 @@ def evaluate_tasks(
         if k >= final_from:
             final_err_sum += err * m
             final_err_n += m
-        # Fault-relative windows for Stall+Fault (eval_mode trigger at 1.5 s)
-        t_env = env.ep_time
-        pre = alive & (t_env <= 1.5)
-        post = alive & (t_env > 1.5)
+        # Fault-relative windows for Stall+Fault (exact pre-fault vs post-fault via fault_applied)
+        pre = alive & (~env.fault_applied)
+        post = alive & env.fault_applied
         gate_pre += gate * pre.float()
         gate_pre_n += pre.float()
         gate_post += gate * post.float()
@@ -196,11 +197,12 @@ def evaluate_tasks(
         rate_post += rate_sq.sqrt() * post.float()
 
         if has_policy:
+            mu = m.unsqueeze(-1)
             res = env.alpha_rl_env.unsqueeze(-1) * (env.prev_res_action * env.res_scale)
             fb = info["u_base"][:, 2:8] - env.last_base_trim[:, 2:8]
-            res_abs[:, 2:8] += res.abs()[:, 2:8] * m
-            res_abs[:, 0:2] += res[:, 0:2].abs() * m
-            fb_abs[:, 2:8] += fb.abs() * m
+            res_abs[:, 2:8] += res.abs()[:, 2:8] * mu
+            res_abs[:, 0:2] += res[:, 0:2].abs() * mu
+            fb_abs[:, 2:8] += fb.abs() * mu
             dot = (res[:, 2:8] * fb).sum(dim=-1)
             prod = res[:, 2:8].norm(dim=-1) * fb.norm(dim=-1)
             has = prod > 1e-9
@@ -208,13 +210,13 @@ def evaluate_tasks(
             norm_prod += prod * m
             opposite += ((dot < 0) & has).float() * m
             diag_n += has.float() * m
-            if pol_active:
+            if pol_active and k >= 20:
                 est_n += m
-                s_y += tgt * m.unsqueeze(-1)
-                s_yh += est * m.unsqueeze(-1)
-                s_yy += tgt * tgt * m.unsqueeze(-1)
-                s_yhyh += est * est * m.unsqueeze(-1)
-                s_yyh += tgt * est * m.unsqueeze(-1)
+                s_y += tgt * mu
+                s_yh += est * mu
+                s_yy += tgt * tgt * mu
+                s_yhyh += est * est * mu
+                s_yyh += tgt * est * mu
         if keep_traces:
             tr_err[k] = err.cpu().numpy()
             tr_alt[k] = alt_err.cpu().numpy()
@@ -287,11 +289,12 @@ def evaluate_tasks(
             rec["residual_abs_mean"] = [round(float(v), 5) for v in res_m[s0:s1].mean(axis=0)]
             rec["residual_abs_std"] = [round(float(v), 5) for v in res_m[s0:s1].std(axis=0)]
             rec["base_feedback_abs_mean"] = [round(float(v), 5) for v in fb_m[s0:s1].mean(axis=0)]
-            ratio = fb_m[s0:s1].sum(axis=0) / np.maximum(res_m[s0:s1].sum(axis=0), 1e-12)
+            ratio = res_m[s0:s1].sum(axis=0) / np.maximum(fb_m[s0:s1].sum(axis=0), 1e-12)
             rec["residual_share_of_base_feedback"] = [round(float(v), 4) for v in ratio]
             rec["residual_base_direction_cosine"] = round(float(cos[s0:s1].mean()), 4)
             rec["residual_opposite_step_fraction"] = round(float(opp[s0:s1].mean()), 4)
             rec["estimator"] = est_acc[tid]
+            rec["mean_base_gate_std"] = round(float((gate_sum[s0:s1] / denom[s0:s1]).std().item()), 4)
     return summary, traces
 
 
