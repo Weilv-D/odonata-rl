@@ -1,0 +1,159 @@
+export type ControlMode = 'manual' | 'classical' | 'residual_rl' | 'rc' | 'waypoint';
+export type CameraPreset = 'chase' | 'fpv' | 'iso' | 'front' | 'side' | 'top' | 'wake';
+export type TrailColorMode = 'speed' | 'power' | 'stall' | 'altitude';
+export type RCFlightSubMode = 'pos_hold' | 'stabilize' | 'glide';
+export type RCArmState = 'kill' | 'armed' | 'rth';
+
+export interface StripTelemetry {
+  w: number;
+  j: number;
+  fx: number;
+  fy: number;
+  fz: number;
+  aoa: number;
+  st: boolean;
+}
+
+export interface AeroTelemetry {
+  lift_total_N: number;
+  lift_fore_N: number;
+  lift_hind_N: number;
+  thrust_N: number;
+  power_W: number;
+  airspeed_mps: number;
+  max_aoa_deg: number;
+  stall_ratio: number;
+  wake_dw_mps: number;
+  pos_err_m: number;
+  weight_N: number;
+}
+
+export interface PhysicsState {
+  inertial_recoil_on: boolean;
+  ground_effect_on: boolean;
+  boundary_shear_on: boolean;
+  thermal_on: boolean;
+  thermal_center: [number, number];
+  thermal_radius: number;
+  thermal_updraft_mps: number;
+  recoil_y_N: number;
+  ground_effect_pct: number;
+  on_ground: boolean;
+  balance_force_N: [number, number, number];
+  balance_torque_Nm: [number, number, number];
+}
+
+export interface StructuralState {
+  root_bending_Nm: [number, number, number, number];
+  root_twist_Nm: [number, number, number, number];
+  wing_bend_deg: [number, number, number, number];
+  root_load_pct: number;
+}
+
+export interface PowertrainState {
+  soc_pct: number;
+  mah_used: number;
+  cap_mah: number;
+  voltage_V: number;
+  current_A: number;
+  elec_power_W: number;
+  motor_temp_C: number;
+  endurance_min: number;
+  low_voltage: boolean;
+}
+
+export interface RCTelemetry {
+  pwm: number[];
+  submode: RCFlightSubMode;
+  alpha_switch: number;
+  dphi_knob_deg: number;
+  arm_state: RCArmState;
+  failsafe: boolean;
+  rssi_pct: number;
+  source: string;
+}
+
+export interface SensorComparison {
+  noise_on: boolean;
+  gyro_true: [number, number, number];
+  gyro_meas: [number, number, number];
+  accel_true: [number, number, number];
+  accel_meas: [number, number, number];
+}
+
+export interface SimFrame {
+  t: number;
+  ep_t: number;
+  running: boolean;
+  time_scale: number;
+  control_mode: ControlMode;
+  policy_loaded: boolean;
+  free_flight: boolean;
+  task_id: number;
+  task_name: string;
+  alpha_rl: number;
+  pos: [number, number, number];
+  vel: [number, number, number];
+  quat: [number, number, number, number]; // [w, x, y, z]
+  euler_deg: [number, number, number];    // [pitch_up, roll_right, yaw_left]
+  target_pos: [number, number, number];
+  target_speed: number;
+  glide_flag: boolean;
+  psi_f: number;
+  psi_h: number;
+  dphi_actual_deg: number;
+  f_act_hz: number;
+  theta_act_deg: [number, number, number, number];
+  abd_act_deg: [number, number];
+  servo_health: [number, number, number, number];
+  cmd_total: number[];
+  cmd_base: number[];
+  res_action: number[];
+  wind_world: [number, number, number];
+  telemetry: AeroTelemetry;
+  physics: PhysicsState;
+  structural: StructuralState;
+  powertrain: PowertrainState;
+  rc: RCTelemetry;
+  sensors: SensorComparison;
+  strips: StripTelemetry[];
+  ref_path?: [number, number, number][];
+}
+
+export interface GhostSnapshot {
+  label: string;
+  mode: ControlMode;
+  alphaRl: number;
+  points: [number, number, number][];
+  meanPosErr: number;
+  meanPowerW: number;
+  meanStallPct: number;
+}
+
+export interface UVLMSweepPoint {
+  dphi_deg: number;
+  mean_lift_total: number;
+  mean_lift_fore: number;
+  mean_lift_hind: number;
+  mean_thrust_total: number;
+  mean_power_total: number;
+  lift_ripple_rms: number;
+  induced_power_factor: number;
+}
+
+export interface ExperimentsSummary {
+  uvlm: {
+    calibrated_params: Record<string, number>;
+    cruise_sweep: UVLMSweepPoint[];
+    hover_sweep: UVLMSweepPoint[];
+  } | null;
+  sysid: {
+    servo_identified: Record<string, number>;
+    loadcell_identified: Record<string, number>;
+  } | null;
+  rl_ablation: {
+    actor_params: number;
+    gpu_name: string;
+    aggregated_results: Record<string, Record<string, Record<string, number>>>;
+  } | null;
+}
