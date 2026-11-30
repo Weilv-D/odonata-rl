@@ -12,6 +12,7 @@ frontend/dist/
 frontend/.vite/
 
 # Large scratch / OS / IDE
+experiments/checkpoints/runs/
 .DS_Store
 Thumbs.db
 *.tmp

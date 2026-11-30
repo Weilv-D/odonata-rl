@@ -288,8 +288,8 @@ def evaluate_tasks(
             rec = summary[tname]
             rec["residual_abs_mean"] = [round(float(v), 5) for v in res_m[s0:s1].mean(axis=0)]
             rec["residual_abs_std"] = [round(float(v), 5) for v in res_m[s0:s1].std(axis=0)]
-            rec["base_feedback_abs_mean"] = [round(float(v), 5) for v in fb_m[s0:s1].mean(axis=0)]
-            ratio = res_m[s0:s1].sum(axis=0) / np.maximum(fb_m[s0:s1].sum(axis=0), 1e-12)
+            rec["base_feedback_abs_mean"] = [round(float(v), 5) for v in fb_m[s0:s1].mean(axis=0)[2:8]]
+            ratio = res_m[s0:s1, 2:8].sum(axis=0) / np.maximum(fb_m[s0:s1, 2:8].sum(axis=0), 1e-12)
             rec["residual_share_of_base_feedback"] = [round(float(v), 4) for v in ratio]
             rec["residual_base_direction_cosine"] = round(float(cos[s0:s1].mean()), 4)
             rec["residual_opposite_step_fraction"] = round(float(opp[s0:s1].mean()), 4)
