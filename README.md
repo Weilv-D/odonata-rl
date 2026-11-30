@@ -57,10 +57,11 @@ D:\WORKSPACE\Flydragon
 │   ├── checkpoints/                   # Deployed GRU-H20 checkpoint & encoder ablation weights
 │   └── results/                       # Verified UVLM, SysID, ablation & trace JSON artifacts
 └── paper/
-    ├── odonata_m200_paper.tex         # IEEE RA-L / ICRA LaTeX manuscript
+    ├── odonata_m200_paper.pdf         # Compiled 6-page IEEE journal PDF
+    ├── odonata_m200_paper.tex         # Strict IEEEtran two-column LaTeX source
     ├── odonata_m200_paper.md          # Complete Markdown technical report
     ├── bench_sysid_and_flight_test_protocol.md
-    └── figures/                       # fig1..fig4 (.png & .pdf)
+    └── figures/                       # TikZ fig1 + fig2..fig5 (.pdf & 300-DPI .png)
 ```
 
 ---

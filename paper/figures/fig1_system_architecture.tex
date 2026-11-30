@@ -1,0 +1,235 @@
+\documentclass[border=4pt]{standalone}
+\usepackage[T1]{fontenc}
+\usepackage{newtxtext,newtxmath}
+\usepackage{amsmath}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds,calc}
+
+% Muted academic aerospace palette (IEEE T-RO / Science Robotics standard)
+\definecolor{cPrimary}{HTML}{0F766E}
+\definecolor{cPrimaryBg}{HTML}{F0FDFA}
+\definecolor{cPrimaryBd}{HTML}{99D5C9}
+\definecolor{cBlue}{HTML}{1D4E89}
+\definecolor{cBlueBg}{HTML}{F4F7FB}
+\definecolor{cBlueSoft}{HTML}{EAF2FC}
+\definecolor{cBlueBd}{HTML}{CBD5E1}
+\definecolor{cPurple}{HTML}{6D4C9E}
+\definecolor{cPurpleBg}{HTML}{F5F3FF}
+\definecolor{cOchre}{HTML}{B45309}
+\definecolor{cOchreBg}{HTML}{FFFBEB}
+\definecolor{cOchreBd}{HTML}{E5C79B}
+\definecolor{cVerm}{HTML}{B91C1C}
+\definecolor{cVermBg}{HTML}{FEF2F2}
+\definecolor{cInk}{HTML}{0F172A}
+\definecolor{cMuted}{HTML}{475569}
+
+\begin{document}
+\begin{tikzpicture}[
+    font=\footnotesize,
+    >=Stealth,
+    line cap=round,
+    line join=round,
+    block/.style={
+        rectangle,
+        rounded corners=3pt,
+        draw=#1,
+        fill=white,
+        line width=0.8pt,
+        align=center,
+        inner xsep=6pt,
+        inner ysep=5pt,
+        font=\scriptsize\color{cInk}
+    },
+    trainblock/.style={
+        rectangle,
+        rounded corners=3pt,
+        draw=cPurple,
+        fill=cPurpleBg,
+        dashed,
+        line width=0.75pt,
+        align=center,
+        inner xsep=5pt,
+        inner ysep=4.5pt,
+        font=\scriptsize\color{cInk}
+    },
+    zone/.style={
+        rectangle,
+        rounded corners=4.5pt,
+        draw=#1,
+        line width=0.65pt
+    },
+    ztitle/.style={
+        font=\scriptsize\bfseries,
+        anchor=north,
+        inner sep=2pt
+    },
+    arr/.style={
+        ->,
+        line width=0.85pt,
+        rounded corners=3pt,
+        color=#1
+    },
+    darr/.style={
+        ->,
+        dashed,
+        line width=0.75pt,
+        rounded corners=3pt,
+        color=#1
+    },
+    siglbl/.style={
+        font=\tiny\bfseries,
+        fill=white,
+        rounded corners=1.5pt,
+        inner sep=1.5pt
+    }
+]
+
+% ======================== LEFT COLUMN: PLANT & FRONT-END ========================
+\node[block=cBlue, minimum width=4.05cm, minimum height=1.48cm] (plant) at (0, 0) {
+    {\color{cBlue}\bfseries 6-DoF UBET Plant}\\[2.5pt]
+    UVLM wake \& LEV · 4-wing recoil\\
+    FOPDT servos · Ground effect\\
+    Dryden wind · 2S LiPo thermal
+};
+
+\node[block=cBlue, fill=cBlueSoft, minimum width=4.05cm, minimum height=1.18cm, below=0.52cm of plant] (lpf) {
+    {\color{cBlue}\bfseries Butterworth Anti-Aliasing}\\[2pt]
+    2nd-order LPF ($f_c = 12\,$Hz)\\
+    $66\times$ above-Nyquist rejection
+};
+
+\node[block=cMuted, dashed, minimum width=4.05cm, minimum height=1.18cm, below=0.76cm of lpf] (cal) {
+    {\color{cMuted}\bfseries Offline Physics Calibration}\\[2pt]
+    3D Katz--Plotkin UVLM sweep\\
+    Benchtop SysID ($R^2 = 0.9984$)
+};
+
+% ======================== CENTER-TOP: 50 Hz GRU-RMA ACTOR ========================
+\node[block=cPrimary, minimum width=3.65cm, minimum height=1.48cm, right=1.35cm of plant] (gru) {
+    {\color{cPrimary}\bfseries GRU History Encoder}\\[2.5pt]
+    $H=20$ frames ($0.40\,$s @ 50\,Hz)\\
+    $\mathbf{o}_{t-19:t}\!\in\!\mathbb{R}^{840} \to \mathbf{z}_t\!\in\!\mathbb{R}^{32}$
+};
+
+\node[block=cPrimary, minimum width=3.65cm, minimum height=1.48cm, right=0.72cm of gru] (policy) {
+    {\color{cPrimary}\bfseries Residual Policy Head}\\[2.5pt]
+    MLP $[74 \to 96 \to 64 \to 9]$\\
+    $\mathbf{a}_{\mathrm{res}}\!\in\![-1,1]^8,\; g_{\mathrm{base}}\!\in\![0.15,1]$
+};
+
+\node[trainblock, minimum width=3.65cm, minimum height=1.18cm, below=0.52cm of gru] (rma) {
+    {\color{cPurple}\bfseries RMA Estimator {\normalfont\itshape(Train)}}\\[2pt]
+    $\hat{\mathbf{p}}_t = [\hat{\mathbf{w}},\, \widehat{k_a/k_m},\, \hat{\mathbf{h}}] \in \mathbb{R}^8$
+};
+
+\node[trainblock, minimum width=3.65cm, minimum height=1.18cm, below=0.52cm of policy] (critic) {
+    {\color{cPurple}\bfseries Asymmetric Critic {\normalfont\itshape(Train)}}\\[2pt]
+    MLP $256{\times}256$ (+31 priv.)\\
+    Discarded at deployment
+};
+
+% ======================== CENTER-BOTTOM: CLASSICAL BACKBONE ========================
+\coordinate (midCenterX) at ($0.5*(gru.south) + 0.5*(policy.south)$);
+\node[block=cMuted, minimum width=8.02cm, minimum height=1.18cm] (classical) at (midCenterX |- cal.center) {
+    {\color{cInk}\bfseries Cascaded Geometric PD + Schmitt--TECS Glide Guard}\\[2.5pt]
+    Pitch-decoupled rate control · Hover X-mix yaw · Hysteresis glide ($1.15\text{--}1.55\,$m)\\
+    Certifiable baseline command $\mathbf{u}_{\mathrm{base}}(s_t) \in \mathbb{R}^8$
+};
+
+% ======================== RIGHT COLUMN: RC -> MIXER -> CPG (100% PLANAR!) ========================
+\node[block=cVerm, fill=cVermBg, minimum width=4.35cm, minimum height=1.08cm, right=1.35cm of policy, yshift=0.20cm] (rc) {
+    {\color{cVerm}\bfseries 8-CH RC \& Safety Override}\\[2pt]
+    CH6 gain $\alpha_{\mathrm{RL}} \in [0, 1]$ · SBUS/CRSF failsafe
+};
+
+\node[block=cOchre, minimum width=4.35cm, minimum height=1.55cm, below=0.44cm of rc] (mixer) {
+    {\color{cOchre}\bfseries Dynamic-Gated Residual Mixer}\\[2.5pt]
+    $g_{\mathrm{eff}} = 1 - \alpha_{\mathrm{RL}}(1 - g_{\mathrm{base}})$\\
+    $\mathbf{u} = \mathrm{clip}\!\big(\mathbf{u}_{\mathrm{base}}(g_{\mathrm{eff}}) + \alpha_{\mathrm{RL}}\,\mathbf{s}\odot\mathbf{a}_{\mathrm{res}}\big)$\\
+    Exact classical fallback at $\alpha_{\mathrm{RL}} = 0$
+};
+
+\node[block=cOchre, minimum width=4.35cm, minimum height=1.18cm] (cpg) at (mixer.south |- cal.center) {
+    {\color{cOchre}\bfseries 500\,Hz Continuous CPG + PLL}\\[2pt]
+    Smooth crank phases $(\psi_f, \psi_h)$\\
+    Zero inter-beat discontinuities
+};
+
+% ======================== BACKGROUND ZONES (ALIGNED TOP & BOTTOM) ========================
+\begin{pgfonlayer}{background}
+    \path (plant.north) ++(0, 0.54cm) coordinate (zTopY);
+    \path (cal.south) ++(0, -0.22cm) coordinate (zBotY);
+
+    % Left zone
+    \node[zone=cBlueBd, fill=cBlueBg, fit=(plant)(lpf)(cal)(plant.north |- zTopY)(cal.south |- zBotY), inner xsep=7pt, inner ysep=0pt] (zLeft) {};
+    \node[ztitle, color=cBlue] at ($(zLeft.north) + (0, -0.08cm)$) {500\,Hz Physical Plant \& Front-End};
+
+    % Center-top zone (Actor)
+    \path (rma.south) ++(0, -0.20cm) coordinate (zActorBotY);
+    \node[zone=cPrimaryBd, fill=cPrimaryBg, fit=(gru)(policy)(rma)(critic)(gru.north |- zTopY)(rma.south |- zActorBotY), inner xsep=7pt, inner ysep=0pt] (zActor) {};
+    \node[ztitle, color=cPrimary] at ($(zActor.north) + (0, -0.08cm)$) {50\,Hz Deployable Asymmetric GRU-RMA Actor (36,809 Params)};
+
+    % Center-bottom zone (Classical)
+    \path (classical.north) ++(0, 0.44cm) coordinate (zClassTopY);
+    \node[zone=cBlueBd, fill=cBlueBg, fit=(classical)(classical.north |- zClassTopY)(classical.south |- zBotY), inner xsep=7pt, inner ysep=0pt] (zClass) {};
+    \node[ztitle, color=cMuted] at ($(zClass.north) + (0, -0.07cm)$) {Certifiable Classical Safety Backbone};
+
+    % Right zone (RC + Mixer + CPG)
+    \node[zone=cOchreBd, fill=cOchreBg, fit=(rc)(mixer)(cpg)(rc.north |- zTopY)(cpg.south |- zBotY), inner xsep=7pt, inner ysep=0pt] (zRight) {};
+    \node[ztitle, color=cOchre] at ($(zRight.north) + (0, -0.08cm)$) {Safety-Fade Mixer \& 500\,Hz CPG};
+\end{pgfonlayer}
+
+% ======================== 100% PLANAR ORTHOGONAL SIGNAL ROUTING ========================
+% Plant -> Butterworth
+\draw[arr=cBlue] (plant.south) -- (lpf.north);
+
+% Offline calibration -> Plant (clean left rail outside zLeft)
+\draw[darr=cMuted] (cal.west) -- ++(-0.42cm, 0) |- ($(plant.west) + (0, -0.25cm)$);
+
+% Butterworth -> GRU & Classical (clean central channel)
+\coordinate (tapL) at ($(lpf.east) + (0.62cm, 0)$);
+\draw[arr=cBlue] (lpf.east) -- (tapL) |- (gru.west)
+    node[pos=0.34, siglbl, text=cBlue] {$\mathbf{o}_t$};
+\draw[arr=cMuted] (tapL) |- (classical.west)
+    node[pos=0.32, siglbl, text=cMuted] {$s_t$};
+
+% GRU -> Policy Head
+\draw[arr=cPrimary] (gru.east) -- (policy.west)
+    node[midway, above, font=\tiny\bfseries, text=cPrimary, yshift=1pt] {$\mathbf{z}_t$};
+
+% GRU -> RMA -> Critic (Training-only dashed paths)
+\draw[darr=cPurple] (gru.south) -- (rma.north);
+\draw[darr=cPurple] (rma.east) -- (critic.west);
+
+% Policy Head -> Dynamic-Gated Mixer (clean right channel)
+\coordinate (tapR1) at ($(policy.east) + (0.62cm, 0)$);
+\draw[arr=cPrimary] (policy.east) -- (tapR1) |- ($(mixer.west) + (0, 0.28cm)$)
+    node[pos=0.28, siglbl, text=cPrimary] {$\mathbf{a}_{\mathrm{res}},\,g_{\mathrm{base}}$};
+
+% Classical Backbone -> Dynamic-Gated Mixer (clean right channel)
+\coordinate (tapR2) at ($(classical.east) + (0.62cm, 0)$);
+\draw[arr=cMuted] (classical.east) -- (tapR2) |- ($(mixer.west) + (0, -0.28cm)$)
+    node[pos=0.28, siglbl, text=cMuted] {$\mathbf{u}_{\mathrm{base}}$};
+
+% RC -> Mixer -> CPG (straight vertical spine!)
+\draw[arr=cVerm] (rc.south) -- (mixer.north)
+    node[midway, right, font=\tiny\bfseries, color=cVerm, xshift=1pt] {$\alpha_{\mathrm{RL}}$};
+\draw[arr=cOchre] (mixer.south) -- (cpg.north)
+    node[midway, right, font=\tiny\bfseries, color=cOchre, xshift=1pt] {$\mathbf{u}_{\mathrm{total}}$};
+
+% Closed-loop Actuation Feedback: CPG -> Plant (routed cleanly around outer perimeter — ZERO crossings!)
+\coordinate (topBusY) at ($(zLeft.north) + (0, 0.44cm)$);
+\coordinate (rightBusX) at ($(zRight.east) + (0.45cm, 0)$);
+\coordinate (leftBusX) at ($(zLeft.west) + (-0.52cm, 0)$);
+\draw[arr=cOchre, line width=1.0pt]
+    (cpg.east) -- (rightBusX |- cpg.east)
+    -- (rightBusX |- topBusY)
+    -- (leftBusX |- topBusY)
+    node[midway, above, font=\scriptsize\bfseries, color=cOchre, yshift=1pt]
+        {500\,Hz Smooth Wing \& Abdomen Actuation $\mathbf{u}(t)$ (Closed-Loop Feedback)}
+    -- (leftBusX |- {$(plant.west) + (0, 0.25cm)$})
+    -- ($(plant.west) + (0, 0.25cm)$);
+
+\end{tikzpicture}
+\end{document}

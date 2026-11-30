@@ -1,7 +1,7 @@
 # ODONATA-M200: Physics-Informed Asymmetric Recurrent Residual Control for an 8-DoF Bionic Four-Wing Dragonfly Ornithopter
 
-> **LaTeX Source**: [`paper/odonata_m200_paper.tex`](odonata_m200_paper.tex)  
-> **Figures**: [`fig1_uvlm_phase_calibration.png`](figures/fig1_uvlm_phase_calibration.png) · [`fig2_learning_curves.png`](figures/fig2_learning_curves.png) · [`fig3_ablation_benchmarks.png`](figures/fig3_ablation_benchmarks.png) · [`fig4_flight_traces.png`](figures/fig4_flight_traces.png)
+> **Compiled IEEE PDF**: [`paper/odonata_m200_paper.pdf`](odonata_m200_paper.pdf) · **LaTeX Source**: [`paper/odonata_m200_paper.tex`](odonata_m200_paper.tex)  
+> **Figures**: [`fig1_system_architecture.png`](figures/fig1_system_architecture.png) · [`fig2_uvlm_phase_calibration.png`](figures/fig2_uvlm_phase_calibration.png) · [`fig3_learning_curves.png`](figures/fig3_learning_curves.png) · [`fig4_ablation_benchmarks.png`](figures/fig4_ablation_benchmarks.png) · [`fig5_flight_traces.png`](figures/fig5_flight_traces.png)
 
 ## 1. Abstract & Core Contributions
 ODONATA-M200 is a unified aerodynamic modeling, system identification, and safety-gated residual reinforcement learning framework for a **0.66 m-span, 200 g, 8-DoF** four-wing bionic dragonfly ornithopter.
