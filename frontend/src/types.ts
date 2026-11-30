@@ -209,17 +209,6 @@ export interface UVLMSweepPoint {
   induced_power_factor: number;
 }
 
-export interface RMAModelSummary {
-  encoder: string;
-  history_len: number;
-  window_s: number;
-  actor_params: number;
-  mean_4task_return_alpha1: number;
-  mean_4task_return_alpha05: number;
-  mean_4task_pos_err_m: number;
-  mean_4task_survival_pct: number;
-}
-
 export interface ExperimentsSummary {
   uvlm: {
     calibrated_params: Record<string, number>;
@@ -234,9 +223,6 @@ export interface ExperimentsSummary {
     actor_params: number;
     gpu_name: string;
     aggregated_results: Record<string, Record<string, Record<string, number>>>;
-  } | null;
-  rma_ablation?: {
-    models: Record<string, RMAModelSummary>;
   } | null;
 }
 

@@ -446,12 +446,6 @@ export class RightDock {
         parts.push(`<div class="dt-row head" style="margin-top:5px"><span>基准任务</span><span>误差</span><span>RL vs 经典</span></div>${rows}`);
       }
     }
-    if (exp.rma_ablation?.models) {
-      const mRows = Object.entries(exp.rma_ablation.models).map(([key, m]) => (
-        `<div class="dt-row"><span>${escHtml(key)}</span><span class="mono-val">${m.mean_4task_pos_err_m.toFixed(3)}m</span><span class="mono-val">${m.mean_4task_survival_pct.toFixed(0)}%</span></div>`
-      )).join('');
-      parts.push(`<div class="dt-row head" style="margin-top:5px"><span>编码器消融</span><span>均误差</span><span>存活率</span></div>${mRows}`);
-    }
     this.q('#lab-exp-box').innerHTML = parts.join('') || '<div class="empty-note inline">暂无离线实验记录</div>';
   }
 

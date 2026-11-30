@@ -9,7 +9,7 @@ Generated figures in paper/figures/:
   - fig1_system_architecture.pdf/.png    : Standalone TikZ architecture diagram (compiled via pdflatex)
   - fig2_uvlm_phase_calibration.pdf/.png : 3D UVLM tandem phase sweep + Benchtop load-cell SysID
   - fig3_learning_curves.pdf/.png        : 23.6M-step curriculum reward, tracking error & RMA MSE
-  - fig4_ablation_benchmarks.pdf/.png    : 4-Task error reduction, encoder RMA R^2 & alpha_RL fade
+  - fig4_ablation_benchmarks.pdf/.png    : 4-Task error reduction & alpha_RL safety-fade sweep
   - fig5_flight_traces.pdf/.png          : 4-Task representative time-series comparison traces
 """
 from __future__ import annotations
@@ -352,7 +352,6 @@ def plot_fig3_learning_curves() -> None:
 
 def plot_fig4_ablation_and_alpha() -> None:
     sum_path = RESULTS_DIR / "rl_ablation_summary.json"
-    rma_path = RESULTS_DIR / "rma_window_ablation.json"
     if not sum_path.exists():
         return
     data = json.loads(sum_path.read_text(encoding="utf-8"))
@@ -360,7 +359,7 @@ def plot_fig4_ablation_and_alpha() -> None:
     tasks = list(agg["classical_baseline"].keys())
     task_short = ["T0\nHover", "T1\nEnv.", "T2\nAgile", "T3\nFault"]
 
-    fig, axes = plt.subplots(1, 3, figsize=(IEEE_W, 2.60), layout="constrained")
+    fig, axes = plt.subplots(1, 2, figsize=(IEEE_W, 2.60), layout="constrained")
     fig.get_layout_engine().set(w_pad=0.09, h_pad=0.06, wspace=0.08)
 
     # (a) 4-Task Tracking Error Reduction (Clean separated bars, zero label overlap!)
@@ -385,38 +384,8 @@ def plot_fig4_ablation_and_alpha() -> None:
     ax.set_title("(a) 4-Task Error Reduction", pad=16)
     ax.legend(loc="lower center", bbox_to_anchor=(0.50, 1.00), ncol=2, columnspacing=0.7)
 
-    # (b) Temporal Encoder & Window RMA Ablation (Honest negative annotation for TCN-H20!)
+    # (b) Continuous Safety-Fade Sweep (alpha_RL: 0 -> 1) — top legend strip, zero curve collision!
     ax = axes[1]
-    if rma_path.exists():
-        rma = json.loads(rma_path.read_text(encoding="utf-8"))["models"]
-        m_keys = ["tcn_h8_016s", "tcn_h20_040s", "gru_h20_040s"]
-        m_lbls = ["TCN-H8\n(0.16 s)", "TCN-H20\n(0.40 s)", "GRU-H20\n(0.40 s)"]
-        xm = np.arange(len(m_keys))
-        wm = 0.24
-        tw_r2 = [rma[k]["estimator_and_synergy"]["tw_ratio_r2"] for k in m_keys]
-        wd_r2 = [rma[k]["estimator_and_synergy"]["mean_wind_r2"] for k in m_keys]
-        ft_r2_raw = [rma[k]["estimator_and_synergy"]["task3_fault_health_mean_r2"] for k in m_keys]
-        ft_r2 = [max(0.0, v) for v in ft_r2_raw]
-
-        b1 = ax.bar(xm - wm - 0.015, tw_r2, wm, color=C_PRIMARY, edgecolor="white", lw=0.5, label=r"$k_a/k_m$")
-        b2 = ax.bar(xm, wd_r2, wm, color=C_BLUE, edgecolor="white", lw=0.5, label="Wind")
-        b3 = ax.bar(xm + wm + 0.015, ft_r2, wm, color=C_OCHRE, edgecolor="white", lw=0.5, label="T3 Fault")
-        for bars, raw_vals in ((b1, tw_r2), (b2, wd_r2), (b3, ft_r2_raw)):
-            for bar, rv in zip(bars, raw_vals):
-                y_pos = max(0.0, rv) + 0.018
-                lbl = f"{rv:.2f}" if rv >= 0 else "−.01"
-                ax.text(bar.get_x() + bar.get_width() / 2, y_pos, lbl,
-                        ha="center", va="bottom", fontsize=5.7, color=C_DARK if rv >= 0 else C_VERM)
-        ax.set_xticks(xm)
-        ax.set_xticklabels(m_lbls)
-        ax.set_ylim(0, 0.86)
-        ax.set_yticks([0.0, 0.2, 0.4, 0.6, 0.8])
-        ax.set_ylabel(r"Online Estimator $R^2$")
-        ax.set_title("(b) Encoder & Horizon Ablation", pad=16)
-        ax.legend(loc="lower center", bbox_to_anchor=(0.50, 1.00), ncol=3, columnspacing=0.45, handlelength=1.0)
-
-    # (c) Continuous Safety-Fade Sweep (alpha_RL: 0 -> 1) — top legend strip, zero curve collision!
-    ax = axes[2]
     fade = data.get("alpha_fade_sweep", {})
     alphas = sorted([float(k) for k in fade.keys()])
     ax.axvspan(0.50, 1.05, color=C_PRIMARY, alpha=0.07, lw=0)
@@ -438,7 +407,7 @@ def plot_fig4_ablation_and_alpha() -> None:
     ax.set_yticks([-500, 0, 500, 1000, 1500, 2000, 2500])
     ax.set_xlabel(r"Safety Blend Gain $\alpha_{\mathrm{RL}}$")
     ax.set_ylabel("Episode Return")
-    ax.set_title(r"(c) Safety-Fade ($\alpha_{\mathrm{RL}}: 0\to 1$)", pad=16)
+    ax.set_title(r"(b) Safety-Fade ($\alpha_{\mathrm{RL}}: 0\to 1$)", pad=16)
     ax.legend(loc="lower center", bbox_to_anchor=(0.50, 1.00), ncol=4, columnspacing=0.45, handlelength=1.1)
 
     save_fig(fig, "fig4_ablation_benchmarks")

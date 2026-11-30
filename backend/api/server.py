@@ -1214,7 +1214,6 @@ def api_experiments_summary() -> Dict[str, Any]:
         ("uvlm", "uvlm_calibration.json"),
         ("sysid", "bench_sysid.json"),
         ("rl_ablation", "rl_ablation_summary.json"),
-        ("rma_ablation", "rma_window_ablation.json"),
     ]:
         p = RESULTS_DIR / fname
         out[key] = json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
