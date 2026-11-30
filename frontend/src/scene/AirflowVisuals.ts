@@ -486,6 +486,7 @@ export class AirflowVisuals {
     const windMag = Math.hypot(windWorld[0], windWorld[1], windWorld[2]);
 
     const visFade = THREE.MathUtils.clamp((fMag - 0.18) / 0.85, 0.0, 1.0);
+    this.windMat.uniforms.uOpacity.value = 0.54 * visFade;
     if (visFade < 0.01) {
       this.windGroup.visible = false;
       return;

@@ -3,6 +3,10 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import type { CameraPreset, SimFrame, TrailColorMode } from '../types';
 import { AirflowVisuals } from './AirflowVisuals';
 
+/* ============================================================================
+ * 1. Physical Constants, Geometry Math & Zero-GC Color Utilities
+ * ========================================================================== */
+
 const DEG2RAD = Math.PI / 180;
 const VIS_SCALE = 1.85;
 const ROOT_X = 0.025;
@@ -13,9 +17,40 @@ const HIND_Z = -0.052;
 const FORE_Y = 0.018;
 const HIND_Y = 0.014;
 const CANT_RAD = 32.0 * DEG2RAD;
+const COS_CANT = Math.cos(CANT_RAD);
+const SIN_CANT = Math.sin(CANT_RAD);
 const AMP_NOM = 38.0 * DEG2RAD;
 const FEATH_NOM = 28.0 * DEG2RAD;
 const MAX_TRAIL = 560;
+
+const WING_NS = 20;
+const WING_NC = 6;
+const MID_SPAR_STEPS = 15; // 0..0.70 span
+
+const HORIZON_HEX = 0x0e141c;
+
+type RGBTuple = [number, number, number];
+
+interface WingConfig {
+  wIdx: number;
+  isHind: boolean;
+  side: 1 | -1;
+}
+
+const WING_CONFIGS: readonly WingConfig[] = [
+  { wIdx: 0, isHind: false, side: 1 },
+  { wIdx: 1, isHind: false, side: -1 },
+  { wIdx: 2, isHind: true, side: 1 },
+  { wIdx: 3, isHind: true, side: -1 },
+];
+
+const CAMERA_PRESET_OFFSETS: Partial<Record<CameraPreset, readonly [number, number, number]>> = {
+  iso: [1.85, 0.92, 1.85],
+  front: [0.0, 0.28, 2.35],
+  side: [2.42, 0.26, 0.0],
+  top: [0.0, 4.25, 0.02],
+  wake: [-1.05, 0.66, -2.42],
+};
 
 function chordAt(s: number, isHind: boolean): number {
   const tipTaper = Math.pow(Math.max(0.002, 1 - Math.pow(s, 3.6)), 0.44);
@@ -32,73 +67,592 @@ function leOffsetAt(s: number, isHind: boolean): number {
   return 0.020 + nodus + sweep;
 }
 
-function createCarbonWeaveTexture(): { map: THREE.CanvasTexture; bump: THREE.CanvasTexture } {
-  const s = 64;
-  const c = document.createElement('canvas'); c.width = c.height = s;
-  const ctx = c.getContext('2d')!;
-  const cb = document.createElement('canvas'); cb.width = cb.height = s;
-  const bctx = cb.getContext('2d')!;
+function createSeededRandom(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+}
 
-  ctx.fillStyle = '#12151a'; ctx.fillRect(0, 0, s, s);
-  bctx.fillStyle = '#505050'; bctx.fillRect(0, 0, s, s);
+/** Perceptually balanced aerospace telemetry ramp (ice-cyan -> emerald -> amber -> coral). */
+function writeScalarColor(norm: number, out: RGBTuple): void {
+  const t = Math.max(0, Math.min(1, norm));
+  if (t < 0.35) {
+    const u = t / 0.35;
+    out[0] = 0.14 + 0.04 * u;
+    out[1] = 0.72 + 0.16 * u;
+    out[2] = 0.96 - 0.24 * u;
+  } else if (t < 0.70) {
+    const u = (t - 0.35) / 0.35;
+    out[0] = 0.18 + 0.78 * u;
+    out[1] = 0.88 - 0.14 * u;
+    out[2] = 0.72 - 0.54 * u;
+  } else {
+    const u = (t - 0.70) / 0.30;
+    out[0] = 0.96 + 0.02 * u;
+    out[1] = 0.74 - 0.48 * u;
+    out[2] = 0.18 + 0.04 * u;
+  }
+}
 
+/** Scientific AoA / Stall / Fault pressure tint (writes into out tuple). */
+function writeCpColor(aoaDeg: number, stalled: boolean, degraded: boolean, out: RGBTuple): void {
+  if (degraded) {
+    out[0] = 0.98; out[1] = 0.24; out[2] = 0.62;
+    return;
+  }
+  if (stalled) {
+    out[0] = 0.98; out[1] = 0.22; out[2] = 0.18;
+    return;
+  }
+  const n = THREE.MathUtils.clamp((aoaDeg + 8) / 26, 0, 1);
+  if (n < 0.55) {
+    const t = n / 0.55;
+    out[0] = 0.15 + 0.08 * t;
+    out[1] = 0.54 + 0.38 * t;
+    out[2] = 0.95 - 0.33 * t;
+  } else {
+    const t = (n - 0.55) / 0.45;
+    out[0] = 0.23 + 0.75 * t;
+    out[1] = 0.92 - 0.34 * t;
+    out[2] = 0.62 - 0.48 * t;
+  }
+}
+
+/* ============================================================================
+ * 2. Procedural PBR Textures & Studio Lighting Environment
+ * ========================================================================== */
+
+interface TextureBundle {
+  carbonMap: THREE.CanvasTexture;
+  carbonBump: THREE.CanvasTexture;
+  carbonRough: THREE.CanvasTexture;
+  brushedMetal: THREE.CanvasTexture;
+  eyeMap: THREE.CanvasTexture;
+  eyeBump: THREE.CanvasTexture;
+  wingBeautyMap: THREE.CanvasTexture;
+  wingCpMap: THREE.CanvasTexture;
+  wingRoughMap: THREE.CanvasTexture;
+  wingBumpMap: THREE.CanvasTexture;
+  all: THREE.Texture[];
+}
+
+function createCarbonWeaveTextures(): {
+  map: THREE.CanvasTexture;
+  bump: THREE.CanvasTexture;
+  rough: THREE.CanvasTexture;
+} {
+  const size = 128;
   const cell = 8;
-  for (let y = 0; y < s; y += cell) {
-    for (let x = 0; x < s; x += cell) {
-      const idx = ((x / cell) + (y / cell)) % 4;
-      const horiz = idx < 2;
-      const g = horiz
+
+  const cMap = document.createElement('canvas'); cMap.width = cMap.height = size;
+  const ctx = cMap.getContext('2d')!;
+  const cBump = document.createElement('canvas'); cBump.width = cBump.height = size;
+  const bctx = cBump.getContext('2d')!;
+  const cRough = document.createElement('canvas'); cRough.width = cRough.height = size;
+  const rctx = cRough.getContext('2d')!;
+
+  ctx.fillStyle = '#111419'; ctx.fillRect(0, 0, size, size);
+  bctx.fillStyle = '#383838'; bctx.fillRect(0, 0, size, size);
+  rctx.fillStyle = '#707070'; rctx.fillRect(0, 0, size, size);
+
+  // Authentic 2x2 diagonal twill weave
+  for (let gy = 0; gy < size / cell; gy++) {
+    for (let gx = 0; gx < size / cell; gx++) {
+      const x = gx * cell;
+      const y = gy * cell;
+      const phase = (gx + gy) & 3;
+      const horiz = phase < 2;
+
+      const grad = horiz
         ? ctx.createLinearGradient(x, y, x + cell, y)
         : ctx.createLinearGradient(x, y, x, y + cell);
-      g.addColorStop(0.0, '#101318');
-      g.addColorStop(0.5, horiz ? '#262b33' : '#1f242c');
-      g.addColorStop(1.0, '#0e1116');
-      ctx.fillStyle = g;
+      grad.addColorStop(0.0, '#0d1015');
+      grad.addColorStop(0.28, horiz ? '#262c36' : '#1e242d');
+      grad.addColorStop(0.55, horiz ? '#313946' : '#242b35');
+      grad.addColorStop(1.0, '#0c0f14');
+      ctx.fillStyle = grad;
       ctx.fillRect(x, y, cell, cell);
 
-      const bg = horiz
+      // Subtle micro-filament sheen lines
+      ctx.fillStyle = 'rgba(255,255,255,0.035)';
+      if (horiz) {
+        ctx.fillRect(x + 1, y + 2, cell - 2, 1);
+        ctx.fillRect(x + 1, y + 5, cell - 2, 1);
+      } else {
+        ctx.fillRect(x + 2, y + 1, 1, cell - 2);
+        ctx.fillRect(x + 5, y + 1, 1, cell - 2);
+      }
+
+      const bGrad = horiz
         ? bctx.createLinearGradient(x, y, x + cell, y)
         : bctx.createLinearGradient(x, y, x, y + cell);
-      bg.addColorStop(0.0, '#202020');
-      bg.addColorStop(0.5, '#d8d8d8');
-      bg.addColorStop(1.0, '#202020');
-      bctx.fillStyle = bg;
+      bGrad.addColorStop(0.0, '#222222');
+      bGrad.addColorStop(0.5, '#dcdcdc');
+      bGrad.addColorStop(1.0, '#222222');
+      bctx.fillStyle = bGrad;
       bctx.fillRect(x, y, cell, cell);
+
+      rctx.fillStyle = horiz ? '#5a5a5a' : '#7a7a7a';
+      rctx.fillRect(x, y, cell, cell);
     }
   }
-  const map = new THREE.CanvasTexture(c);
-  map.wrapS = map.wrapT = THREE.RepeatWrapping;
-  map.repeat.set(6, 6);
-  map.anisotropy = 4;
-  const bump = new THREE.CanvasTexture(cb);
-  bump.wrapS = bump.wrapT = THREE.RepeatWrapping;
-  bump.repeat.set(6, 6);
-  return { map, bump };
+
+  const configure = (canvas: HTMLCanvasElement, isColor: boolean) => {
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(5, 5);
+    tex.anisotropy = 4;
+    if (isColor) tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  };
+
+  return {
+    map: configure(cMap, true),
+    bump: configure(cBump, false),
+    rough: configure(cRough, false),
+  };
 }
 
 function createBrushedMetalTexture(): THREE.CanvasTexture {
-  const w = 256, h = 256;
+  const w = 256;
+  const h = 256;
   const c = document.createElement('canvas'); c.width = w; c.height = h;
   const ctx = c.getContext('2d')!;
-  ctx.fillStyle = '#787878'; ctx.fillRect(0, 0, w, h);
+  const rand = createSeededRandom(42071);
+
+  ctx.fillStyle = '#787878';
+  ctx.fillRect(0, 0, w, h);
   for (let y = 0; y < h; y++) {
-    const v = 96 + Math.floor(Math.random() * 68);
-    ctx.fillStyle = `rgb(${v},${v},${v})`;
+    const base = 104 + Math.floor(rand() * 44);
+    ctx.fillStyle = `rgb(${base},${base},${base})`;
     ctx.fillRect(0, y, w, 1);
+    for (let s = 0; s < 3; s++) {
+      const sx = Math.floor(rand() * w);
+      const sw = 24 + Math.floor(rand() * 96);
+      const v = Math.min(220, base + 20 + Math.floor(rand() * 28));
+      ctx.fillStyle = `rgba(${v},${v},${v},0.42)`;
+      ctx.fillRect(sx, y, sw, 1);
+    }
   }
+
   const tex = new THREE.CanvasTexture(c);
   tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
   tex.repeat.set(3, 3);
+  tex.anisotropy = 4;
   return tex;
 }
 
+function createCompoundEyeTextures(): { map: THREE.CanvasTexture; bump: THREE.CanvasTexture } {
+  const size = 256;
+  const cMap = document.createElement('canvas'); cMap.width = cMap.height = size;
+  const ctx = cMap.getContext('2d')!;
+  const cBump = document.createElement('canvas'); cBump.width = cBump.height = size;
+  const bctx = cBump.getContext('2d')!;
+
+  const bg = ctx.createLinearGradient(0, 0, 0, size);
+  bg.addColorStop(0.0, '#093842');
+  bg.addColorStop(0.5, '#072730');
+  bg.addColorStop(1.0, '#041820');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, size, size);
+
+  bctx.fillStyle = '#303030';
+  bctx.fillRect(0, 0, size, size);
+
+  const r = 6.5;
+  const dx = r * 1.5;
+  const dy = r * Math.sqrt(3);
+  const cols = Math.ceil(size / dx) + 2;
+  const rows = Math.ceil(size / dy) + 2;
+
+  for (let row = -1; row < rows; row++) {
+    for (let col = -1; col < cols; col++) {
+      const cx = col * dx;
+      const cy = row * dy + ((col & 1) ? dy * 0.5 : 0);
+
+      // Ommatidium iridescent micro-lens fill
+      const radGrad = ctx.createRadialGradient(cx - r * 0.2, cy - r * 0.22, 0.5, cx, cy, r * 0.95);
+      radGrad.addColorStop(0.0, 'rgba(84, 240, 224, 0.58)');
+      radGrad.addColorStop(0.45, 'rgba(18, 128, 136, 0.52)');
+      radGrad.addColorStop(1.0, 'rgba(5, 28, 36, 0.92)');
+
+      ctx.beginPath();
+      bctx.beginPath();
+      for (let k = 0; k < 6; k++) {
+        const a = (k * Math.PI) / 3;
+        const px = cx + r * 0.90 * Math.cos(a);
+        const py = cy + r * 0.90 * Math.sin(a);
+        if (k === 0) {
+          ctx.moveTo(px, py);
+          bctx.moveTo(px, py);
+        } else {
+          ctx.lineTo(px, py);
+          bctx.lineTo(px, py);
+        }
+      }
+      ctx.closePath();
+      ctx.fillStyle = radGrad;
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(4, 18, 24, 0.85)';
+      ctx.lineWidth = 1.1;
+      ctx.stroke();
+
+      // Convex micro-lens bump dome
+      const bGrad = bctx.createRadialGradient(cx, cy, 0.4, cx, cy, r * 0.92);
+      bGrad.addColorStop(0.0, '#f2f2f2');
+      bGrad.addColorStop(0.75, '#929292');
+      bGrad.addColorStop(1.0, '#1e1e1e');
+      bctx.closePath();
+      bctx.fillStyle = bGrad;
+      bctx.fill();
+    }
+  }
+
+  const map = new THREE.CanvasTexture(cMap);
+  map.wrapS = map.wrapT = THREE.RepeatWrapping;
+  map.repeat.set(3, 3);
+  map.anisotropy = 4;
+  map.colorSpace = THREE.SRGBColorSpace;
+
+  const bump = new THREE.CanvasTexture(cBump);
+  bump.wrapS = bump.wrapT = THREE.RepeatWrapping;
+  bump.repeat.set(3, 3);
+  bump.anisotropy = 4;
+
+  return { map, bump };
+}
+
+/**
+ * Generates biological Odonata wing venation (1024x512, flipY = false so y=0 maps strictly
+ * to UV v=0 leading edge, placing Costa, Nodus, and Pterostigma accurately on the leading edge!).
+ */
+function createWingVenationTextures(): {
+  beautyMap: THREE.CanvasTexture;
+  cpMap: THREE.CanvasTexture;
+  roughMap: THREE.CanvasTexture;
+  bumpMap: THREE.CanvasTexture;
+} {
+  const w = 1024;
+  const h = 512;
+  const rand = createSeededRandom(90817);
+
+  const makeCanvas = () => {
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    return c;
+  };
+
+  const cBeauty = makeCanvas();
+  const cCp = makeCanvas();
+  const cRough = makeCanvas();
+  const cBump = makeCanvas();
+
+  const bCtx = cBeauty.getContext('2d')!;
+  const cpCtx = cCp.getContext('2d')!;
+  const rCtx = cRough.getContext('2d')!;
+  const uCtx = cBump.getContext('2d')!;
+
+  // 1) Base translucent gossamer membrane (Beauty) & high-clarity heatmap base (Cp)
+  const memGrad = bCtx.createLinearGradient(0, 0, w, h * 0.85);
+  memGrad.addColorStop(0.0, 'rgba(232, 245, 250, 0.34)');
+  memGrad.addColorStop(0.45, 'rgba(216, 240, 248, 0.24)');
+  memGrad.addColorStop(1.0, 'rgba(202, 232, 246, 0.30)');
+  bCtx.fillStyle = memGrad;
+  bCtx.fillRect(0, 0, w, h);
+
+  // Delicate biological warm-amber basal tint near wing root
+  const basalGrad = bCtx.createRadialGradient(w * 0.04, h * 0.28, 12, w * 0.08, h * 0.35, w * 0.26);
+  basalGrad.addColorStop(0.0, 'rgba(222, 162, 72, 0.36)');
+  basalGrad.addColorStop(0.55, 'rgba(208, 158, 86, 0.14)');
+  basalGrad.addColorStop(1.0, 'rgba(208, 158, 86, 0.0)');
+  bCtx.fillStyle = basalGrad;
+  bCtx.fillRect(0, 0, w, h);
+
+  // Cp heatmap membrane base (neutral bright white so vertexColors read vividly)
+  cpCtx.fillStyle = 'rgba(246, 250, 255, 0.72)';
+  cpCtx.fillRect(0, 0, w, h);
+
+  // Roughness: glossy gossamer membrane (dark = low roughness ~0.12), matte veins (bright ~0.72)
+  rCtx.fillStyle = '#202020';
+  rCtx.fillRect(0, 0, w, h);
+
+  // Bump: flat membrane = mid-dark, raised structural veins = bright
+  uCtx.fillStyle = '#505050';
+  uCtx.fillRect(0, 0, w, h);
+
+  // Helper to stroke simultaneously across beauty, cp, roughness, and bump canvases
+  const strokeAll = (
+    drawPath: (c: CanvasRenderingContext2D) => void,
+    lineWidth: number,
+    colorBeauty: string,
+    colorCp: string,
+    roughVal: string,
+    bumpVal: string,
+  ) => {
+    const apply = (c: CanvasRenderingContext2D, col: string, lw: number) => {
+      c.save();
+      c.beginPath();
+      drawPath(c);
+      c.strokeStyle = col;
+      c.lineWidth = lw;
+      c.lineCap = 'round';
+      c.lineJoin = 'round';
+      c.stroke();
+      c.restore();
+    };
+    apply(bCtx, colorBeauty, lineWidth);
+    apply(cpCtx, colorCp, lineWidth);
+    apply(rCtx, roughVal, lineWidth + 0.8);
+    apply(uCtx, bumpVal, lineWidth + 0.6);
+  };
+
+  // 2) Biological polygonal / irregular-hexagonal cell reticulation (watertight Y-junction mesh)
+  const rows = 15;
+  const cols = 38;
+  const gridX: number[][] = [];
+  const gridY: number[][] = [];
+
+  for (let r = 0; r <= rows; r++) {
+    const rx: number[] = [];
+    const ry: number[] = [];
+    // Non-linear vertical compression toward leading & trailing edges
+    const vNorm = r / rows;
+    const yBase = 48 + Math.pow(vNorm, 0.94) * (h - 56);
+    for (let c = 0; c <= cols; c++) {
+      const uNorm = c / cols;
+      const stagger = (r & 1) ? 0.5 / cols : 0;
+      const jitterScale = (0.35 + 0.55 * vNorm) * (1 - 0.3 * Math.abs(uNorm - 0.5));
+      const jx = (rand() - 0.5) * (w / cols) * 0.58 * jitterScale;
+      const jy = (rand() - 0.5) * ((h - 56) / rows) * 0.52 * jitterScale;
+      rx.push(THREE.MathUtils.clamp((uNorm + stagger) * w + jx, 0, w));
+      ry.push(THREE.MathUtils.clamp(yBase + jy, 44, h - 4));
+    }
+    gridX.push(rx);
+    gridY.push(ry);
+  }
+
+  // Draw fine polygonal cell web (organic 120-deg Y-junctions)
+  const drawWeb = (c: CanvasRenderingContext2D) => {
+    for (let r = 0; r < rows; r++) {
+      for (let col = 0; col < cols; col++) {
+        const x0 = gridX[r][col];
+        const y0 = gridY[r][col];
+        // Horizontal-ish chord rib
+        c.moveTo(x0, y0);
+        c.lineTo(gridX[r][col + 1], gridY[r][col + 1]);
+        // Alternating diagonal cell wall creating true hexagonal/pentagonal facets
+        if (((r + col) & 1) === 0) {
+          c.moveTo(x0, y0);
+          c.lineTo(gridX[r + 1][col], gridY[r + 1][col]);
+        } else {
+          c.moveTo(gridX[r][col + 1], gridY[r][col + 1]);
+          c.lineTo(gridX[r + 1][col], gridY[r + 1][col]);
+        }
+      }
+    }
+  };
+  strokeAll(
+    drawWeb,
+    1.15,
+    'rgba(18, 28, 36, 0.52)',
+    'rgba(14, 22, 30, 0.42)',
+    'rgba(165, 165, 165, 0.55)',
+    'rgba(155, 155, 155, 0.55)',
+  );
+
+  // 3) Antenodal & postnodal costal ladder cross-veins along leading edge (v = 0.02..0.14)
+  const drawCostalLadder = (c: CanvasRenderingContext2D) => {
+    for (let i = 1; i < 34; i++) {
+      const u = i / 34;
+      if (u > 0.75 && u < 0.89) continue; // skip inside pterostigma
+      const xTop = u * w;
+      const slant = u < 0.52 ? -6 : -10;
+      const yMid = 34 + 14 * Math.sin(u * Math.PI * 0.75);
+      c.moveTo(xTop, 7);
+      c.lineTo(xTop + slant, yMid);
+      if (i % 2 === 0 && u < 0.88) {
+        c.moveTo(xTop + slant, yMid);
+        c.lineTo(xTop + slant * 1.4, yMid + 26 + 18 * u);
+      }
+    }
+  };
+  strokeAll(
+    drawCostalLadder,
+    1.55,
+    'rgba(16, 24, 30, 0.76)',
+    'rgba(12, 18, 24, 0.68)',
+    'rgba(185, 185, 185, 0.75)',
+    'rgba(185, 185, 185, 0.78)',
+  );
+
+  // 4) Primary longitudinal structural veins (Costa, Subcosta, Radius, Media, Cubitus, Anal)
+  const primaryVeins: { lw: number; pts: [number, number, number, number, number, number] }[] = [
+    // Costa (leading edge carbon spar edge)
+    { lw: 9.0, pts: [0, 5, w * 0.52, 6, w, 12] },
+    // Subcosta (terminates cleanly into Nodus at u=0.52)
+    { lw: 4.0, pts: [0, 32, w * 0.28, 30, w * 0.52, 11] },
+    // Radius R1 (passes beneath Nodus straight through Pterostigma to tip)
+    { lw: 4.8, pts: [0, 56, w * 0.52, 34, w, 46] },
+    // Radial sector (IR2 / R3 branching toward wingtip)
+    { lw: 3.4, pts: [w * 0.14, 72, w * 0.56, 84, w * 0.98, 128] },
+    { lw: 2.8, pts: [w * 0.26, 98, w * 0.62, 142, w * 0.96, 224] },
+    // Media (M4 sweeping toward posterior margin)
+    { lw: 3.1, pts: [0, 126, w * 0.44, 178, w * 0.88, 322] },
+    // Cubitus (CuP arching into mid-trailing edge)
+    { lw: 2.7, pts: [0, 188, w * 0.34, 266, w * 0.70, 442] },
+    // Anal loop veins (structuring the hindwing anal lobe)
+    { lw: 2.4, pts: [0, 268, w * 0.22, 355, w * 0.48, 496] },
+    { lw: 2.0, pts: [0, 358, w * 0.14, 432, w * 0.28, 504] },
+    // Trailing edge marginal border vein
+    { lw: 2.6, pts: [0, h - 5, w * 0.52, h - 6, w, h - 10] },
+  ];
+
+  for (const vein of primaryVeins) {
+    const [x0, y0, cx, cy, x1, y1] = vein.pts;
+    strokeAll(
+      (c) => { c.moveTo(x0, y0); c.quadraticCurveTo(cx, cy, x1, y1); },
+      vein.lw,
+      'rgba(16, 22, 28, 0.92)',
+      'rgba(10, 14, 20, 0.88)',
+      '#b8b8b8',
+      '#e4e4e4',
+    );
+  }
+
+  // 5) Nodus mechanical hinge reinforcement (at u = 0.52, leading edge)
+  const nodX = w * 0.52;
+  const drawNodus = (c: CanvasRenderingContext2D, fill: string, stroke: string) => {
+    c.save();
+    c.beginPath();
+    c.moveTo(nodX - 10, 2);
+    c.lineTo(nodX + 12, 2);
+    c.lineTo(nodX + 6, 30);
+    c.lineTo(nodX - 14, 26);
+    c.closePath();
+    c.fillStyle = fill;
+    c.fill();
+    c.strokeStyle = stroke;
+    c.lineWidth = 2.0;
+    c.stroke();
+    c.restore();
+  };
+  drawNodus(bCtx, 'rgba(205, 118, 42, 0.90)', 'rgba(24, 30, 36, 0.95)');
+  drawNodus(cpCtx, 'rgba(180, 108, 42, 0.85)', 'rgba(18, 22, 28, 0.92)');
+  drawNodus(rCtx, '#a0a0a0', '#c8c8c8');
+  drawNodus(uCtx, '#f0f0f0', '#ffffff');
+
+  // 6) Pterostigma aerodynamic mass-balance patch (u = 0.76..0.88, leading edge)
+  const ptX = w * 0.76;
+  const ptW = w * 0.125;
+  const drawPterostigma = (c: CanvasRenderingContext2D, fill: string, accent: string) => {
+    c.save();
+    c.beginPath();
+    c.moveTo(ptX + 4, 5);
+    c.lineTo(ptX + ptW, 7);
+    c.lineTo(ptX + ptW - 8, 40);
+    c.lineTo(ptX - 4, 38);
+    c.closePath();
+    c.fillStyle = fill;
+    c.fill();
+    c.strokeStyle = accent;
+    c.lineWidth = 2.8;
+    c.stroke();
+    c.restore();
+  };
+  drawPterostigma(bCtx, 'rgba(20, 25, 32, 0.94)', '#e09338');
+  drawPterostigma(cpCtx, 'rgba(24, 30, 38, 0.90)', '#d98a30');
+  drawPterostigma(rCtx, '#8c8c8c', '#b8b8b8');
+  drawPterostigma(uCtx, '#dedede', '#ffffff');
+
+  const finalize = (canvas: HTMLCanvasElement, isColor: boolean) => {
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.flipY = false; // Critical: UV v=0 is Leading Edge (y=0 on canvas)
+    tex.anisotropy = 8;
+    if (isColor) tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  };
+
+  return {
+    beautyMap: finalize(cBeauty, true),
+    cpMap: finalize(cCp, true),
+    roughMap: finalize(cRough, false),
+    bumpMap: finalize(cBump, false),
+  };
+}
+
+function createTextureBundle(): TextureBundle {
+  const carbon = createCarbonWeaveTextures();
+  const brushedMetal = createBrushedMetalTexture();
+  const eye = createCompoundEyeTextures();
+  const wing = createWingVenationTextures();
+
+  return {
+    carbonMap: carbon.map,
+    carbonBump: carbon.bump,
+    carbonRough: carbon.rough,
+    brushedMetal,
+    eyeMap: eye.map,
+    eyeBump: eye.bump,
+    wingBeautyMap: wing.beautyMap,
+    wingCpMap: wing.cpMap,
+    wingRoughMap: wing.roughMap,
+    wingBumpMap: wing.bumpMap,
+    all: [
+      carbon.map,
+      carbon.bump,
+      carbon.rough,
+      brushedMetal,
+      eye.map,
+      eye.bump,
+      wing.beautyMap,
+      wing.cpMap,
+      wing.roughMap,
+      wing.bumpMap,
+    ],
+  };
+}
+
+/** Rich multi-panel aerospace wind-tunnel studio PMREM environment for crisp metallic reflections. */
 function createStudioEnvMap(renderer: THREE.WebGLRenderer): THREE.Texture {
   const pmrem = new THREE.PMREMGenerator(renderer);
   const envScene = new THREE.Scene();
-  envScene.background = new THREE.Color(0x0b1016);
+  envScene.background = new THREE.Color(0x0d141d);
+
   const tmpGeos: THREE.BufferGeometry[] = [];
   const tmpMats: THREE.Material[] = [];
-  const addP = (w: number, h: number, col: number, pos: [number, number, number], rot: [number, number, number]) => {
+
+  // Soft architectural zenith-to-floor ambient shell so chrome & titanium never reflect dead black
+  const shellGeo = new THREE.SphereGeometry(24, 24, 16);
+  const shellMat = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    vertexShader: `varying vec3 vP; void main(){ vP = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+    fragmentShader: `
+      varying vec3 vP;
+      void main() {
+        float y = vP.y;
+        vec3 floorCol = vec3(0.06, 0.08, 0.11);
+        vec3 horizCol = vec3(0.14, 0.21, 0.28);
+        vec3 zenCol   = vec3(0.18, 0.24, 0.32);
+        vec3 col = y < 0.0 ? mix(horizCol, floorCol, smoothstep(0.0, -0.7, y))
+                           : mix(horizCol, zenCol, smoothstep(0.0, 0.85, y));
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `,
+  });
+  tmpGeos.push(shellGeo);
+  tmpMats.push(shellMat);
+  envScene.add(new THREE.Mesh(shellGeo, shellMat));
+
+  const addLightPanel = (
+    w: number,
+    h: number,
+    col: number,
+    pos: [number, number, number],
+    rot: [number, number, number],
+  ) => {
     const geo = new THREE.PlaneGeometry(w, h);
     const mat = new THREE.MeshBasicMaterial({ color: col, side: THREE.DoubleSide });
     tmpGeos.push(geo);
@@ -108,117 +662,1419 @@ function createStudioEnvMap(renderer: THREE.WebGLRenderer): THREE.Texture {
     m.rotation.set(...rot);
     envScene.add(m);
   };
-  // Precision aerospace softbox strips for crisp anodized reflections
-  addP(18, 4.5, 0xf2f7fc, [0, 12, 2], [Math.PI / 2, 0, 0]);
-  addP(14, 2.2, 0xdbeafe, [0, 10, -7], [Math.PI / 2.4, 0, 0]);
-  addP(14, 3.2, 0x67d8e8, [12, 4.5, 1], [0, -Math.PI / 2, 0]);
-  addP(14, 2.8, 0xe8a15a, [-12, 3.5, -2], [0, Math.PI / 2, 0]);
-  addP(12, 2.5, 0x526a85, [0, 2.5, 13], [0, Math.PI, 0]);
-  addP(24, 24, 0x10151c, [0, -6, 0], [-Math.PI / 2, 0, 0]);
-  const rt = pmrem.fromScene(envScene, 0.035);
+
+  // Overhead precision bay light strips
+  addLightPanel(20, 4.2, 0xf8fbff, [0, 12, 2.5], [Math.PI / 2, 0, 0]);
+  addLightPanel(16, 2.4, 0xdbeafe, [0, 10.5, -7.5], [Math.PI / 2.35, 0, 0]);
+  addLightPanel(14, 1.8, 0xfef3c7, [0, 9.5, 9.5], [Math.PI / 1.7, 0, 0]);
+  // Grazing cyan-teal starboard & warm copper-tungsten port rim strips
+  addLightPanel(15, 3.6, 0x72e6ee, [13, 4.2, 1.0], [0, -Math.PI / 2, 0]);
+  addLightPanel(15, 3.0, 0xf0aa62, [-13, 3.8, -1.5], [0, Math.PI / 2, 0]);
+  addLightPanel(13, 2.4, 0x7aa2c8, [0, 3.0, 14], [0, Math.PI, 0]);
+  // Soft cool bounce card underneath
+  addLightPanel(24, 24, 0x16212e, [0, -7, 0], [-Math.PI / 2, 0, 0]);
+
+  const rt = pmrem.fromScene(envScene, 0.032);
   tmpGeos.forEach((g) => g.dispose());
   tmpMats.forEach((m) => m.dispose());
   pmrem.dispose();
   return rt.texture;
 }
 
-function createVenationTexture(): THREE.CanvasTexture {
-  const w = 512, h = 256;
-  const c = document.createElement('canvas');
-  c.width = w;
-  c.height = h;
-  const ctx = c.getContext('2d')!;
-  const bg = ctx.createLinearGradient(0, 0, w, h);
-  bg.addColorStop(0.0, 'rgba(215, 245, 248, 0.74)');
-  bg.addColorStop(0.5, 'rgba(195, 232, 245, 0.56)');
-  bg.addColorStop(1.0, 'rgba(175, 218, 242, 0.70)');
-  ctx.fillStyle = bg;
-  ctx.fillRect(0, 0, w, h);
+/* ============================================================================
+ * 3. Dynamic Tapered Curved Carbon Wing Spar (Zero-Gap Membrane Lock)
+ * ========================================================================== */
 
-  ctx.strokeStyle = 'rgba(24, 38, 48, 0.36)';
-  ctx.lineWidth = 1.0;
-  for (let x = 10; x < w; x += 14) {
-    ctx.beginPath(); ctx.moveTo(x, 4); ctx.quadraticCurveTo(x - 8, h * 0.5, x - 20, h - 4); ctx.stroke();
-  }
-  for (let y = 16; y < h; y += 22) {
-    ctx.beginPath(); ctx.moveTo(0, y); ctx.bezierCurveTo(w * 0.35, y - 6, w * 0.7, y + 8, w, y * 0.85); ctx.stroke();
-  }
-  ctx.strokeStyle = 'rgba(18, 24, 30, 0.88)';
-  const drawMain = (lw: number, y0: number, ym: number, y1: number) => {
-    ctx.lineWidth = lw; ctx.beginPath(); ctx.moveTo(0, y0); ctx.quadraticCurveTo(w * 0.52, ym, w, y1); ctx.stroke();
-  };
-  drawMain(6.5, 4, 4, 8);
-  drawMain(3.2, 22, 26, 36);
-  drawMain(2.6, 52, 68, 92);
-  drawMain(2.2, 95, 130, 175);
-  drawMain(1.8, 150, 195, 238);
+const SPAR_SIDES = 6;
+const SPAR_COS = Array.from({ length: SPAR_SIDES }, (_, k) => Math.cos((k / SPAR_SIDES) * Math.PI * 2));
+const SPAR_SIN = Array.from({ length: SPAR_SIDES }, (_, k) => Math.sin((k / SPAR_SIDES) * Math.PI * 2));
 
-  // Nodus & Pterostigma
-  ctx.fillStyle = 'rgba(225, 110, 28, 0.88)';
-  ctx.fillRect(w * 0.50, 0, 12, 18);
-  ctx.fillStyle = 'rgba(22, 26, 32, 0.94)';
-  ctx.fillRect(w * 0.77, 2, w * 0.125, 26);
-  ctx.strokeStyle = '#ff9d1c';
-  ctx.lineWidth = 2.5;
-  ctx.strokeRect(w * 0.77, 2, w * 0.125, 26);
+class CurvedSparMesh {
+  public readonly mesh: THREE.Mesh;
+  private readonly stations: number;
+  private readonly posAttr: THREE.BufferAttribute;
+  private readonly normAttr: THREE.BufferAttribute;
+  private readonly baseRadius: number;
+  private readonly tipRadius: number;
 
-  const tex = new THREE.CanvasTexture(c);
-  tex.anisotropy = 4;
-  return tex;
-}
+  constructor(stations: number, baseRadius: number, tipRadius: number, material: THREE.Material) {
+    this.stations = stations;
+    this.baseRadius = baseRadius;
+    this.tipRadius = tipRadius;
 
-function createCompoundEyeTexture(): THREE.CanvasTexture {
-  const c = document.createElement('canvas');
-  c.width = c.height = 128;
-  const ctx = c.getContext('2d')!;
-  ctx.fillStyle = '#092a30';
-  ctx.fillRect(0, 0, 128, 128);
-  ctx.strokeStyle = 'rgba(56, 235, 210, 0.44)';
-  ctx.lineWidth = 1;
-  const r = 6, dx = r * 1.5, dy = r * Math.sqrt(3);
-  for (let row = -1; row < 16; row++) {
-    for (let col = -1; col < 16; col++) {
-      const cx = col * dx;
-      const cy = row * dy + (col % 2 ? dy * 0.5 : 0);
-      ctx.beginPath();
-      for (let k = 0; k < 6; k++) {
-        const a = (k * Math.PI) / 3;
-        const px = cx + r * 0.9 * Math.cos(a);
-        const py = cy + r * 0.9 * Math.sin(a);
-        if (k === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    const vertCount = stations * SPAR_SIDES;
+    const positions = new Float32Array(vertCount * 3);
+    const normals = new Float32Array(vertCount * 3);
+    const indices: number[] = [];
+
+    for (let i = 0; i < stations - 1; i++) {
+      const r0 = i * SPAR_SIDES;
+      const r1 = (i + 1) * SPAR_SIDES;
+      for (let k = 0; k < SPAR_SIDES; k++) {
+        const kn = (k + 1) % SPAR_SIDES;
+        const a = r0 + k;
+        const b = r1 + k;
+        const c = r1 + kn;
+        const d = r0 + kn;
+        // Outward winding verified for right-handed (U, V, T) frame
+        indices.push(a, d, b, d, c, b);
       }
-      ctx.closePath();
-      ctx.stroke();
     }
+
+    const geo = new THREE.BufferGeometry();
+    this.posAttr = new THREE.BufferAttribute(positions, 3);
+    this.normAttr = new THREE.BufferAttribute(normals, 3);
+    geo.setAttribute('position', this.posAttr);
+    geo.setAttribute('normal', this.normAttr);
+    geo.setIndex(indices);
+
+    this.mesh = new THREE.Mesh(geo, material);
+    this.mesh.castShadow = true;
+    this.mesh.frustumCulled = false;
   }
-  const tex = new THREE.CanvasTexture(c);
-  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(3, 3);
-  return tex;
+
+  /** Sweeps the tapered circular profile directly along a flat XYZ spine array (zero allocations). */
+  public updateFromSpine(spine: Float32Array): void {
+    const pos = this.posAttr.array as Float32Array;
+    const norm = this.normAttr.array as Float32Array;
+    const n = this.stations;
+    const invN = 1 / Math.max(1, n - 1);
+
+    for (let i = 0; i < n; i++) {
+      const iPrev = Math.max(0, i - 1) * 3;
+      const iNext = Math.min(n - 1, i + 1) * 3;
+      const iCurr = i * 3;
+
+      let tx = spine[iNext] - spine[iPrev];
+      let ty = spine[iNext + 1] - spine[iPrev + 1];
+      let tz = spine[iNext + 2] - spine[iPrev + 2];
+      const tLen = Math.hypot(tx, ty, tz);
+      if (tLen > 1e-6) {
+        tx /= tLen; ty /= tLen; tz /= tLen;
+      } else {
+        tx = 1; ty = 0; tz = 0;
+      }
+
+      // Reference vector perpendicular to spanwise tangent
+      const refX = 0;
+      const refY = Math.abs(tz) > 0.9 ? 1 : 0;
+      const refZ = Math.abs(tz) > 0.9 ? 0 : 1;
+
+      // U = normalize(T x ref)
+      let ux = ty * refZ - tz * refY;
+      let uy = tz * refX - tx * refZ;
+      let uz = tx * refY - ty * refX;
+      const uLen = Math.hypot(ux, uy, uz) || 1;
+      ux /= uLen; uy /= uLen; uz /= uLen;
+
+      // V = T x U (completes right-handed orthonormal frame U, V, T)
+      const vx = ty * uz - tz * uy;
+      const vy = tz * ux - tx * uz;
+      const vz = tx * uy - ty * ux;
+
+      const t = i * invN;
+      const radius = this.baseRadius + (this.tipRadius - this.baseRadius) * Math.pow(t, 0.82);
+      const px = spine[iCurr];
+      const py = spine[iCurr + 1];
+      const pz = spine[iCurr + 2];
+
+      const baseVert = i * SPAR_SIDES;
+      for (let k = 0; k < SPAR_SIDES; k++) {
+        const c = SPAR_COS[k];
+        const s = SPAR_SIN[k];
+        const nx = ux * c + vx * s;
+        const ny = uy * c + vy * s;
+        const nz = uz * c + vz * s;
+        const o = (baseVert + k) * 3;
+        norm[o] = nx;
+        norm[o + 1] = ny;
+        norm[o + 2] = nz;
+        pos[o] = px + nx * radius;
+        pos[o + 1] = py + ny * radius;
+        pos[o + 2] = pz + nz * radius;
+      }
+    }
+
+    this.posAttr.needsUpdate = true;
+    this.normAttr.needsUpdate = true;
+  }
 }
 
-function colorFromScalar(norm: number): [number, number, number] {
-  const t = Math.max(0, Math.min(1, norm));
-  if (t < 0.5) {
-    const u = t / 0.5;
-    return [0.18 + 0.08 * u, 0.80 + 0.12 * u, 0.92 - 0.38 * u]; // cyan -> emerald
-  }
-  const u = (t - 0.5) / 0.5;
-  return [0.26 + 0.74 * u, 0.92 - 0.55 * u, 0.54 - 0.42 * u];   // emerald -> amber/red
-}
+/* ============================================================================
+ * 4. Sculpted Biomimetic Dragonfly 3D Rig
+ * ========================================================================== */
 
-interface WingObj {
+interface WingAssembly {
   wIdx: number;
   isHind: boolean;
-  side: number;
+  side: 1 | -1;
+  mesh: THREE.Mesh;
   geo: THREE.BufferGeometry;
-  leadSpar: THREE.Mesh;
-  midSpar: THREE.Mesh;
-  rootActuator: THREE.Mesh;
+  leadSpar: CurvedSparMesh;
+  midSpar: CurvedSparMesh;
+  rootGimbal: THREE.Group;
+  pitchRotor: THREE.Group;
   faultHalo: THREE.Mesh;
   pushrod: THREE.Mesh;
+  hornClevis: THREE.Mesh;
   tipWorld: THREE.Vector3;
+  vectorOriginWorld: THREE.Vector3;
+  leadSpine: Float32Array;
+  midSpine: Float32Array;
 }
+
+class DragonflyRig {
+  public readonly craftRoot = new THREE.Group();
+  public readonly modelGroup = new THREE.Group();
+  public readonly wingTipWorlds: THREE.Vector3[] = [];
+  public readonly wingVectorOrigins: THREE.Vector3[] = [];
+
+  private readonly crankFore: THREE.Group;
+  private readonly crankHind: THREE.Group;
+  private readonly legGroups: THREE.Group[] = [];
+  private readonly legBasePitch: number[] = [];
+  private readonly abdSegments: THREE.Group[] = [];
+  private readonly abdWeights: number[] = [];
+  private readonly wings: WingAssembly[] = [];
+  private readonly tailLedMat: THREE.MeshStandardMaterial;
+  private readonly wingBeautyMat: THREE.MeshPhysicalMaterial;
+  private readonly wingCpMat: THREE.MeshPhysicalMaterial;
+
+  // Scratch vectors (zero per-frame allocations)
+  private readonly _upY = new THREE.Vector3(0, 1, 0);
+  private readonly _dir = new THREE.Vector3();
+  private readonly _pinF = new THREE.Vector3();
+  private readonly _pinH = new THREE.Vector3();
+  private readonly _pHorn = new THREE.Vector3();
+  private readonly _pTip = new THREE.Vector3();
+  private readonly _pMidOrigin = new THREE.Vector3();
+  private readonly _rgb: RGBTuple = [1, 1, 1];
+
+  constructor(textures: TextureBundle) {
+    this.modelGroup.scale.setScalar(VIS_SCALE);
+    this.craftRoot.add(this.modelGroup);
+
+    const mat = {
+      titanium: new THREE.MeshStandardMaterial({
+        color: 0x485463,
+        metalness: 0.88,
+        roughness: 0.30,
+        roughnessMap: textures.brushedMetal,
+        bumpMap: textures.brushedMetal,
+        bumpScale: 0.0014,
+      }),
+      darkTitanium: new THREE.MeshStandardMaterial({
+        color: 0x262e38,
+        metalness: 0.82,
+        roughness: 0.36,
+        roughnessMap: textures.brushedMetal,
+      }),
+      carbon: new THREE.MeshPhysicalMaterial({
+        color: 0x2a303a,
+        map: textures.carbonMap,
+        bumpMap: textures.carbonBump,
+        bumpScale: 0.0020,
+        roughnessMap: textures.carbonRough,
+        metalness: 0.18,
+        roughness: 0.42,
+        clearcoat: 0.55,
+        clearcoatRoughness: 0.22,
+      }),
+      alloy: new THREE.MeshStandardMaterial({
+        color: 0xb6c2d0,
+        metalness: 0.94,
+        roughness: 0.20,
+        roughnessMap: textures.brushedMetal,
+      }),
+      chrome: new THREE.MeshStandardMaterial({
+        color: 0xedf3fa,
+        metalness: 0.98,
+        roughness: 0.08,
+      }),
+      copper: new THREE.MeshStandardMaterial({
+        color: 0xc9823c,
+        metalness: 0.84,
+        roughness: 0.26,
+        roughnessMap: textures.brushedMetal,
+      }),
+      eye: new THREE.MeshPhysicalMaterial({
+        color: 0x104c56,
+        map: textures.eyeMap,
+        bumpMap: textures.eyeBump,
+        bumpScale: 0.0028,
+        metalness: 0.48,
+        roughness: 0.09,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.04,
+        iridescence: 0.92,
+        iridescenceIOR: 1.44,
+        iridescenceThicknessRange: [220, 520],
+        emissive: 0x052830,
+        emissiveIntensity: 0.48,
+      }),
+      visor: new THREE.MeshPhysicalMaterial({
+        color: 0x0a1018,
+        metalness: 0.35,
+        roughness: 0.08,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.05,
+      }),
+      ledCyan: new THREE.MeshStandardMaterial({
+        color: 0x4ae0f0,
+        emissive: 0x38d0e4,
+        emissiveIntensity: 2.1,
+        roughness: 0.2,
+      }),
+      ledAmber: new THREE.MeshStandardMaterial({
+        color: 0xf5a63c,
+        emissive: 0xee962c,
+        emissiveIntensity: 2.0,
+        roughness: 0.2,
+      }),
+      ledRed: new THREE.MeshStandardMaterial({
+        color: 0xf04850,
+        emissive: 0xf0444c,
+        emissiveIntensity: 2.2,
+        roughness: 0.2,
+      }),
+      faultMat: new THREE.MeshBasicMaterial({
+        color: 0xf43f5e,
+        transparent: true,
+        opacity: 0.82,
+        depthWrite: false,
+      }),
+    };
+    this.tailLedMat = mat.ledRed;
+
+    // Dual wing materials: crystal iridescent gossamer vs scientific high-readability Cp heatmap
+    this.wingBeautyMat = new THREE.MeshPhysicalMaterial({
+      color: 0xffffff,
+      map: textures.wingBeautyMap,
+      roughnessMap: textures.wingRoughMap,
+      bumpMap: textures.wingBumpMap,
+      bumpScale: 0.0014,
+      vertexColors: true,
+      roughness: 0.85, // multiplied by wingRoughMap (0.12 on glass cells, 0.72 on carbon veins)
+      metalness: 0.06,
+      clearcoat: 0.90,
+      clearcoatRoughness: 0.10,
+      iridescence: 0.96,
+      iridescenceIOR: 1.38,
+      iridescenceThicknessRange: [190, 480],
+      sheen: 0.35,
+      sheenColor: new THREE.Color(0x7be8f6),
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.94,
+      depthWrite: false,
+    });
+
+    this.wingCpMat = new THREE.MeshPhysicalMaterial({
+      color: 0xffffff,
+      map: textures.wingCpMap,
+      roughnessMap: textures.wingRoughMap,
+      bumpMap: textures.wingBumpMap,
+      bumpScale: 0.0012,
+      vertexColors: true,
+      roughness: 0.72,
+      metalness: 0.04,
+      clearcoat: 0.45,
+      clearcoatRoughness: 0.20,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.92,
+      depthWrite: false,
+    });
+
+    const mk = (
+      parent: THREE.Object3D,
+      geo: THREE.BufferGeometry,
+      material: THREE.Material,
+      pos: [number, number, number] = [0, 0, 0],
+      rot?: [number, number, number],
+      scale?: [number, number, number],
+    ) => {
+      const mesh = new THREE.Mesh(geo, material);
+      mesh.position.set(...pos);
+      if (rot) mesh.rotation.set(...rot);
+      if (scale) mesh.scale.set(...scale);
+      mesh.castShadow = true;
+      parent.add(mesh);
+      return mesh;
+    };
+
+    // --- A. Sculpted Monocoque Synthorax ---
+    const thoraxProfile = [
+      new THREE.Vector2(0.004, 0.138),
+      new THREE.Vector2(0.013, 0.128),
+      new THREE.Vector2(0.023, 0.108),
+      new THREE.Vector2(0.031, 0.072),
+      new THREE.Vector2(0.033, 0.030),
+      new THREE.Vector2(0.031, -0.018),
+      new THREE.Vector2(0.026, -0.064),
+      new THREE.Vector2(0.019, -0.098),
+      new THREE.Vector2(0.013, -0.114),
+    ];
+    const thoraxGeo = new THREE.LatheGeometry(thoraxProfile, 28);
+    thoraxGeo.rotateX(Math.PI / 2);
+    mk(this.modelGroup, thoraxGeo, mat.titanium, [0, 0, 0], undefined, [0.92, 1.05, 1.0]);
+
+    // Sleek contoured lateral aerospace fairing panels (replaces boxy side slabs)
+    const sidePodGeo = new THREE.CapsuleGeometry(0.0075, 0.095, 8, 14);
+    sidePodGeo.rotateX(Math.PI / 2);
+    const sideAccentGeo = new THREE.CapsuleGeometry(0.0032, 0.076, 6, 10);
+    sideAccentGeo.rotateX(Math.PI / 2);
+    for (const sx of [-1, 1] as const) {
+      mk(this.modelGroup, sidePodGeo, mat.darkTitanium, [sx * 0.026, -0.003, 0.010], [0.06, sx * -0.04, 0], [0.55, 1.05, 1.0]);
+      mk(this.modelGroup, sideAccentGeo, mat.copper, [sx * 0.029, 0.006, 0.016], [0.05, sx * -0.04, 0], [0.65, 0.85, 1.0]);
+    }
+
+    // Streamlined Ventral Carbon Avionics & LiPo Pod (replaces sharp ventral box)
+    const bellyGeo = new THREE.CapsuleGeometry(0.0145, 0.105, 10, 18);
+    bellyGeo.rotateX(Math.PI / 2);
+    mk(this.modelGroup, bellyGeo, mat.carbon, [0, -0.026, 0.008], [0.04, 0, 0], [0.95, 0.70, 1.0]);
+    const strapGeo = new THREE.TorusGeometry(0.0138, 0.0014, 8, 20);
+    mk(this.modelGroup, strapGeo, mat.alloy, [0, -0.026, 0.042], [0, 0, 0], [0.98, 0.72, 1.0]);
+    mk(this.modelGroup, strapGeo, mat.alloy, [0, -0.026, -0.026], [0, 0, 0], [0.98, 0.72, 1.0]);
+
+    // Beveled Dorsal Carbon Drive Cowl (replaces sharp rectangular plate)
+    const cowlShape = new THREE.Shape();
+    const cw = 0.019;
+    const cl = 0.078;
+    const cr = 0.008;
+    cowlShape.moveTo(-cw + cr, -cl);
+    cowlShape.lineTo(cw - cr, -cl);
+    cowlShape.quadraticCurveTo(cw, -cl, cw, -cl + cr);
+    cowlShape.lineTo(cw, cl - cr);
+    cowlShape.quadraticCurveTo(cw, cl, cw - cr, cl);
+    cowlShape.lineTo(-cw + cr, cl);
+    cowlShape.quadraticCurveTo(-cw, cl, -cw, cl - cr);
+    cowlShape.lineTo(-cw, -cl + cr);
+    cowlShape.quadraticCurveTo(-cw, -cl, -cw + cr, -cl);
+
+    const cowlGeo = new THREE.ExtrudeGeometry(cowlShape, {
+      depth: 0.006,
+      bevelEnabled: true,
+      bevelThickness: 0.0025,
+      bevelSize: 0.0025,
+      bevelSegments: 2,
+    });
+    cowlGeo.rotateX(Math.PI / 2);
+    mk(this.modelGroup, cowlGeo, mat.carbon, [0, 0.032, 0.008]);
+
+    // --- B. Panoramic Biomimetic Compound-Eye Head (+Z = 0.148) ---
+    const neckGeo = new THREE.CylinderGeometry(0.011, 0.013, 0.022, 14);
+    neckGeo.rotateX(Math.PI / 2);
+    mk(this.modelGroup, neckGeo, mat.darkTitanium, [0, 0.007, 0.132]);
+    mk(this.modelGroup, new THREE.TorusGeometry(0.0115, 0.0016, 8, 18), mat.copper, [0, 0.007, 0.136]);
+
+    const head = new THREE.Group();
+    head.position.set(0, 0.009, 0.148);
+    this.modelGroup.add(head);
+
+    // Sculpted carbon cranium core (no rectangular box)
+    mk(head, new THREE.SphereGeometry(0.021, 20, 16), mat.darkTitanium, [0, 0.001, -0.001], undefined, [0.90, 0.80, 0.96]);
+    // Glossy optical-flow front visor & dorsal anodized crest
+    mk(head, new THREE.SphereGeometry(0.017, 16, 12), mat.visor, [0, -0.003, 0.010], undefined, [0.85, 0.62, 0.72]);
+    const crestGeo = new THREE.CapsuleGeometry(0.0042, 0.020, 6, 12);
+    crestGeo.rotateX(Math.PI / 2);
+    mk(head, crestGeo, mat.copper, [0, 0.018, 0.001], [-0.14, 0, 0], [1.1, 0.72, 1.0]);
+
+    // Twin massive holoptic compound eyes wrapping seamlessly around the brow
+    const eyeGeo = new THREE.SphereGeometry(0.0225, 24, 18);
+    const sensorRimGeo = new THREE.TorusGeometry(0.0052, 0.0011, 8, 16);
+    for (const sx of [-1, 1] as const) {
+      mk(head, eyeGeo, mat.eye, [sx * 0.0148, 0.003, 0.006], [0.06, sx * 0.24, sx * -0.10], [0.84, 1.06, 0.95]);
+      // Subtle flush lower optical-flow sensor ring
+      mk(head, sensorRimGeo, mat.alloy, [sx * 0.0095, -0.007, 0.020], [0.15, sx * 0.32, 0]);
+    }
+    // Understated micro brow status light pipe
+    const browBar = new THREE.CapsuleGeometry(0.0012, 0.012, 4, 8);
+    browBar.rotateZ(Math.PI / 2);
+    mk(head, browBar, mat.ledCyan, [0, -0.002, 0.0225]);
+
+    // Precision pitot-static airspeed probe with copper mounting ferrule
+    const ferruleGeo = new THREE.CylinderGeometry(0.0028, 0.0034, 0.008, 10);
+    ferruleGeo.rotateX(Math.PI / 2);
+    mk(head, ferruleGeo, mat.copper, [0, -0.008, 0.024]);
+    const pitotGeo = new THREE.CylinderGeometry(0.0011, 0.0017, 0.042, 8);
+    pitotGeo.rotateX(Math.PI / 2);
+    mk(head, pitotGeo, mat.chrome, [0, -0.008, 0.046]);
+
+    // --- C. Dual CNC Crank-Rocker Drive Towers ---
+    const buildDriveTower = (zPos: number, ledMat: THREE.Material): THREE.Group => {
+      // Machined flanged bearing boss on dorsal spine
+      const bossGeo = new THREE.CylinderGeometry(0.0145, 0.0165, 0.011, 20);
+      bossGeo.rotateX(Math.PI / 2);
+      mk(this.modelGroup, bossGeo, mat.darkTitanium, [0, 0.033, zPos]);
+      mk(this.modelGroup, new THREE.TorusGeometry(0.0132, 0.0015, 8, 22), mat.alloy, [0, 0.033, zPos + 0.0045]);
+
+      const crank = new THREE.Group();
+      crank.position.set(0, 0.033, zPos);
+      this.modelGroup.add(crank);
+
+      // Rotating CNC counterweighted flywheel hub
+      const hubGeo = new THREE.CylinderGeometry(0.0112, 0.0112, 0.0055, 18);
+      hubGeo.rotateX(Math.PI / 2);
+      mk(crank, hubGeo, mat.alloy);
+
+      // Sculpted eccentric crank arm linking hub to crank pin
+      const armGeo = new THREE.CapsuleGeometry(0.0028, 0.009, 6, 10);
+      mk(crank, armGeo, mat.titanium, [0, 0.0045, 0.0025], undefined, [1.0, 1.0, 0.55]);
+
+      // Offset crank pin (spanned by left & right pushrods at z +/- 0.0022)
+      const pinGeo = new THREE.CylinderGeometry(0.0024, 0.0024, 0.011, 10);
+      pinGeo.rotateX(Math.PI / 2);
+      mk(crank, pinGeo, mat.chrome, [0, 0.009, 0]);
+      mk(crank, new THREE.TorusGeometry(0.0032, 0.0009, 6, 14), ledMat, [0, 0.009, 0.0055]);
+
+      return crank;
+    };
+
+    this.crankFore = buildDriveTower(FORE_Z, mat.ledCyan);
+    this.crankHind = buildDriveTower(HIND_Z, mat.ledAmber);
+
+    // --- D. 6 Articulated Connected Biomimetic Landing Legs ---
+    const jointGeo = new THREE.SphereGeometry(0.0024, 8, 8);
+    const buildSegment = (
+      parent: THREE.Object3D,
+      p0: THREE.Vector3,
+      p1: THREE.Vector3,
+      r0: number,
+      r1: number,
+      segMat: THREE.Material,
+    ) => {
+      const segLen = p0.distanceTo(p1);
+      const geo = new THREE.CylinderGeometry(r1, r0, segLen, 7);
+      const mesh = new THREE.Mesh(geo, segMat);
+      mesh.castShadow = true;
+      this.alignSegment(mesh, p0, p1, segLen);
+      parent.add(mesh);
+    };
+
+    const legBlueprints: {
+      mountZ: number;
+      basePitch: number;
+      pts: [number, number, number][];
+    }[] = [
+      // Fore pair: tucked forward beneath the head in natural Odonata flight posture
+      {
+        mountZ: 0.072,
+        basePitch: 0.0,
+        pts: [
+          [0.015, -0.022, 0.0],
+          [0.028, -0.044, 0.016],
+          [0.022, -0.058, 0.044],
+          [0.014, -0.054, 0.062],
+        ],
+      },
+      // Mid pair: swept cleanly down and slightly aft
+      {
+        mountZ: 0.026,
+        basePitch: 0.0,
+        pts: [
+          [0.017, -0.024, 0.0],
+          [0.032, -0.048, -0.008],
+          [0.025, -0.066, 0.018],
+          [0.018, -0.067, 0.038],
+        ],
+      },
+      // Hind pair: longest raptorial legs gracefully swept backward
+      {
+        mountZ: -0.022,
+        basePitch: 0.0,
+        pts: [
+          [0.015, -0.022, 0.0],
+          [0.030, -0.046, -0.028],
+          [0.024, -0.068, -0.056],
+          [0.016, -0.072, -0.080],
+        ],
+      },
+    ];
+
+    for (const bp of legBlueprints) {
+      for (const sx of [-1, 1] as const) {
+        const legPivot = new THREE.Group();
+        legPivot.position.set(0, 0, bp.mountZ);
+        this.modelGroup.add(legPivot);
+
+        const vPts = bp.pts.map(([x, y, z]) => new THREE.Vector3(sx * x, y, z));
+        buildSegment(legPivot, vPts[0], vPts[1], 0.0022, 0.0017, mat.carbon);
+        buildSegment(legPivot, vPts[1], vPts[2], 0.0017, 0.0013, mat.alloy);
+        buildSegment(legPivot, vPts[2], vPts[3], 0.0012, 0.0008, mat.darkTitanium);
+
+        // Articulated spherical knuckles at every leg bend
+        mk(legPivot, jointGeo, mat.copper, [vPts[1].x, vPts[1].y, vPts[1].z]);
+        mk(legPivot, jointGeo, mat.alloy, [vPts[2].x, vPts[2].y, vPts[2].z], undefined, [0.82, 0.82, 0.82]);
+
+        this.legGroups.push(legPivot);
+        this.legBasePitch.push(bp.basePitch);
+      }
+    }
+
+    // --- E. 7-Segment Articulated Exoskeleton Abdomen + Airfoil Cerci ---
+    const segCount = 7;
+    const rawWeights = Array.from({ length: segCount }, (_, i) => 0.58 + 0.84 * (i / (segCount - 1)));
+    const weightSum = rawWeights.reduce((acc, v) => acc + v, 0);
+    for (let i = 0; i < segCount; i++) {
+      this.abdWeights.push((rawWeights[i] / weightSum) * segCount);
+    }
+
+    // Sculpted airfoil blade shape for twin tail cerci
+    const cercusShape = new THREE.Shape();
+    cercusShape.moveTo(0, 0);
+    cercusShape.quadraticCurveTo(0.0042, -0.012, 0.0028, -0.036);
+    cercusShape.quadraticCurveTo(0.0012, -0.048, 0.0, -0.052);
+    cercusShape.quadraticCurveTo(-0.0022, -0.032, -0.0020, -0.010);
+    cercusShape.closePath();
+    const cercusGeo = new THREE.ExtrudeGeometry(cercusShape, {
+      depth: 0.0014,
+      bevelEnabled: true,
+      bevelThickness: 0.0006,
+      bevelSize: 0.0006,
+      bevelSegments: 2,
+    });
+    cercusGeo.rotateX(Math.PI / 2);
+
+    let parentNode: THREE.Object3D = this.modelGroup;
+    for (let i = 0; i < segCount; i++) {
+      const segLen = 0.043;
+      const r0 = 0.0128 * Math.pow(0.885, i);
+      const r1 = 0.0128 * Math.pow(0.885, i + 1);
+      const rMid = (r0 + r1) * 0.525;
+
+      const piv = new THREE.Group();
+      piv.rotation.order = 'YXZ';
+      piv.position.set(0, i === 0 ? 0.001 : 0, i === 0 ? -0.109 : -segLen);
+      parentNode.add(piv);
+
+      // Barrel-contoured exoskeleton armor segment
+      const segPts = [
+        new THREE.Vector2(r0 * 0.86, 0.0),
+        new THREE.Vector2(r0 * 1.02, -segLen * 0.12),
+        new THREE.Vector2(rMid, -segLen * 0.52),
+        new THREE.Vector2(r1 * 1.03, -segLen * 0.90),
+        new THREE.Vector2(r1 * 0.84, -segLen),
+      ];
+      const segGeo = new THREE.LatheGeometry(segPts, 16);
+      segGeo.rotateX(Math.PI / 2);
+      mk(piv, segGeo, i % 2 === 0 ? mat.titanium : mat.carbon, [0, 0, 0], undefined, [0.94, 1.04, 1.0]);
+
+      // Fine dorsal ridge spine along top of each segment
+      const ridgeGeo = new THREE.CapsuleGeometry(0.0013, segLen * 0.72, 4, 6);
+      ridgeGeo.rotateX(Math.PI / 2);
+      mk(piv, ridgeGeo, mat.darkTitanium, [0, rMid * 0.94, -segLen * 0.50]);
+
+      // Articulation collar ring
+      mk(
+        piv,
+        new THREE.TorusGeometry(r0 * 0.98, 0.0013, 8, 16),
+        i === 1 || i === 4 || i === 6 ? mat.copper : mat.alloy,
+        [0, 0, -0.002],
+        undefined,
+        [0.95, 1.04, 1.0],
+      );
+
+      if (i === segCount - 1) {
+        // Sculpted twin aerodynamic cerci blades + dorsal epiproct + flush ruby strobe
+        for (const sx of [-1, 1] as const) {
+          mk(
+            piv,
+            cercusGeo,
+            mat.copper,
+            [sx * 0.0045, 0.0012, -segLen + 0.002],
+            [0.06, sx * -0.24, sx * 0.16],
+          );
+        }
+        mk(piv, new THREE.ConeGeometry(0.0034, 0.016, 8), mat.darkTitanium, [0, 0.001, -segLen - 0.006], [-Math.PI / 2, 0, 0]);
+        mk(piv, new THREE.SphereGeometry(0.0036, 12, 10), mat.ledRed, [0, 0.0035, -segLen - 0.002]);
+      }
+
+      this.abdSegments.push(piv);
+      parentNode = piv;
+    }
+
+    // --- F. 4 High-Res Venated Aeroelastic Wings + Curved Spars + Spanwise Root Gimbals ---
+    const rodGeo = new THREE.CylinderGeometry(0.0015, 0.0015, 1.0, 8);
+    const hornGeo = new THREE.SphereGeometry(0.0028, 10, 8);
+    const housingGeo = new THREE.CylinderGeometry(0.0068, 0.0074, 0.016, 14);
+    housingGeo.rotateZ(Math.PI / 2); // Properly aligned along spanwise X axis!
+    const collarGeo = new THREE.TorusGeometry(0.0066, 0.0014, 8, 16);
+    collarGeo.rotateY(Math.PI / 2);
+    const shaftGeo = new THREE.CylinderGeometry(0.0036, 0.0032, 0.016, 10);
+    shaftGeo.rotateZ(Math.PI / 2);
+    const haloGeo = new THREE.TorusGeometry(0.018, 0.0022, 8, 24);
+    haloGeo.rotateY(Math.PI / 2);
+
+    for (const cfg of WING_CONFIGS) {
+      const vCnt = (WING_NS + 1) * (WING_NC + 1);
+      const pos = new Float32Array(vCnt * 3);
+      const col = new Float32Array(vCnt * 3);
+      const uvs = new Float32Array(vCnt * 2);
+      const idx: number[] = [];
+
+      for (let i = 0; i <= WING_NS; i++) {
+        for (let j = 0; j <= WING_NC; j++) {
+          const k = i * (WING_NC + 1) + j;
+          uvs[k * 2] = i / WING_NS;
+          uvs[k * 2 + 1] = j / WING_NC; // v=0 Leading Edge, v=1 Trailing Edge
+          col[k * 3] = 0.94;
+          col[k * 3 + 1] = 0.97;
+          col[k * 3 + 2] = 1.0;
+        }
+      }
+
+      for (let i = 0; i < WING_NS; i++) {
+        for (let j = 0; j < WING_NC; j++) {
+          const a = i * (WING_NC + 1) + j;
+          const b = (i + 1) * (WING_NC + 1) + j;
+          const c = (i + 1) * (WING_NC + 1) + j + 1;
+          const d = i * (WING_NC + 1) + j + 1;
+          // Consistent +Y outward upper normals on BOTH left and right wings
+          if (cfg.side > 0) {
+            idx.push(a, b, d, b, c, d);
+          } else {
+            idx.push(a, d, b, b, d, c);
+          }
+        }
+      }
+
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+      geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+      geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+      geo.setIndex(idx);
+
+      const mesh = new THREE.Mesh(geo, this.wingBeautyMat);
+      mesh.castShadow = true;
+      mesh.frustumCulled = false;
+      this.modelGroup.add(mesh);
+
+      // Dynamically curved carbon spars locked directly to the deforming wing mesh
+      const leadSpar = new CurvedSparMesh(WING_NS + 1, 0.0029, 0.0010, mat.carbon);
+      const midSpar = new CurvedSparMesh(MID_SPAR_STEPS, 0.0016, 0.0007, mat.darkTitanium);
+      this.modelGroup.add(leadSpar.mesh, midSpar.mesh);
+
+      const pushrod = mk(this.modelGroup, rodGeo, mat.chrome);
+      pushrod.frustumCulled = false;
+      const hornClevis = mk(this.modelGroup, hornGeo, mat.alloy);
+
+      // Spanwise CNC Pitch-Servo Gimbal Assembly
+      const zm = cfg.isHind ? HIND_Z : FORE_Z;
+      const ym = cfg.isHind ? HIND_Y : FORE_Y;
+      const rootGimbal = new THREE.Group();
+      rootGimbal.position.set(cfg.side * ROOT_X, ym, zm);
+      this.modelGroup.add(rootGimbal);
+
+      mk(rootGimbal, housingGeo, cfg.isHind ? mat.copper : mat.alloy);
+      mk(rootGimbal, collarGeo, mat.darkTitanium, [cfg.side * 0.006, 0, 0]);
+
+      const pitchRotor = new THREE.Group();
+      rootGimbal.add(pitchRotor);
+      mk(pitchRotor, shaftGeo, mat.titanium, [cfg.side * 0.007, 0, 0]);
+
+      const faultHalo = mk(rootGimbal, haloGeo, mat.faultMat, [cfg.side * 0.005, 0, 0]);
+      faultHalo.visible = false;
+
+      const tipWorld = new THREE.Vector3();
+      const vectorOriginWorld = new THREE.Vector3();
+      this.wingTipWorlds.push(tipWorld);
+      this.wingVectorOrigins.push(vectorOriginWorld);
+
+      this.wings.push({
+        ...cfg,
+        mesh,
+        geo,
+        leadSpar,
+        midSpar,
+        rootGimbal,
+        pitchRotor,
+        faultHalo,
+        pushrod,
+        hornClevis,
+        tipWorld,
+        vectorOriginWorld,
+        leadSpine: new Float32Array((WING_NS + 1) * 3),
+        midSpine: new Float32Array(MID_SPAR_STEPS * 3),
+      });
+    }
+
+    // Initialize clean neutral geometry so frame 0 renders flawlessly before first telemetry packet
+    this.setNeutralPose();
+  }
+
+  private alignSegment(mesh: THREE.Mesh, p1: THREE.Vector3, p2: THREE.Vector3, knownLen?: number): void {
+    this._dir.subVectors(p2, p1);
+    const len = knownLen ?? this._dir.length();
+    if (!Number.isFinite(len) || len < 1e-5) return;
+    mesh.position.addVectors(p1, p2).multiplyScalar(0.5);
+    if (knownLen === undefined) mesh.scale.set(1, len, 1);
+    mesh.quaternion.setFromUnitVectors(this._upY, this._dir.divideScalar(len));
+  }
+
+  public setNeutralPose(): void {
+    this.craftRoot.position.set(0, 2.0, 0);
+    this.craftRoot.quaternion.identity();
+    this.craftRoot.updateMatrixWorld(true);
+    this.updateKinematics({
+      t: 0,
+      psiF: 0,
+      psiH: Math.PI * 0.5,
+      fActHz: 0,
+      airspeedMps: 0,
+      thetaActDeg: [0, 0, 0, 0],
+      abdActDeg: [0, 0],
+      servoHealth: [1, 1, 1, 1],
+      wingBendDeg: [0, 0, 0, 0],
+      strips: [],
+      showCpMap: false,
+    });
+  }
+
+  public updateFromFrame(frame: SimFrame, showCpMap: boolean): void {
+    const [px, py, pz] = frame.pos;
+    const [qw, qx, qy, qz] = frame.quat;
+    this.craftRoot.position.set(px, py, pz);
+    this.craftRoot.quaternion.set(qx, qy, qz, qw);
+    this.craftRoot.updateMatrixWorld(true);
+
+    this.updateKinematics({
+      t: frame.t,
+      psiF: frame.psi_f,
+      psiH: frame.psi_h,
+      fActHz: frame.f_act_hz,
+      airspeedMps: frame.telemetry.airspeed_mps,
+      thetaActDeg: frame.theta_act_deg,
+      abdActDeg: frame.abd_act_deg,
+      servoHealth: frame.servo_health,
+      wingBendDeg: frame.structural?.wing_bend_deg,
+      strips: frame.strips,
+      showCpMap,
+    });
+  }
+
+  private updateKinematics(params: {
+    t: number;
+    psiF: number;
+    psiH: number;
+    fActHz: number;
+    airspeedMps: number;
+    thetaActDeg: readonly number[];
+    abdActDeg: readonly number[];
+    servoHealth: readonly number[];
+    wingBendDeg?: readonly number[];
+    strips: SimFrame['strips'];
+    showCpMap: boolean;
+  }): void {
+    const {
+      t, psiF, psiH, fActHz, airspeedMps,
+      thetaActDeg, abdActDeg, servoHealth, wingBendDeg, strips, showCpMap,
+    } = params;
+
+    // 1) Tail navigation strobe pulse (clean aviation double-flash)
+    const strobePhase = (t * 2.1) % 1.0;
+    const flash = (strobePhase < 0.08 || (strobePhase > 0.16 && strobePhase < 0.24)) ? 3.8 : 0.45;
+    this.tailLedMat.emissiveIntensity = flash;
+
+    // 2) Dual Crank Drives
+    this.crankFore.rotation.z = psiF;
+    this.crankHind.rotation.z = psiH;
+    const pinFX = -Math.sin(psiF) * 0.009;
+    const pinFY = 0.033 + Math.cos(psiF) * 0.009;
+    const pinHX = -Math.sin(psiH) * 0.009;
+    const pinHY = 0.033 + Math.cos(psiH) * 0.009;
+
+    // 3) Subtle airspeed-reactive leg streamlining
+    const legTuck = THREE.MathUtils.clamp(airspeedMps / 7.0, 0, 1) * 0.16;
+    for (let i = 0; i < this.legGroups.length; i++) {
+      this.legGroups[i].rotation.x = this.legBasePitch[i] - legTuck;
+    }
+
+    // 4) 7-Segment Articulated Abdomen (exact normalized deflection + subtle organic rest arch)
+    const nAbd = this.abdSegments.length;
+    const abdP = (abdActDeg[0] * DEG2RAD) / nAbd;
+    const abdY = (abdActDeg[1] * DEG2RAD) / nAbd;
+    for (let i = 0; i < nAbd; i++) {
+      const w = this.abdWeights[i];
+      const naturalArch = -0.014 * (1 - i / nAbd);
+      this.abdSegments[i].rotation.set(abdP * w + naturalArch, abdY * w, 0);
+    }
+
+    // 5) Shared Aero Wing Envelope (synced 1:1 with ubet_sim.py)
+    const ampScale = THREE.MathUtils.clamp(fActHz / 2.2, 0, 1);
+    const cruiseW = 1 - Math.exp(-airspeedMps / 2.2);
+    const ampGain = 1.10 - 0.45 * cruiseW;
+    const pitchTrimGain = 0.22 + 0.78 * cruiseW;
+    const freqRatio = THREE.MathUtils.clamp(fActHz / 12.0, 0, 1.15);
+    const pronAmp = FEATH_NOM * freqRatio * cruiseW;
+    const supAmp =
+      FEATH_NOM * freqRatio +
+      86 * DEG2RAD * (1 - cruiseW) * THREE.MathUtils.clamp(fActHz / 8.0, 0, 1);
+
+    // 6) Update all 4 Wings, Curved Spars, Pushrods, Root Gimbals & Vector Anchor Points in ONE pass
+    for (const wing of this.wings) {
+      const psi = wing.isHind ? psiH : psiF;
+      const baseDih = (wing.isHind ? 2.0 : 4.0) * DEG2RAD;
+      const thetaBias = (thetaActDeg[wing.wIdx] ?? 0) * DEG2RAD;
+      const ampMod = THREE.MathUtils.clamp(1.0 + ampGain * thetaBias, 0.48, 1.55);
+      const thetaPitchEff = thetaBias * pitchTrimGain;
+      const beta = baseDih + AMP_NOM * ampScale * ampMod * Math.cos(psi);
+      const cosB = Math.cos(beta);
+      const sinB = Math.sin(beta);
+
+      const span = wing.isHind ? HIND_SPAN : FORE_SPAN;
+      const zm = wing.isHind ? HIND_Z : FORE_Z;
+      const ym = wing.isHind ? HIND_Y : FORE_Y;
+      const degraded = (servoHealth[wing.wIdx] ?? 1) < 0.85;
+      const bendTipRad = (wingBendDeg?.[wing.wIdx] ?? 0) * DEG2RAD;
+      const tipBendY = Math.sin(bendTipRad) * span * 0.35;
+
+      // Switch between crystal gossamer beauty material and scientific Cp heatmap material
+      const useCp = showCpMap || degraded;
+      wing.mesh.material = useCp ? this.wingCpMat : this.wingBeautyMat;
+
+      // Fault warning halo
+      wing.faultHalo.visible = degraded;
+      if (degraded) {
+        const pulse = 1.0 + 0.22 * Math.sin(t * 18);
+        wing.faultHalo.scale.setScalar(pulse);
+      }
+
+      // Spanwise root pitch gimbal follows flap dihedral & feather twist cleanly
+      wing.rootGimbal.rotation.z = wing.side * beta * 0.65;
+      wing.pitchRotor.rotation.x = -thetaBias;
+
+      // Offset left/right pushrods by +/-2.2mm on the crank pin so they never clip!
+      const pinZ = zm + wing.side * 0.0022;
+      if (wing.isHind) {
+        this._pinH.set(pinHX, pinHY, pinZ);
+      } else {
+        this._pinF.set(pinFX, pinFY, pinZ);
+      }
+      const rHorn = 0.15 * span;
+      this._pHorn.set(
+        wing.side * (ROOT_X + rHorn * cosB),
+        ym + rHorn * sinB * COS_CANT + 0.0055,
+        zm - rHorn * sinB * SIN_CANT + leOffsetAt(0.15, wing.isHind) * 0.45,
+      );
+      wing.hornClevis.position.copy(this._pHorn);
+      this.alignSegment(wing.pushrod, wing.isHind ? this._pinH : this._pinF, this._pHorn);
+
+      // Compute 56% span force-vector anchor directly here (zero duplicate kinematics pass!)
+      const sVec = 0.56;
+      const rVec = sVec * span;
+      this._pMidOrigin.set(
+        wing.side * (ROOT_X + rVec * cosB),
+        ym + rVec * sinB * COS_CANT + tipBendY * (sVec * sVec),
+        zm - rVec * sinB * SIN_CANT,
+      );
+      wing.vectorOriginWorld.copy(this._pMidOrigin).applyMatrix4(this.modelGroup.matrixWorld);
+
+      // Deform wing surface vertices & simultaneously harvest curved spar spines
+      const posArr = wing.geo.attributes.position.array as Float32Array;
+      const colArr = wing.geo.attributes.color.array as Float32Array;
+      const sinPsi = Math.sin(psi);
+      const downMask = Math.max(0, sinPsi);
+      const upMask = Math.max(0, -sinPsi);
+
+      for (let i = 0; i <= WING_NS; i++) {
+        const s = i / WING_NS;
+        const r = s * span;
+        const chord = chordAt(s, wing.isHind);
+        const zLE = leOffsetAt(s, wing.isHind);
+        const zQC = zLE - 0.25 * chord;
+        const bendOff = tipBendY * (s * s);
+
+        const sx = wing.side * (ROOT_X + r * cosB);
+        const sy = ym + r * sinB * COS_CANT + bendOff;
+        const sz = zm - r * sinB * SIN_CANT;
+
+        const tw =
+          thetaPitchEff +
+          (2.0 * DEG2RAD) * (1 - 0.5 * s) +
+          (-pronAmp * downMask + supAmp * upMask) * (0.88 + 0.12 * s);
+        const ct = Math.cos(tw);
+        const st = Math.sin(tw);
+
+        const jStrip = Math.min(7, Math.floor(s * 8));
+        const sd = strips.length === 32 ? strips[wing.wIdx * 8 + jStrip] : undefined;
+
+        if (useCp) {
+          writeCpColor(sd ? sd.aoa : 6, sd ? sd.st : false, degraded, this._rgb);
+        } else {
+          // Natural biomimetic tint: warm basal amber glow -> crisp iridescent silver-cyan tip
+          const basal = Math.max(0, 1 - s * 3.4);
+          if (wing.isHind) {
+            this._rgb[0] = 0.90 + 0.08 * basal;
+            this._rgb[1] = 0.96 - 0.04 * basal;
+            this._rgb[2] = 0.94 - 0.14 * basal;
+          } else {
+            this._rgb[0] = 0.90 + 0.05 * basal;
+            this._rgb[1] = 0.95 - 0.02 * basal;
+            this._rgb[2] = 0.99 - 0.10 * basal;
+          }
+        }
+
+        const fyVal = sd ? sd.fy : 0;
+        const billowScale = 0.022 * chord * Math.tanh(fyVal * 6.0);
+        const corrDecay = (1 - s * 0.65) * 0.0075 * chord;
+
+        for (let j = 0; j <= WING_NC; j++) {
+          const u = j / WING_NC;
+          const dz0 = (0.25 - u) * chord;
+          const camber = 0.045 * chord * 4 * u * (1 - u);
+          const billow = billowScale * u * u;
+          // Subtle biological wing pleating/corrugation that catches grazing rim lights
+          const corrugation = corrDecay * Math.sin(u * Math.PI * 5.0) * Math.sin(u * Math.PI);
+          const hS = camber + billow + corrugation;
+
+          const locZ = sz + zQC + dz0 * ct - hS * st;
+          const locN = dz0 * st + hS * ct;
+          const vx = sx - wing.side * locN * sinB;
+          const vy = sy + locN * cosB;
+
+          const vIdx = i * (WING_NC + 1) + j;
+          const o3 = vIdx * 3;
+          posArr[o3] = vx;
+          posArr[o3 + 1] = vy;
+          posArr[o3 + 2] = locZ;
+          colArr[o3] = this._rgb[0];
+          colArr[o3 + 1] = this._rgb[1];
+          colArr[o3 + 2] = this._rgb[2];
+
+          // Capture exact Leading-Edge spine (j = 0) & Secondary Radial spine (j = 2)
+          if (j === 0) {
+            const s3 = i * 3;
+            wing.leadSpine[s3] = vx;
+            wing.leadSpine[s3 + 1] = vy;
+            wing.leadSpine[s3 + 2] = locZ;
+          } else if (j === 2 && i < MID_SPAR_STEPS) {
+            const s3 = i * 3;
+            wing.midSpine[s3] = vx;
+            wing.midSpine[s3 + 1] = vy;
+            wing.midSpine[s3 + 2] = locZ;
+          }
+        }
+      }
+
+      wing.geo.attributes.position.needsUpdate = true;
+      wing.geo.attributes.color.needsUpdate = true;
+      wing.geo.computeVertexNormals();
+
+      // Lock dynamic curved spars directly onto the freshly computed membrane spines
+      wing.leadSpar.updateFromSpine(wing.leadSpine);
+      wing.midSpar.updateFromSpine(wing.midSpine);
+
+      // World wingtip position directly from leading-edge tip vertex
+      const tipIdx = WING_NS * 3;
+      this._pTip.set(wing.leadSpine[tipIdx], wing.leadSpine[tipIdx + 1], wing.leadSpine[tipIdx + 2]);
+      wing.tipWorld.copy(this._pTip).applyMatrix4(this.modelGroup.matrixWorld);
+    }
+  }
+}
+
+/* ============================================================================
+ * 5. Atmospheric Test-Bay Arena & Precision Spatial Guides
+ * ========================================================================== */
+
+interface ArenaSystem {
+  skyDome: THREE.Mesh;
+  floorMesh: THREE.Mesh;
+  floorUniforms: {
+    uOrigin: { value: THREE.Vector2 };
+    uPingPos: { value: THREE.Vector2 };
+    uPingAge: { value: number };
+  };
+  keyLight: THREE.DirectionalLight;
+  targetMarker: THREE.Group;
+  targetOuterRing: THREE.Mesh;
+  targetInnerRing: THREE.Mesh;
+  targetCore: THREE.Mesh;
+  targetRingMat: THREE.MeshBasicMaterial;
+  targetCoreMat: THREE.MeshBasicMaterial;
+  targetFloorRing: THREE.Mesh;
+  targetStem: THREE.Line;
+  targetStemGeo: THREE.BufferGeometry;
+  targetStemMat: THREE.LineBasicMaterial;
+  plumbLine: THREE.Line;
+  plumbGeo: THREE.BufferGeometry;
+  plumbUniforms: { uOpacity: { value: number } };
+  floorFootprint: THREE.Group;
+  geDisk: THREE.Mesh;
+  geUniforms: { uIntensity: { value: number }; uTime: { value: number } };
+  refPathLine: THREE.Line;
+  ghostLine: THREE.Line;
+}
+
+function createArenaSystem(scene: THREE.Scene): ArenaSystem {
+  // 1) Atmospheric Gradient Sky Dome (seamless horizon blend)
+  const skyDome = new THREE.Mesh(
+    new THREE.SphereGeometry(115, 32, 20),
+    new THREE.ShaderMaterial({
+      side: THREE.BackSide,
+      depthWrite: false,
+      fog: false,
+      vertexShader: `
+        varying vec3 vDir;
+        void main() {
+          vDir = normalize(position);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        varying vec3 vDir;
+        void main() {
+          float h = clamp(vDir.y, -0.3, 1.0);
+          vec3 below   = vec3(0.036, 0.048, 0.066);
+          vec3 horizon = vec3(0.055, 0.078, 0.110);
+          vec3 midSky  = vec3(0.034, 0.054, 0.084);
+          vec3 zenith  = vec3(0.018, 0.028, 0.045);
+          vec3 col = mix(horizon, midSky, smoothstep(0.0, 0.28, max(0.0, h)));
+          col = mix(col, zenith, smoothstep(0.24, 0.85, max(0.0, h)));
+          col = mix(below, col, smoothstep(-0.08, 0.02, h));
+          // Subtle cool atmospheric horizon band
+          float band = exp(-abs(h - 0.035) * 15.0) * 0.028;
+          col += vec3(0.14, 0.38, 0.48) * band;
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `,
+    }),
+  );
+  skyDome.renderOrder = -10;
+  scene.add(skyDome);
+
+  // 2) Balanced 4-Point Aerospace Studio Lighting + Following Shadow Frustum
+  scene.add(new THREE.HemisphereLight(0xd4e8fa, 0x16202c, 0.92));
+
+  const keyLight = new THREE.DirectionalLight(0xfff7ed, 2.45);
+  keyLight.position.set(5.5, 11.0, 6.0);
+  keyLight.castShadow = true;
+  keyLight.shadow.mapSize.set(2048, 2048);
+  keyLight.shadow.bias = -0.0004;
+  keyLight.shadow.normalBias = 0.015;
+  keyLight.shadow.camera.near = 1.0;
+  keyLight.shadow.camera.far = 36.0;
+  Object.assign(keyLight.shadow.camera, { left: -9, right: 9, top: 9, bottom: -9 });
+  scene.add(keyLight);
+  scene.add(keyLight.target);
+
+  const rimCyan = new THREE.DirectionalLight(0x38e8d4, 1.25);
+  rimCyan.position.set(-6.0, 4.0, -5.5);
+  scene.add(rimCyan);
+
+  const rimWarm = new THREE.DirectionalLight(0xff9b4a, 0.78);
+  rimWarm.position.set(-4.5, 2.8, 5.0);
+  scene.add(rimWarm);
+
+  // 3) Unified Anti-Aliased Test-Bay Floor Shader (Grid + 2m/5m/10m Range Rings + Click Ping)
+  const floorUniforms = {
+    uOrigin: { value: new THREE.Vector2(0, 0) },
+    uPingPos: { value: new THREE.Vector2(0, 0) },
+    uPingAge: { value: 9.0 },
+  };
+  const floorMat = new THREE.ShaderMaterial({
+    uniforms: floorUniforms,
+    vertexShader: `
+      varying vec3 vW;
+      void main() {
+        vec4 w = modelMatrix * vec4(position, 1.0);
+        vW = w.xyz;
+        gl_Position = projectionMatrix * viewMatrix * w;
+      }
+    `,
+    fragmentShader: `
+      uniform vec2 uOrigin;
+      uniform vec2 uPingPos;
+      uniform float uPingAge;
+      varying vec3 vW;
+
+      float hash21(vec2 p) {
+        p = fract(p * vec2(123.34, 456.21));
+        p += dot(p, p + 45.32);
+        return fract(p.x * p.y);
+      }
+
+      // Smooth bilinear value noise (eliminates blocky pixel grain when zoomed in)
+      float vnoise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        float a = hash21(i);
+        float b = hash21(i + vec2(1.0, 0.0));
+        float c = hash21(i + vec2(0.0, 1.0));
+        float d = hash21(i + vec2(1.0, 1.0));
+        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+      }
+
+      float gridAA(vec2 p, float stepSize, float lineWidth) {
+        vec2 q = p / stepSize;
+        vec2 deriv = max(fwidth(q), vec2(1e-4));
+        vec2 g = abs(fract(q - 0.5) - 0.5) / deriv;
+        float line = 1.0 - min(min(g.x, g.y) / lineWidth, 1.0);
+        // Suppress moire when cell size approaches sub-pixel scale
+        float aaFade = 1.0 - smoothstep(0.18, 0.55, max(deriv.x, deriv.y));
+        return line * aaFade;
+      }
+
+      float ringAA(float dist, float radius, float widthPx) {
+        float d = abs(dist - radius);
+        float fw = max(fwidth(dist), 0.002);
+        return 1.0 - smoothstep(0.0, fw * widthPx + 0.012, d);
+      }
+
+      void main() {
+        vec2 wz = vW.xz;
+        float distCraft = length(wz - uOrigin);
+        float distHome = length(wz);
+
+        // Subtle matte epoxy aerospace bay floor surface texture
+        float micro = (vnoise(wz * 1.4) * 0.65 + vnoise(wz * 5.2) * 0.35 - 0.5) * 0.011;
+        float spot = exp(-distCraft * distCraft / 42.0) * 0.026;
+
+        // Multi-scale anti-aliased metric laser grid
+        float gMajor = gridAA(wz, 1.0, 1.05);
+        float gMinor = gridAA(wz, 0.25, 0.72) * smoothstep(8.5, 1.2, distCraft);
+
+        // Built-in anti-aliased range rings (2m home emerald, 5m & 10m telemetry cyan)
+        float r2  = ringAA(distHome, 2.0, 1.5);
+        float r5  = ringAA(distHome, 5.0, 1.25);
+        float r10 = ringAA(distHome, 10.0, 1.2);
+
+        // Subtle world origin reference axes (fading softly beyond 14m)
+        float axisFade = smoothstep(18.0, 3.0, distHome);
+        float axisZ = smoothstep(0.016, 0.0, abs(wz.x)) * 0.26 * axisFade;
+        float axisX = smoothstep(0.016, 0.0, abs(wz.y)) * 0.18 * axisFade;
+
+        vec3 col = vec3(0.048, 0.058, 0.072) + micro + spot;
+        col = mix(col, vec3(0.088, 0.125, 0.158), gMinor * 0.34);
+        col = mix(col, vec3(0.135, 0.245, 0.295), gMajor * 0.46);
+        col = mix(col, vec3(0.20, 0.68, 0.54), r2 * 0.44);
+        col = mix(col, vec3(0.22, 0.58, 0.72), (r5 * 0.28 + r10 * 0.20));
+        col = mix(col, vec3(0.76, 0.50, 0.22), axisZ);
+        col = mix(col, vec3(0.22, 0.56, 0.68), axisX);
+
+        // Shift+Click waypoint placement sonar ping ripple
+        if (uPingAge < 0.72) {
+          float pProg = uPingAge / 0.72;
+          float pRad = 0.08 + pProg * 1.15;
+          float pRing = ringAA(length(wz - uPingPos), pRad, 2.2) * (1.0 - pProg);
+          col += vec3(0.22, 0.88, 0.68) * pRing * 0.72;
+        }
+
+        // Seamless distance blend into exact skyDome horizon color
+        vec3 horizon = vec3(0.055, 0.078, 0.110);
+        col = mix(col, horizon, smoothstep(14.0, 48.0, distCraft));
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `,
+  });
+  const floorMesh = new THREE.Mesh(new THREE.PlaneGeometry(180, 180), floorMat);
+  floorMesh.rotation.x = -Math.PI / 2;
+  scene.add(floorMesh);
+
+  // Soft shadow receiver directly above floor shader
+  const shadowFloor = new THREE.Mesh(
+    new THREE.PlaneGeometry(100, 100),
+    new THREE.ShadowMaterial({ opacity: 0.40, depthWrite: false }),
+  );
+  shadowFloor.rotation.x = -Math.PI / 2;
+  shadowFloor.position.y = 0.003;
+  shadowFloor.receiveShadow = true;
+  scene.add(shadowFloor);
+
+  // 4) Precision Holographic Waypoint Beacon (smoothly fades near craft to prevent clipping)
+  const targetMarker = new THREE.Group();
+  const targetRingMat = new THREE.MeshBasicMaterial({
+    color: 0x34d399,
+    transparent: true,
+    opacity: 0.65,
+    depthWrite: false,
+  });
+  const targetOuterRing = new THREE.Mesh(new THREE.TorusGeometry(0.22, 0.006, 8, 36), targetRingMat);
+  targetOuterRing.rotation.x = Math.PI / 2;
+
+  const targetInnerRing = new THREE.Mesh(new THREE.TorusGeometry(0.13, 0.004, 8, 28), targetRingMat);
+  targetInnerRing.rotation.x = Math.PI / 2;
+
+  const targetCoreMat = new THREE.MeshBasicMaterial({
+    color: 0xf5a623,
+    transparent: true,
+    opacity: 0.72,
+    wireframe: true,
+    depthWrite: false,
+  });
+  const targetCore = new THREE.Mesh(new THREE.OctahedronGeometry(0.042), targetCoreMat);
+  targetMarker.add(targetOuterRing, targetInnerRing, targetCore);
+  scene.add(targetMarker);
+
+  const targetFloorRing = new THREE.Mesh(
+    new THREE.RingGeometry(0.17, 0.20, 36),
+    new THREE.MeshBasicMaterial({
+      color: 0x34d399,
+      transparent: true,
+      opacity: 0.28,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    }),
+  );
+  targetFloorRing.rotation.x = -Math.PI / 2;
+  targetFloorRing.position.y = 0.014;
+  scene.add(targetFloorRing);
+
+  const targetStemGeo = new THREE.BufferGeometry();
+  targetStemGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(6), 3));
+  const targetStemMat = new THREE.LineBasicMaterial({
+    color: 0x34d399,
+    transparent: true,
+    opacity: 0.18,
+    depthWrite: false,
+  });
+  const targetStem = new THREE.Line(targetStemGeo, targetStemMat);
+  scene.add(targetStem);
+
+  // 5) Smooth Vertex-Alpha Altitude Drop-Line (zero dashed-line flicker)
+  const plumbGeo = new THREE.BufferGeometry();
+  plumbGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(6), 3));
+  plumbGeo.setAttribute('aAlpha', new THREE.BufferAttribute(new Float32Array([0.0, 1.0]), 1));
+  const plumbUniforms = { uOpacity: { value: 0.36 } };
+  const plumbLine = new THREE.Line(
+    plumbGeo,
+    new THREE.ShaderMaterial({
+      uniforms: plumbUniforms,
+      transparent: true,
+      depthWrite: false,
+      vertexShader: `
+        attribute float aAlpha;
+        varying float vA;
+        void main() {
+          vA = aAlpha;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform float uOpacity;
+        varying float vA;
+        void main() {
+          float fade = smoothstep(0.0, 0.75, vA) * uOpacity;
+          gl_FragColor = vec4(0.96, 0.68, 0.22, fade);
+        }
+      `,
+    }),
+  );
+  scene.add(plumbLine);
+
+  // Subtle floor projection crosshair reticle
+  const floorFootprint = new THREE.Group();
+  floorFootprint.position.y = 0.015;
+  const fpMat = new THREE.MeshBasicMaterial({
+    color: 0xf5a623,
+    transparent: true,
+    opacity: 0.38,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const fpRing = new THREE.Mesh(new THREE.RingGeometry(0.068, 0.088, 28), fpMat);
+  fpRing.rotation.x = -Math.PI / 2;
+  const fpDot = new THREE.Mesh(new THREE.CircleGeometry(0.016, 16), fpMat);
+  fpDot.rotation.x = -Math.PI / 2;
+  floorFootprint.add(fpRing, fpDot);
+  scene.add(floorFootprint);
+
+  // 6) Soft Volumetric Ground-Effect Downwash Cushion Shader Disk
+  const geUniforms = {
+    uIntensity: { value: 0.0 },
+    uTime: { value: 0.0 },
+  };
+  const geDisk = new THREE.Mesh(
+    new THREE.PlaneGeometry(1.5, 1.5),
+    new THREE.ShaderMaterial({
+      uniforms: geUniforms,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      vertexShader: `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv * 2.0 - 1.0;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform float uIntensity;
+        uniform float uTime;
+        varying vec2 vUv;
+        void main() {
+          float r = length(vUv);
+          if (r > 1.0 || uIntensity < 0.005) discard;
+          float envelope = (1.0 - smoothstep(0.18, 1.0, r)) * smoothstep(0.0, 0.22, r);
+          float ripple = 0.55 + 0.45 * sin(r * 16.0 - uTime * 5.2);
+          float core = exp(-r * r * 5.5) * 0.42;
+          float alpha = (envelope * ripple * 0.65 + core) * uIntensity * 0.58;
+          vec3 col = mix(vec3(0.16, 0.85, 0.68), vec3(0.32, 0.92, 0.96), r);
+          gl_FragColor = vec4(col, alpha);
+        }
+      `,
+    }),
+  );
+  geDisk.rotation.x = -Math.PI / 2;
+  geDisk.position.y = 0.012;
+  geDisk.visible = false;
+  scene.add(geDisk);
+
+  // 7) Reference Path & A/B Ghost Comparison Trail
+  const refPathLine = new THREE.Line(
+    new THREE.BufferGeometry(),
+    new THREE.LineDashedMaterial({
+      color: 0x34d399,
+      dashSize: 0.22,
+      gapSize: 0.16,
+      transparent: true,
+      opacity: 0.46,
+      depthWrite: false,
+    }),
+  );
+  scene.add(refPathLine);
+
+  const ghostLine = new THREE.Line(
+    new THREE.BufferGeometry(),
+    new THREE.LineBasicMaterial({
+      color: 0xa78bfa,
+      transparent: true,
+      opacity: 0.68,
+      depthWrite: false,
+    }),
+  );
+  scene.add(ghostLine);
+
+  return {
+    skyDome,
+    floorMesh,
+    floorUniforms,
+    keyLight,
+    targetMarker,
+    targetOuterRing,
+    targetInnerRing,
+    targetCore,
+    targetRingMat,
+    targetCoreMat,
+    targetFloorRing,
+    targetStem,
+    targetStemGeo,
+    targetStemMat,
+    plumbLine,
+    plumbGeo,
+    plumbUniforms,
+    floorFootprint,
+    geDisk,
+    geUniforms,
+    refPathLine,
+    ghostLine,
+  };
+}
+
+/* ============================================================================
+ * 6. Main DragonflyScene Controller (100% API-Compatible)
+ * ========================================================================== */
 
 interface TrailSample {
   x: number;
@@ -229,42 +2085,38 @@ interface TrailSample {
   stall: number;
 }
 
+interface RibbonSample {
+  x: number;
+  y: number;
+  z: number;
+  color: RGBTuple;
+}
+
 export class DragonflyScene {
-  private renderer: THREE.WebGLRenderer;
-  private scene: THREE.Scene;
-  private camera: THREE.PerspectiveCamera;
-  private controls: OrbitControls;
-  private container: HTMLElement;
+  private readonly renderer: THREE.WebGLRenderer;
+  private readonly scene: THREE.Scene;
+  private readonly camera: THREE.PerspectiveCamera;
+  private readonly controls: OrbitControls;
+  private readonly container: HTMLElement;
+  private readonly canvas: HTMLCanvasElement;
 
-  private craftRoot: THREE.Group;
-  private modelGroup: THREE.Group;
-  private crankFore: THREE.Group;
-  private crankHind: THREE.Group;
-  private abdSegments: THREE.Group[] = [];
-  private tailLedMat!: THREE.MeshStandardMaterial;
-  private wings: WingObj[] = [];
-  private NS = 12;
-  private NC = 4;
+  private readonly textures: TextureBundle;
+  private readonly rig: DragonflyRig;
+  private readonly arena: ArenaSystem;
+  private readonly flow: AirflowVisuals;
 
-  // Trajectories & Spatial Guides
+  // Trail history & zero-GC reusable ribbon pool
   private trailSamples: TrailSample[] = [];
-  private plumbGeo: THREE.BufferGeometry;
-  private plumbLine: THREE.Line;
-  private floorFootprint: THREE.Mesh;
-  private geRing: THREE.Mesh;
-  private refPathLine: THREE.Line;
-  private ghostLine: THREE.Line;
-  private targetMarker: THREE.Group;
-  private targetRingMat!: THREE.MeshBasicMaterial;
-  private targetCoreMat!: THREE.MeshBasicMaterial;
-  private targetFloorRing!: THREE.Mesh;
+  private readonly ribbonPool: RibbonSample[];
+  private readonly ribbonActive: RibbonSample[] = [];
+  private readonly wingLifts = [0, 0, 0, 0];
+  private readonly wingThrusts = [0, 0, 0, 0];
+  private readonly wingStalled = [false, false, false, false];
+  private readonly zero4 = [0, 0, 0, 0];
+  private readonly false4 = [false, false, false, false];
+  private lastRefPathSig = '';
 
-  // Optical Flow & Volumetric Arena Visuals
-  private flow: AirflowVisuals;
-  private floorUniforms: { uOrigin: { value: THREE.Vector2 } };
-  private floorMesh: THREE.Mesh;
-
-  // Toggles & Callbacks (clean, unobstructed defaults)
+  // Public Toggles & Callbacks
   public showVectors = false;
   public showWind = true;
   public showVortex = true;
@@ -275,454 +2127,169 @@ export class DragonflyScene {
   public cameraMode: CameraPreset = 'chase';
   public getWaypointAltM: () => number = () => 2.2;
   public onGroundWaypointClick?: (pos: [number, number, number]) => void;
-  private resizeObserver: ResizeObserver | null = null;
 
-  private _upY = new THREE.Vector3(0, 1, 0);
-  private _dir = new THREE.Vector3();
-  private _wingOrigins: THREE.Vector3[] = [
-    new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3(),
-  ];
-  private _pinF = new THREE.Vector3();
-  private _pinH = new THREE.Vector3();
-  private _pHorn = new THREE.Vector3();
-  private _pRoot = new THREE.Vector3();
-  private _pTip = new THREE.Vector3();
-  private _pMid = new THREE.Vector3();
-  private _pMidRoot = new THREE.Vector3();
-  private _headWorld = new THREE.Vector3();
-  private _lookWorld = new THREE.Vector3();
-  private _desPos = new THREE.Vector3();
-  private _camDelta = new THREE.Vector3();
-  private _smoothTarget = new THREE.Vector3(0, 2.0, 0);
-  private _raycaster = new THREE.Raycaster();
-  private _mouseNdc = new THREE.Vector2();
-  private _userOrbiting = false;
-  private _lastSimT = -1;
-  private _lastCraftPos: [number, number, number] | null = null;
-  private _shiftDownPos: { x: number; y: number } | null = null;
+  // Input & Lifecycle
+  private resizeObserver: ResizeObserver | null = null;
+  private lastViewportW = 0;
+  private lastViewportH = 0;
+  private lastRenderMs = performance.now();
+  private ambientTime = 0;
+  private shiftDownPos: { x: number; y: number } | null = null;
+  private readonly raycaster = new THREE.Raycaster();
+  private readonly mouseNdc = new THREE.Vector2();
+
+  // Smooth Camera State
+  private userOrbiting = false;
+  private hasInitialFrame = false;
+  private lastSimT = -1;
+  private lastCraftPos: [number, number, number] | null = null;
+  private lastYawRad = 0;
+  private readonly smoothTarget = new THREE.Vector3(0, 2.0, 0);
+  private readonly craftForward = new THREE.Vector3(0, 0, 1);
+  private readonly headWorld = new THREE.Vector3();
+  private readonly lookWorld = new THREE.Vector3();
+  private readonly desPos = new THREE.Vector3();
+  private readonly camDelta = new THREE.Vector3();
+
+  // Eased Preset Transition State
+  private transitionActive = false;
+  private transitionElapsed = 0;
+  private readonly transitionDuration = 0.38;
+  private readonly transStartOffset = new THREE.Vector3();
+  private readonly transEndOffset = new THREE.Vector3();
+
+  // Bound event listeners for leak-free cleanup in dispose()
+  private readonly handleControlsStart: () => void;
+  private readonly handlePointerDown: (ev: PointerEvent) => void;
+  private readonly handlePointerUp: (ev: PointerEvent) => void;
 
   constructor(canvas: HTMLCanvasElement, container: HTMLElement) {
+    this.canvas = canvas;
     this.container = container;
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+
+    this.renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: true,
+      powerPreference: 'high-performance',
+    });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.22;
+    this.renderer.toneMappingExposure = 1.18;
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x0b1016);
-    this.scene.fog = new THREE.FogExp2(0x0b1016, 0.022);
+    this.scene.background = new THREE.Color(HORIZON_HEX);
+    this.scene.fog = new THREE.FogExp2(HORIZON_HEX, 0.014);
     this.scene.environment = createStudioEnvMap(this.renderer);
 
-    this.camera = new THREE.PerspectiveCamera(46, 1, 0.04, 150);
-    this.camera.position.set(1.6, 2.6, -1.9);
+    this.camera = new THREE.PerspectiveCamera(45, 1, 0.04, 180);
+    this.camera.position.set(1.65, 2.75, -2.05);
+
     this.controls = new OrbitControls(this.camera, canvas);
     this.controls.enableDamping = true;
-    this.controls.dampingFactor = 0.08;
+    this.controls.dampingFactor = 0.075;
     this.controls.maxPolarAngle = Math.PI * 0.492;
-    this.controls.minDistance = 0.45;
-    this.controls.maxDistance = 24.0;
+    this.controls.minDistance = 0.42;
+    this.controls.maxDistance = 26.0;
     this.controls.target.set(0, 2.0, 0);
-    this.controls.addEventListener('start', () => { this._userOrbiting = true; });
 
-    // Shift+Click on 3D ground to place a Click-to-Fly 3D waypoint (ignore Shift+Drag OrbitControls pan!)
-    canvas.addEventListener('pointerdown', (ev) => {
-      this._shiftDownPos = ev.shiftKey ? { x: ev.clientX, y: ev.clientY } : null;
-    });
-    canvas.addEventListener('pointerup', (ev) => {
-      if (!ev.shiftKey || !this._shiftDownPos || !this.onGroundWaypointClick) {
-        this._shiftDownPos = null;
+    this.handleControlsStart = () => {
+      this.userOrbiting = true;
+      this.transitionActive = false;
+    };
+    this.controls.addEventListener('start', this.handleControlsStart);
+
+    // Shift+Click on 3D floor to place waypoint (safely ignores Shift+Drag pan)
+    this.handlePointerDown = (ev: PointerEvent) => {
+      this.shiftDownPos = ev.shiftKey ? { x: ev.clientX, y: ev.clientY } : null;
+    };
+    this.handlePointerUp = (ev: PointerEvent) => {
+      if (!ev.shiftKey || !this.shiftDownPos || !this.onGroundWaypointClick) {
+        this.shiftDownPos = null;
         return;
       }
-      const distPx = Math.hypot(ev.clientX - this._shiftDownPos.x, ev.clientY - this._shiftDownPos.y);
-      this._shiftDownPos = null;
+      const distPx = Math.hypot(ev.clientX - this.shiftDownPos.x, ev.clientY - this.shiftDownPos.y);
+      this.shiftDownPos = null;
       if (distPx > 6) return;
-      const rect = canvas.getBoundingClientRect();
-      this._mouseNdc.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
-      this._mouseNdc.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
-      this._raycaster.setFromCamera(this._mouseNdc, this.camera);
-      const hits = this._raycaster.intersectObject(this.floorMesh);
+
+      const rect = this.canvas.getBoundingClientRect();
+      this.mouseNdc.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
+      this.mouseNdc.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+      this.raycaster.setFromCamera(this.mouseNdc, this.camera);
+      const hits = this.raycaster.intersectObject(this.arena.floorMesh);
       if (hits.length > 0) {
         const pt = hits[0].point;
+        const wx = Math.max(-18, Math.min(18, Math.round(pt.x * 10) / 10));
+        const wz = Math.max(-18, Math.min(18, Math.round(pt.z * 10) / 10));
         const alt = Math.max(0.6, Math.min(8.5, Math.round(this.getWaypointAltM() * 10) / 10));
-        this.onGroundWaypointClick([
-          Math.max(-18, Math.min(18, Math.round(pt.x * 10) / 10)),
-          alt,
-          Math.max(-18, Math.min(18, Math.round(pt.z * 10) / 10)),
-        ]);
+
+        // Visual sonar ping feedback on floor shader
+        this.arena.floorUniforms.uPingPos.value.set(wx, wz);
+        this.arena.floorUniforms.uPingAge.value = 0.0;
+        this.onGroundWaypointClick([wx, alt, wz]);
       }
-    });
+    };
+    canvas.addEventListener('pointerdown', this.handlePointerDown);
+    canvas.addEventListener('pointerup', this.handlePointerUp);
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => this.resize());
       this.resizeObserver.observe(this.container);
     }
 
-    // Lighting
-    this.scene.add(new THREE.HemisphereLight(0xcbe2f5, 0x1a222b, 0.94));
-    const keyLight = new THREE.DirectionalLight(0xfff6eb, 2.35);
-    keyLight.position.set(5.0, 10.0, 5.5);
-    keyLight.castShadow = true;
-    keyLight.shadow.mapSize.set(2048, 2048);
-    keyLight.shadow.camera.near = 0.5;
-    keyLight.shadow.camera.far = 35;
-    Object.assign(keyLight.shadow.camera, { left: -10, right: 10, top: 10, bottom: -10 });
-    this.scene.add(keyLight);
-
-    const rim = new THREE.DirectionalLight(0x2fe6c8, 1.25);
-    rim.position.set(-5, 3.5, -5);
-    this.scene.add(rim);
-    const warm = new THREE.DirectionalLight(0xff9642, 0.72);
-    warm.position.set(-4, 2.5, 4);
-    this.scene.add(warm);
-
-    // Matte Aerospace Test-Bay Floor Shader (subtle micro-grain slate + crisp laser grid)
-    this.floorUniforms = { uOrigin: { value: new THREE.Vector2(0, 0) } };
-    const floorMat = new THREE.ShaderMaterial({
-      uniforms: this.floorUniforms,
-      vertexShader: `varying vec3 vW; void main(){ vec4 w = modelMatrix * vec4(position,1.0); vW = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }`,
-      fragmentShader: `
-        uniform vec2 uOrigin; varying vec3 vW;
-        float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-        float gLine(vec2 p, float s, float lw) {
-          vec2 q = p / s; vec2 g = abs(fract(q - 0.5) - 0.5) / (fwidth(q) + 1e-5);
-          return 1.0 - min(min(g.x, g.y) / lw, 1.0);
-        }
-        void main() {
-          vec2 wz = vW.xz;
-          float d = length(vW.xz - uOrigin);
-          float grain = (hash(floor(wz * 22.0)) - 0.5) * 0.012 * smoothstep(14.0, 2.0, d);
-          float g1 = gLine(wz, 1.0, 1.15);
-          float g2 = gLine(wz, 0.25, 0.75) * smoothstep(7.5, 1.2, d);
-          float axisZ = smoothstep(0.018, 0.0, abs(vW.x)) * 0.34;
-          float axisX = smoothstep(0.018, 0.0, abs(vW.z)) * 0.22;
-          float spot = exp(-d * d / 55.0) * 0.022;
-          vec3 col = vec3(0.056, 0.065, 0.076) + grain + spot;
-          col = mix(col, vec3(0.095, 0.13, 0.155), g2 * 0.36);
-          col = mix(col, vec3(0.14, 0.28, 0.32), g1 * 0.52);
-          col = mix(col, vec3(0.82, 0.55, 0.20), axisZ);
-          col = mix(col, vec3(0.22, 0.68, 0.78), axisX);
-          col = mix(col, vec3(0.043, 0.052, 0.066), smoothstep(11.0, 38.0, d));
-          gl_FragColor = vec4(col, 1.0);
-        }
-      `,
-    });
-    this.floorMesh = new THREE.Mesh(new THREE.PlaneGeometry(160, 160), floorMat);
-    this.floorMesh.rotation.x = -Math.PI / 2;
-    this.scene.add(this.floorMesh);
-
-    const shadowFloor = new THREE.Mesh(new THREE.PlaneGeometry(80, 80), new THREE.ShadowMaterial({ opacity: 0.42 }));
-    shadowFloor.rotation.x = -Math.PI / 2;
-    shadowFloor.position.y = 0.002;
-    shadowFloor.receiveShadow = true;
-    this.scene.add(shadowFloor);
-
-    // Arena Distance Scale Rings (2m, 5m, 10m) around origin home
-    for (const rad of [2.0, 5.0, 10.0]) {
-      const ring = new THREE.Mesh(
-        new THREE.RingGeometry(rad - 0.025, rad + 0.025, 72),
-        new THREE.MeshBasicMaterial({ color: rad === 2.0 ? 0x2fe68b : 0x38c9e8, transparent: true, opacity: rad === 2.0 ? 0.28 : 0.15, side: THREE.DoubleSide }),
-      );
-      ring.rotation.x = -Math.PI / 2;
-      ring.position.y = 0.006;
-      this.scene.add(ring);
-    }
-
-    // Build Complete 3D Dragonfly Model (with 4 crank pushrods & 6 landing legs)
-    this.craftRoot = new THREE.Group();
-    this.scene.add(this.craftRoot);
-    this.modelGroup = new THREE.Group();
-    this.modelGroup.scale.setScalar(VIS_SCALE);
-    this.craftRoot.add(this.modelGroup);
-    const { crankFore, crankHind } = this.buildDragonflyModel();
-    this.crankFore = crankFore;
-    this.crankHind = crankHind;
-
-    // Target Waypoint Beacon (auto-fades near craft so it never clips through the thorax)
-    this.targetMarker = new THREE.Group();
-    this.targetRingMat = new THREE.MeshBasicMaterial({ color: 0x34d399, transparent: true, opacity: 0.65, depthWrite: false });
-    const tRing = new THREE.Mesh(new THREE.TorusGeometry(0.22, 0.008, 8, 32), this.targetRingMat);
-    tRing.rotation.x = Math.PI / 2;
-    this.targetCoreMat = new THREE.MeshBasicMaterial({ color: 0xf5a623, transparent: true, opacity: 0.72, wireframe: true });
-    const tCore = new THREE.Mesh(new THREE.OctahedronGeometry(0.052), this.targetCoreMat);
-    this.targetMarker.add(tRing, tCore);
-    this.scene.add(this.targetMarker);
-
-    this.targetFloorRing = new THREE.Mesh(
-      new THREE.RingGeometry(0.18, 0.21, 32),
-      new THREE.MeshBasicMaterial({ color: 0x34d399, transparent: true, opacity: 0.26, side: THREE.DoubleSide, depthWrite: false }),
-    );
-    this.targetFloorRing.rotation.x = -Math.PI / 2;
-    this.targetFloorRing.position.y = 0.014;
-    this.scene.add(this.targetFloorRing);
-
-    // Subtle Vertical Altitude Drop-Line + Floor Footprint + Ground-Effect Cushion Ring
-    this.plumbGeo = new THREE.BufferGeometry();
-    this.plumbGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(6), 3));
-    this.plumbLine = new THREE.Line(
-      this.plumbGeo,
-      new THREE.LineDashedMaterial({ color: 0xf5a623, dashSize: 0.14, gapSize: 0.12, transparent: true, opacity: 0.24 }),
-    );
-    this.scene.add(this.plumbLine);
-
-    this.floorFootprint = new THREE.Mesh(
-      new THREE.RingGeometry(0.06, 0.095, 24),
-      new THREE.MeshBasicMaterial({ color: 0xf5a623, transparent: true, opacity: 0.36, side: THREE.DoubleSide, depthWrite: false }),
-    );
-    this.floorFootprint.rotation.x = -Math.PI / 2;
-    this.floorFootprint.position.y = 0.015;
-    this.scene.add(this.floorFootprint);
-
-    this.geRing = new THREE.Mesh(
-      new THREE.RingGeometry(0.32, 0.54, 36),
-      new THREE.MeshBasicMaterial({ color: 0x34d399, transparent: true, opacity: 0.0, side: THREE.DoubleSide, depthWrite: false }),
-    );
-    this.geRing.rotation.x = -Math.PI / 2;
-    this.geRing.position.y = 0.012;
-    this.scene.add(this.geRing);
-
-    // 3D Reference Path (dashed) & A/B Ghost Comparison Trail
-    this.refPathLine = new THREE.Line(
-      new THREE.BufferGeometry(),
-      new THREE.LineDashedMaterial({ color: 0x34d399, dashSize: 0.22, gapSize: 0.16, transparent: true, opacity: 0.42 }),
-    );
-    this.scene.add(this.refPathLine);
-
-    this.ghostLine = new THREE.Line(
-      new THREE.BufferGeometry(),
-      new THREE.LineBasicMaterial({ color: 0xa78bfa, transparent: true, opacity: 0.65 }),
-    );
-    this.scene.add(this.ghostLine);
-
-    // Precision Optical Airflow, Ribbons, Volumetric Thermal & 4-Wing Aggregate Vectors
+    // Build Assets, Arena, Biomimetic Dragonfly Rig & Optical Airflow
+    this.textures = createTextureBundle();
+    this.arena = createArenaSystem(this.scene);
+    this.rig = new DragonflyRig(this.textures);
+    this.scene.add(this.rig.craftRoot);
     this.flow = new AirflowVisuals(this.scene);
+
+    // Pre-allocate reusable flight ribbon pool (zero per-frame heap churn)
+    this.ribbonPool = Array.from({ length: MAX_TRAIL }, () => ({
+      x: 0,
+      y: 0,
+      z: 0,
+      color: [0, 0, 0] as RGBTuple,
+    }));
 
     this.resize();
   }
 
-  private buildDragonflyModel() {
-    const mk = (p: THREE.Object3D, geo: THREE.BufferGeometry, m: THREE.Material, pos: [number, number, number] = [0, 0, 0], rot?: [number, number, number]) => {
-      const mesh = new THREE.Mesh(geo, m);
-      mesh.position.set(...pos);
-      if (rot) mesh.rotation.set(...rot);
-      mesh.castShadow = true;
-      p.add(mesh);
-      return mesh;
-    };
-
-    const carbonTex = createCarbonWeaveTexture();
-    const brushedTex = createBrushedMetalTexture();
-
-    const mat = {
-      titanium: new THREE.MeshStandardMaterial({
-        color: 0x3b444f, metalness: 0.86, roughness: 0.34,
-        roughnessMap: brushedTex, bumpMap: brushedTex, bumpScale: 0.0015,
-      }),
-      carbon: new THREE.MeshPhysicalMaterial({
-        color: 0x242932, map: carbonTex.map, bumpMap: carbonTex.bump, bumpScale: 0.0022,
-        metalness: 0.22, roughness: 0.38, clearcoat: 0.42, clearcoatRoughness: 0.26,
-      }),
-      alloy: new THREE.MeshStandardMaterial({
-        color: 0xa4b0be, metalness: 0.92, roughness: 0.24, roughnessMap: brushedTex,
-      }),
-      chrome: new THREE.MeshStandardMaterial({ color: 0xe6edf4, metalness: 0.98, roughness: 0.09 }),
-      amber: new THREE.MeshStandardMaterial({
-        color: 0xb87333, metalness: 0.78, roughness: 0.30, roughnessMap: brushedTex,
-      }),
-      eye: new THREE.MeshPhysicalMaterial({
-        color: 0x0a3d46, map: createCompoundEyeTexture(), metalness: 0.58, roughness: 0.10,
-        clearcoat: 1.0, clearcoatRoughness: 0.05, iridescence: 0.75, iridescenceIOR: 1.45,
-        emissive: 0x05242a, emissiveIntensity: 0.55,
-      }),
-      ledCyan: new THREE.MeshStandardMaterial({ color: 0x38b8c8, emissive: 0x38b8c8, emissiveIntensity: 1.9 }),
-      ledAmber: new THREE.MeshStandardMaterial({ color: 0xe59a3c, emissive: 0xe59a3c, emissiveIntensity: 1.8 }),
-      ledRed: new THREE.MeshStandardMaterial({ color: 0xe5484d, emissive: 0xe5484d, emissiveIntensity: 2.0 }),
-      faultMat: new THREE.MeshBasicMaterial({ color: 0xe5484d, transparent: true, opacity: 0.85 }),
-    };
-    this.tailLedMat = mat.ledRed;
-
-    // Physical thin-film iridescent dragonfly wing membrane
-    const wingMat = new THREE.MeshPhysicalMaterial({
-      color: 0xffffff, map: createVenationTexture(), vertexColors: true,
-      roughness: 0.16, metalness: 0.06, clearcoat: 0.82, clearcoatRoughness: 0.12,
-      iridescence: 0.92, iridescenceIOR: 1.38, iridescenceThicknessRange: [180, 460],
-      sheen: 0.35, sheenColor: new THREE.Color(0x66d9e8),
-      side: THREE.DoubleSide, transparent: true, opacity: 0.80, depthWrite: false,
-    });
-
-    // Thorax
-    const thoraxPts = [
-      new THREE.Vector2(0.008, 0.135),
-      new THREE.Vector2(0.025, 0.105),
-      new THREE.Vector2(0.032, 0.052),
-      new THREE.Vector2(0.030, -0.015),
-      new THREE.Vector2(0.024, -0.075),
-      new THREE.Vector2(0.015, -0.115),
-    ];
-    const thoraxGeo = new THREE.LatheGeometry(thoraxPts, 16);
-    thoraxGeo.rotateX(Math.PI / 2);
-    mk(this.modelGroup, thoraxGeo, mat.titanium);
-    for (const sx of [-1, 1]) {
-      mk(this.modelGroup, new THREE.BoxGeometry(0.008, 0.018, 0.13), mat.amber, [sx * 0.026, -0.004, 0.012]);
-      mk(this.modelGroup, new THREE.BoxGeometry(0.006, 0.008, 0.10), mat.alloy, [sx * 0.029, 0.012, 0.010]);
+  public setReferencePath(points: [number, number, number][]): void {
+    const len = points?.length ?? 0;
+    const sig = len < 2 ? '' : points.map((p) => `${p[0]},${p[1]},${p[2]}`).join(';');
+    if (sig === this.lastRefPathSig) {
+      this.arena.refPathLine.visible = this.showRefPath && len >= 2;
+      return;
     }
-    mk(this.modelGroup, new THREE.BoxGeometry(0.026, 0.020, 0.15), mat.carbon, [0, -0.026, 0.01]);
+    this.lastRefPathSig = sig;
 
-    // 6 Folded Bionic Landing Legs (matching real dragonfly silhouette + landing gear!)
-    const legGeoA = new THREE.CylinderGeometry(0.0018, 0.0015, 0.044, 6);
-    const legGeoB = new THREE.CylinderGeometry(0.0015, 0.0011, 0.052, 6);
-    for (const sx of [-1, 1]) {
-      for (let li = 0; li < 3; li++) {
-        const zOff = 0.072 - li * 0.038;
-        mk(this.modelGroup, legGeoA, mat.carbon, [sx * 0.020, -0.040, zOff], [0.42, 0, sx * -0.42]);
-        mk(this.modelGroup, legGeoB, mat.alloy, [sx * 0.027, -0.054, zOff + 0.020], [-1.05, 0, sx * -0.14]);
-      }
+    this.arena.refPathLine.geometry.dispose();
+    if (len < 2) {
+      this.arena.refPathLine.geometry = new THREE.BufferGeometry();
+      this.arena.refPathLine.visible = false;
+      return;
     }
 
-    // Compound-Eye Optical Head (+Z = 0.15)
-    const head = new THREE.Group();
-    head.position.set(0, 0.008, 0.15);
-    this.modelGroup.add(head);
-    mk(head, new THREE.BoxGeometry(0.036, 0.030, 0.040), mat.titanium);
-    mk(head, new THREE.BoxGeometry(0.022, 0.008, 0.044), mat.amber, [0, 0.017, -0.002]);
-    for (const sx of [-1, 1]) {
-      mk(head, new THREE.SphereGeometry(0.021, 16, 12), mat.eye, [sx * 0.018, 0.002, 0.006]);
-      mk(head, new THREE.TorusGeometry(0.011, 0.0018, 8, 16), mat.ledCyan, [sx * 0.021, 0.002, 0.022], [0, sx * 0.4, 0]);
+    const arr = new Float32Array(len * 3);
+    for (let i = 0; i < len; i++) {
+      arr[i * 3] = points[i][0];
+      arr[i * 3 + 1] = points[i][1];
+      arr[i * 3 + 2] = points[i][2];
     }
-    mk(head, new THREE.CylinderGeometry(0.0015, 0.002, 0.045, 6), mat.chrome, [0, -0.008, 0.04], [Math.PI / 2, 0, 0]);
-
-    // Dual Independent Brushless Crank Drives
-    mk(this.modelGroup, new THREE.BoxGeometry(0.046, 0.012, 0.155), mat.carbon, [0, 0.030, 0.008]);
-    const crankFore = new THREE.Group();
-    crankFore.position.set(0, 0.033, FORE_Z);
-    this.modelGroup.add(crankFore);
-    mk(crankFore, new THREE.CylinderGeometry(0.012, 0.012, 0.007, 14), mat.alloy, [0, 0, 0], [Math.PI / 2, 0, 0]);
-    mk(crankFore, new THREE.CylinderGeometry(0.003, 0.003, 0.012, 8), mat.ledCyan, [0, 0.009, 0], [Math.PI / 2, 0, 0]);
-
-    const crankHind = new THREE.Group();
-    crankHind.position.set(0, 0.033, HIND_Z);
-    this.modelGroup.add(crankHind);
-    mk(crankHind, new THREE.CylinderGeometry(0.012, 0.012, 0.007, 14), mat.alloy, [0, 0, 0], [Math.PI / 2, 0, 0]);
-    mk(crankHind, new THREE.CylinderGeometry(0.003, 0.003, 0.012, 8), mat.ledAmber, [0, 0.009, 0], [Math.PI / 2, 0, 0]);
-
-    // 7-Segment Articulated Carbon Abdomen
-    let parentNode: THREE.Object3D = this.modelGroup;
-    for (let i = 0; i < 7; i++) {
-      const segLen = 0.042;
-      const r0 = 0.0125 * Math.pow(0.88, i);
-      const r1 = 0.0125 * Math.pow(0.88, i + 1);
-      const piv = new THREE.Group();
-      piv.position.set(0, i === 0 ? 0.002 : 0, i === 0 ? -0.11 : -segLen);
-      parentNode.add(piv);
-
-      const cyl = new THREE.CylinderGeometry(r1, r0, segLen, 10);
-      cyl.rotateX(Math.PI / 2);
-      cyl.translate(0, 0, -segLen * 0.5);
-      mk(piv, cyl, i % 2 === 0 ? mat.titanium : mat.carbon);
-      mk(piv, new THREE.TorusGeometry(r0 * 1.04, 0.0016, 6, 12), i === 2 || i === 5 ? mat.amber : mat.alloy, [0, 0, -0.002]);
-      if (i === 6) {
-        for (const sx of [-1, 1]) {
-          mk(piv, new THREE.BoxGeometry(0.006, 0.0018, 0.045), mat.amber, [sx * 0.009, 0.001, -segLen - 0.018], [0, sx * -0.22, sx * 0.15]);
-        }
-        mk(piv, new THREE.SphereGeometry(0.0045, 8, 8), mat.ledRed, [0, 0.003, -segLen - 0.004]);
-      }
-      this.abdSegments.push(piv);
-      parentNode = piv;
-    }
-
-    // 4 Flexible Venated Wings + 4 Chrome Pushrods + Fault Warning Halos
-    const sparGeo = new THREE.CylinderGeometry(0.0032, 0.0014, 1.0, 8);
-    const subSparGeo = new THREE.CylinderGeometry(0.0018, 0.0010, 1.0, 6);
-    const rodGeo = new THREE.CylinderGeometry(0.0016, 0.0016, 1.0, 6);
-    const configs = [
-      { wIdx: 0, isHind: false, side: +1 },
-      { wIdx: 1, isHind: false, side: -1 },
-      { wIdx: 2, isHind: true, side: +1 },
-      { wIdx: 3, isHind: true, side: -1 },
-    ];
-    for (const cfg of configs) {
-      const vCnt = (this.NS + 1) * (this.NC + 1);
-      const pos = new Float32Array(vCnt * 3);
-      const col = new Float32Array(vCnt * 3);
-      const uvs = new Float32Array(vCnt * 2);
-      const idx: number[] = [];
-      for (let i = 0; i <= this.NS; i++) {
-        for (let j = 0; j <= this.NC; j++) {
-          const k = i * (this.NC + 1) + j;
-          uvs[k * 2] = i / this.NS;
-          uvs[k * 2 + 1] = j / this.NC;
-          col[k * 3] = 0.88; col[k * 3 + 1] = 0.96; col[k * 3 + 2] = 1.0;
-        }
-      }
-      for (let i = 0; i < this.NS; i++) {
-        for (let j = 0; j < this.NC; j++) {
-          const a = i * (this.NC + 1) + j;
-          const b = (i + 1) * (this.NC + 1) + j;
-          const c = (i + 1) * (this.NC + 1) + j + 1;
-          const d = i * (this.NC + 1) + j + 1;
-          idx.push(a, b, d, b, c, d);
-        }
-      }
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-      geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
-      geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
-      geo.setIndex(idx);
-      const mesh = new THREE.Mesh(geo, wingMat);
-      mesh.castShadow = true;
-      this.modelGroup.add(mesh);
-
-      const leadSpar = mk(this.modelGroup, sparGeo, mat.carbon);
-      const midSpar = mk(this.modelGroup, subSparGeo, mat.titanium);
-      const pushrod = mk(this.modelGroup, rodGeo, mat.chrome);
-      const zm = cfg.isHind ? HIND_Z : FORE_Z;
-      const ym = cfg.isHind ? HIND_Y : FORE_Y;
-      const rootActuator = mk(
-        this.modelGroup,
-        new THREE.CylinderGeometry(0.007, 0.007, 0.018, 10),
-        cfg.isHind ? mat.amber : mat.alloy,
-        [cfg.side * ROOT_X, ym, zm],
-        [Math.PI / 2, 0, 0],
-      );
-      const faultHalo = mk(
-        this.modelGroup,
-        new THREE.TorusGeometry(0.016, 0.0025, 8, 18),
-        mat.faultMat,
-        [cfg.side * ROOT_X, ym, zm],
-      );
-      faultHalo.visible = false;
-      this.wings.push({ ...cfg, geo, leadSpar, midSpar, rootActuator, faultHalo, pushrod, tipWorld: new THREE.Vector3() });
-    }
-    return { crankFore, crankHind };
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(arr, 3));
+    this.arena.refPathLine.geometry = geo;
+    this.arena.refPathLine.computeLineDistances();
+    this.arena.refPathLine.visible = this.showRefPath;
   }
 
-  private alignRod(mesh: THREE.Mesh, p1: THREE.Vector3, p2: THREE.Vector3) {
-    this._dir.subVectors(p2, p1);
-    const len = this._dir.length();
-    if (!Number.isFinite(len) || len < 1e-5) return;
-    mesh.position.addVectors(p1, p2).multiplyScalar(0.5);
-    mesh.scale.set(1, len, 1);
-    mesh.quaternion.setFromUnitVectors(this._upY, this._dir.divideScalar(len));
-  }
-
-  private cpColor(aoaDeg: number, stalled: boolean, degraded: boolean): [number, number, number] {
-    if (degraded) return [1.0, 0.25, 0.72];
-    if (stalled) return [1.0, 0.22, 0.16];
-    const n = THREE.MathUtils.clamp((aoaDeg + 8) / 26, 0, 1);
-    if (n < 0.55) {
-      const t = n / 0.55;
-      return [0.16 + 0.10 * t, 0.55 + 0.40 * t, 0.96 - 0.34 * t];
-    }
-    const t = (n - 0.55) / 0.45;
-    return [0.26 + 0.74 * t, 0.95 - 0.30 * t, 0.62 - 0.52 * t];
-  }
-
-  public setReferencePath(points: [number, number, number][]) {
-    this.refPathLine.geometry.dispose();
+  public setGhostTrail(points: [number, number, number][] | null): void {
+    this.arena.ghostLine.geometry.dispose();
     if (!points || points.length < 2) {
-      this.refPathLine.geometry = new THREE.BufferGeometry();
-      this.refPathLine.visible = false;
+      this.arena.ghostLine.geometry = new THREE.BufferGeometry();
+      this.arena.ghostLine.visible = false;
       return;
     }
     const arr = new Float32Array(points.length * 3);
@@ -733,101 +2300,71 @@ export class DragonflyScene {
     }
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(arr, 3));
-    this.refPathLine.geometry = geo;
-    this.refPathLine.computeLineDistances();
-    this.refPathLine.visible = this.showRefPath;
-  }
-
-  public setGhostTrail(points: [number, number, number][] | null) {
-    this.ghostLine.geometry.dispose();
-    if (!points || points.length < 2) {
-      this.ghostLine.geometry = new THREE.BufferGeometry();
-      this.ghostLine.visible = false;
-      return;
-    }
-    const arr = new Float32Array(points.length * 3);
-    for (let i = 0; i < points.length; i++) {
-      arr[i * 3] = points[i][0];
-      arr[i * 3 + 1] = points[i][1];
-      arr[i * 3 + 2] = points[i][2];
-    }
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(arr, 3));
-    this.ghostLine.geometry = geo;
-    this.ghostLine.visible = true;
+    this.arena.ghostLine.geometry = geo;
+    this.arena.ghostLine.visible = true;
   }
 
   public getLiveTrailPoints(): [number, number, number][] {
     return this.trailSamples.map((p) => [p.x, p.y, p.z]);
   }
 
-  public clearTrails() {
+  public clearTrails(): void {
     this.trailSamples = [];
     this.flow.clearFlightTrail();
     this.flow.resetVortexTrails();
   }
 
-  private resetVortexTrails() {
-    this.flow.resetVortexTrails();
-  }
-
-  public updateFromFrame(frame: SimFrame, isReplay = false) {
+  public updateFromFrame(frame: SimFrame, isReplay = false): void {
     if (frame.ref_path) {
       this.setReferencePath(frame.ref_path);
     }
-    this.refPathLine.visible = this.showRefPath && (this.refPathLine.geometry.attributes.position?.count ?? 0) >= 2;
+    this.arena.refPathLine.visible =
+      this.showRefPath && (this.arena.refPathLine.geometry.attributes.position?.count ?? 0) >= 2;
 
-    // 1) Body 6-DoF Pose
+    // 1) Detect Simulation Step & Reset/Teleport
     const [px, py, pz] = frame.pos;
-    const simStepped = frame.t !== this._lastSimT;
-    const teleported = this._lastCraftPos !== null && Math.hypot(
-      px - this._lastCraftPos[0],
-      py - this._lastCraftPos[1],
-      pz - this._lastCraftPos[2],
-    ) > 1.25;
-    if (!isReplay && (frame.t < this._lastSimT - 0.05 || teleported)) {
-      this.resetVortexTrails();
+    const simStepped = frame.t !== this.lastSimT;
+    const teleported =
+      this.lastCraftPos !== null &&
+      Math.hypot(
+        px - this.lastCraftPos[0],
+        py - this.lastCraftPos[1],
+        pz - this.lastCraftPos[2],
+      ) > 1.25;
+    const didReset = !isReplay && (frame.t < this.lastSimT - 0.05 || teleported);
+    if (didReset) {
+      this.flow.resetVortexTrails();
     }
-    this._lastCraftPos = [px, py, pz];
+    this.lastCraftPos = [px, py, pz];
 
-    this.craftRoot.position.set(px, py, pz);
-    const [qw, qx, qy, qz] = frame.quat;
-    this.craftRoot.quaternion.set(qx, qy, qz, qw);
-    this.craftRoot.updateMatrixWorld(true);
-    this.floorUniforms.uOrigin.value.set(px, pz);
+    // 2) Update 6-DoF Pose, Wings, Curved Spars, Legs, Abdomen & Pushrods
+    this.rig.updateFromFrame(frame, this.showCpMap);
+    this.arena.floorUniforms.uOrigin.value.set(px, pz);
 
-    // Tail strobe LED pulse
-    this.tailLedMat.emissiveIntensity = (Math.sin(frame.t * 14) > 0.3 ? 3.2 : 0.6);
+    // 3) Extract Heading Cleanly from Craft Quaternion (gimbal-safe chase yaw)
+    this.craftForward.set(0, 0, 1).applyQuaternion(this.rig.craftRoot.quaternion);
+    const horizLen = Math.hypot(this.craftForward.x, this.craftForward.z);
+    if (horizLen > 0.15) {
+      this.lastYawRad = Math.atan2(this.craftForward.x, this.craftForward.z);
+    } else {
+      this.lastYawRad = frame.euler_deg[2] * DEG2RAD;
+    }
 
-    // 2) Target Beacon (auto-fades within 0.45 m of craft so thorax is never clipped!) & Floor Reticle
-    const [tx, ty, tz] = frame.target_pos;
-    const distToTarget = Math.hypot(tx - px, ty - py, tz - pz);
-    const showTarget = frame.control_mode !== 'manual';
-    const proxFade = THREE.MathUtils.smoothstep(distToTarget, 0.20, 0.55);
-    this.targetMarker.position.set(tx, ty, tz);
-    this.targetMarker.visible = showTarget && proxFade > 0.02;
-    this.targetRingMat.opacity = 0.65 * proxFade;
-    this.targetCoreMat.opacity = 0.72 * proxFade;
-    this.targetMarker.rotation.y += 0.035;
+    // Snap camera cleanly on first frame or sim reset/teleport
+    if (!this.hasInitialFrame || didReset) {
+      this.camDelta.subVectors(this.rig.craftRoot.position, this.smoothTarget);
+      this.smoothTarget.copy(this.rig.craftRoot.position);
+      this.controls.target.copy(this.smoothTarget);
+      if (this.hasInitialFrame) {
+        this.camera.position.add(this.camDelta);
+      }
+      this.hasInitialFrame = true;
+    }
 
-    this.targetFloorRing.visible = showTarget;
-    this.targetFloorRing.position.set(tx, 0.014, tz);
+    // 4) Target Waypoint Beacon, Ground Reticle, Drop-Line & Ground Effect Cushion
+    this.updateSpatialGuides(frame, px, py, pz);
 
-    // Subtle dashed drop-line below craft (starts cleanly under landing gear, never piercing thorax)
-    const plumbArr = this.plumbGeo.attributes.position.array as Float32Array;
-    plumbArr[0] = px; plumbArr[1] = Math.max(0.02, py - 0.14); plumbArr[2] = pz;
-    plumbArr[3] = px; plumbArr[4] = 0.015; plumbArr[5] = pz;
-    this.plumbGeo.attributes.position.needsUpdate = true;
-    this.plumbLine.computeLineDistances();
-    this.floorFootprint.position.set(px, 0.015, pz);
-
-    const gePct = frame.physics?.ground_effect_pct ?? 0;
-    this.geRing.position.set(px, 0.012, pz);
-    (this.geRing.material as THREE.MeshBasicMaterial).opacity = gePct > 1.5 ? Math.min(0.42, gePct / 30.0) : 0.0;
-    const geScale = 0.85 + Math.min(0.4, gePct / 40.0);
-    this.geRing.scale.setScalar(geScale);
-
-    // Multi-waypoint 3D markers when in waypoint mode
+    // 5) Multi-Waypoint Markers
     this.flow.updateWaypointMarkers(
       frame.control_mode === 'waypoint',
       frame.session?.waypoints ?? [],
@@ -835,13 +2372,15 @@ export class DragonflyScene {
       Boolean(frame.session?.waypoint_patrol),
     );
 
-    // 3) Smooth Variable-Width 3D Flight Trail Ribbon & Ground Projection
+    // 6) Zero-GC Flight Trail Ribbon Update
     if (!isReplay && (frame.running || simStepped || this.trailSamples.length === 0)) {
       const last = this.trailSamples[this.trailSamples.length - 1];
       const moved = !last || Math.hypot(px - last.x, py - last.y, pz - last.z) > 0.03;
       if (moved) {
         this.trailSamples.push({
-          x: px, y: py, z: pz,
+          x: px,
+          y: py,
+          z: pz,
           speed: Math.hypot(frame.vel[0], frame.vel[1], frame.vel[2]),
           power: frame.telemetry.power_W,
           stall: frame.telemetry.stall_ratio,
@@ -849,17 +2388,27 @@ export class DragonflyScene {
         if (this.trailSamples.length > MAX_TRAIL) this.trailSamples.shift();
       }
     }
-    const ribbonSamples = this.trailSamples.map((s) => {
+
+    this.ribbonActive.length = 0;
+    const sampleCount = this.trailSamples.length;
+    for (let i = 0; i < sampleCount; i++) {
+      const s = this.trailSamples[i];
       let norm = 0.5;
       if (this.trailColorMode === 'speed') norm = s.speed / 7.5;
       else if (this.trailColorMode === 'power') norm = s.power / 24.0;
       else if (this.trailColorMode === 'stall') norm = s.stall / 0.45;
       else norm = s.y / 6.0;
-      return { x: s.x, y: s.y, z: s.z, color: colorFromScalar(norm) };
-    });
-    this.flow.updateFlightTrailRibbon(this.camera, ribbonSamples, this.showTrails);
 
-    // 4) Volumetric Fresnel Thermal Column Animation
+      const slot = this.ribbonPool[i];
+      slot.x = s.x;
+      slot.y = s.y;
+      slot.z = s.z;
+      writeScalarColor(norm, slot.color);
+      this.ribbonActive.push(slot);
+    }
+    this.flow.updateFlightTrailRibbon(this.camera, this.ribbonActive, this.showTrails);
+
+    // 7) Thermal Column, Wing Force Vectors, Vortex Ribbons & Wind Streamlines
     const advanceFlow = !isReplay && (frame.running || simStepped);
     this.flow.updateThermal(
       Boolean(frame.physics?.thermal_on),
@@ -868,168 +2417,46 @@ export class DragonflyScene {
       advanceFlow,
     );
 
-    // 6) Cranks, Pushrods & 7-Segment Articulated Abdomen
-    this.crankFore.rotation.z = frame.psi_f;
-    this.crankHind.rotation.z = frame.psi_h;
-    this._pinF.set(-Math.sin(frame.psi_f) * 0.009, 0.033 + Math.cos(frame.psi_f) * 0.009, FORE_Z);
-    this._pinH.set(-Math.sin(frame.psi_h) * 0.009, 0.033 + Math.cos(frame.psi_h) * 0.009, HIND_Z);
-
-    const abdP = (frame.abd_act_deg[0] * DEG2RAD) / this.abdSegments.length;
-    const abdY = (frame.abd_act_deg[1] * DEG2RAD) / this.abdSegments.length;
-    for (let i = 0; i < this.abdSegments.length; i++) {
-      const w = 0.6 + 0.7 * (i / this.abdSegments.length);
-      this.abdSegments[i].rotation.set(abdP * w, abdY * w, 0);
-    }
-
-    // 7) 4 Flexible Venated Wings with Aeroelastic Bending & Pushrods (synced with ubet_sim.py)
-    const ampScale = THREE.MathUtils.clamp(frame.f_act_hz / 2.2, 0, 1);
-    const uAir = frame.telemetry.airspeed_mps;
-    const cruiseW = 1 - Math.exp(-uAir / 2.2);
-    const ampGain = 1.10 - 0.45 * cruiseW;
-    const pitchTrimGain = 0.22 + 0.78 * cruiseW;
-    const freqRatio = THREE.MathUtils.clamp(frame.f_act_hz / 12.0, 0, 1.15);
-    const pronAmp = FEATH_NOM * freqRatio * cruiseW;
-    const supAmp = FEATH_NOM * freqRatio + 86 * DEG2RAD * (1 - cruiseW) * THREE.MathUtils.clamp(frame.f_act_hz / 8.0, 0, 1);
-
-    for (const wing of this.wings) {
-      const psi = wing.isHind ? frame.psi_h : frame.psi_f;
-      const baseDih = (wing.isHind ? 2.0 : 4.0) * DEG2RAD;
-      const thetaBias = frame.theta_act_deg[wing.wIdx] * DEG2RAD;
-      const ampMod = THREE.MathUtils.clamp(1.0 + ampGain * thetaBias, 0.48, 1.55);
-      const thetaPitchEff = thetaBias * pitchTrimGain;
-      const beta = baseDih + AMP_NOM * ampScale * ampMod * Math.cos(psi);
-      const cosB = Math.cos(beta), sinB = Math.sin(beta);
-      const cosG = Math.cos(CANT_RAD), sinG = Math.sin(CANT_RAD);
-      const span = wing.isHind ? HIND_SPAN : FORE_SPAN;
-      const zm = wing.isHind ? HIND_Z : FORE_Z;
-      const ym = wing.isHind ? HIND_Y : FORE_Y;
-      const degraded = frame.servo_health[wing.wIdx] < 0.85;
-      const bendTipRad = (frame.structural?.wing_bend_deg?.[wing.wIdx] ?? 0) * DEG2RAD;
-
-      // Fault Halo pulsing indicator
-      wing.faultHalo.visible = degraded;
-      if (degraded) wing.faultHalo.scale.setScalar(1.0 + 0.22 * Math.sin(frame.t * 18));
-
-      // Crank pushrod linked to 15% span horn
-      const rHorn = 0.15 * span;
-      this._pHorn.set(
-        wing.side * (ROOT_X + rHorn * cosB),
-        ym + rHorn * sinB * cosG + 0.005,
-        zm - rHorn * sinB * sinG,
-      );
-      this.alignRod(wing.pushrod, wing.isHind ? this._pinH : this._pinF, this._pHorn);
-
-      const posArr = wing.geo.attributes.position.array as Float32Array;
-      const colArr = wing.geo.attributes.color.array as Float32Array;
-      this._pRoot.set(wing.side * ROOT_X, ym, zm + leOffsetAt(0, wing.isHind));
-      const tipBendY = Math.sin(bendTipRad) * span * 0.35;
-      this._pTip.set(
-        wing.side * (ROOT_X + span * cosB),
-        ym + span * sinB * cosG + tipBendY,
-        zm - span * sinB * sinG + leOffsetAt(1, wing.isHind),
-      );
-      this.alignRod(wing.leadSpar, this._pRoot, this._pTip);
-      const rMid = 0.72 * span;
-      this._pMid.set(
-        wing.side * (ROOT_X + rMid * cosB),
-        ym + rMid * sinB * cosG + tipBendY * 0.5,
-        zm - rMid * sinB * sinG + leOffsetAt(0.72, wing.isHind) - chordAt(0.72, wing.isHind) * 0.52,
-      );
-      this._pMidRoot.set(this._pRoot.x, this._pRoot.y, this._pRoot.z - 0.022);
-      this.alignRod(wing.midSpar, this._pMidRoot, this._pMid);
-      wing.rootActuator.rotation.x = Math.PI / 2 - thetaBias;
-
-      const sinPsi = Math.sin(psi);
-      const downMask = Math.max(0, sinPsi);
-      const upMask = Math.max(0, -sinPsi);
-
-      for (let i = 0; i <= this.NS; i++) {
-        const s = i / this.NS;
-        const r = s * span;
-        const chord = chordAt(s, wing.isHind);
-        const zLE = leOffsetAt(s, wing.isHind);
-        const zQC = zLE - 0.25 * chord;
-        const bendOff = tipBendY * (s * s);
-
-        const sx = wing.side * (ROOT_X + r * cosB);
-        const sy = ym + r * sinB * cosG + bendOff;
-        const sz = zm - r * sinB * sinG;
-
-        const tw = thetaPitchEff + (2.0 * DEG2RAD) * (1 - 0.5 * s) + (-pronAmp * downMask + supAmp * upMask) * (0.88 + 0.12 * s);
-        const ct = Math.cos(tw), st = Math.sin(tw);
-
-        const jStrip = Math.min(7, Math.floor(s * 8));
-        const sd = frame.strips[wing.wIdx * 8 + jStrip];
-        const rgb = this.showCpMap || degraded
-          ? this.cpColor(sd ? sd.aoa : 6, sd ? sd.st : false, degraded)
-          : (wing.isHind ? [0.84, 0.96, 0.92] : [0.84, 0.94, 1.0]);
-
-        for (let j = 0; j <= this.NC; j++) {
-          const u = j / this.NC;
-          const dz0 = (0.25 - u) * chord;
-          const camber = 0.045 * chord * 4 * u * (1 - u);
-          const billow = 0.022 * chord * u * u * Math.tanh((sd ? sd.fy : 0) * 6.0);
-          const hS = camber + billow;
-          const locZ = sz + zQC + dz0 * ct - hS * st;
-          const locN = dz0 * st + hS * ct;
-          const vx = sx - wing.side * locN * sinB;
-          const vy = sy + locN * cosB;
-
-          const idx = i * (this.NC + 1) + j;
-          posArr[idx * 3] = vx; posArr[idx * 3 + 1] = vy; posArr[idx * 3 + 2] = locZ;
-          colArr[idx * 3] = rgb[0]; colArr[idx * 3 + 1] = rgb[1]; colArr[idx * 3 + 2] = rgb[2];
-        }
-      }
-      wing.geo.attributes.position.needsUpdate = true;
-      wing.geo.attributes.color.needsUpdate = true;
-      wing.geo.computeVertexNormals();
-      wing.tipWorld.copy(this._pTip).applyMatrix4(this.modelGroup.matrixWorld);
-    }
-
-    // 8) 4 Slim Translucent Wing-Aggregate Lift & Thrust Vectors (Default OFF, zero clutter)
     if (this.showVectors && frame.strips.length === 32) {
-      const lifts: number[] = [0, 0, 0, 0];
-      const thrusts: number[] = [0, 0, 0, 0];
-      const stalled: boolean[] = [false, false, false, false];
       for (let w = 0; w < 4; w++) {
-        const wing = this.wings[w];
-        const psi = wing.isHind ? frame.psi_h : frame.psi_f;
-        const thetaBias = frame.theta_act_deg[wing.wIdx] * DEG2RAD;
-        const ampMod = THREE.MathUtils.clamp(1.0 + ampGain * thetaBias, 0.48, 1.55);
-        const beta = (wing.isHind ? 2.0 : 4.0) * DEG2RAD + AMP_NOM * ampScale * ampMod * Math.cos(psi);
-        const span = wing.isHind ? HIND_SPAN : FORE_SPAN;
-        const zm = wing.isHind ? HIND_Z : FORE_Z;
-        const ym = wing.isHind ? HIND_Y : FORE_Y;
-        const bendTipRad = (frame.structural?.wing_bend_deg?.[wing.wIdx] ?? 0) * DEG2RAD;
-        const tipBendY = Math.sin(bendTipRad) * span * 0.35;
-        const s = 0.56;
-        const r = s * span;
-        this._wingOrigins[w].set(
-          wing.side * (ROOT_X + r * Math.cos(beta)),
-          ym + r * Math.sin(beta) * Math.cos(CANT_RAD) + tipBendY * (s * s),
-          zm - r * Math.sin(beta) * Math.sin(CANT_RAD),
-        ).applyMatrix4(this.modelGroup.matrixWorld);
-
+        let lift = 0;
+        let thrust = 0;
         let stCnt = 0;
+        const base = w * 8;
         for (let j = 0; j < 8; j++) {
-          const sd = frame.strips[w * 8 + j];
-          lifts[w] += sd.fy;
-          thrusts[w] += sd.fz;
+          const sd = frame.strips[base + j];
+          lift += sd.fy;
+          thrust += sd.fz;
           if (sd.st) stCnt += 1;
         }
-        stalled[w] = stCnt >= 3;
+        this.wingLifts[w] = lift;
+        this.wingThrusts[w] = thrust;
+        this.wingStalled[w] = stCnt >= 3;
       }
-      this.flow.updateWingVectors(true, this._wingOrigins, lifts, thrusts, stalled, this.craftRoot.quaternion);
+      this.flow.updateWingVectors(
+        true,
+        this.rig.wingVectorOrigins,
+        this.wingLifts,
+        this.wingThrusts,
+        this.wingStalled,
+        this.rig.craftRoot.quaternion,
+      );
     } else {
-      this.flow.updateWingVectors(false, this._wingOrigins, [0, 0, 0, 0], [0, 0, 0, 0], [false, false, false, false], this.craftRoot.quaternion);
+      this.flow.updateWingVectors(
+        false,
+        this.rig.wingVectorOrigins,
+        this.zero4,
+        this.zero4,
+        this.false4,
+        this.rig.craftRoot.quaternion,
+      );
     }
 
-    // 9) Independent Optical Wingtip Vortex Ribbons & 3D Ambient Wind Streamlines
     this.flow.vortexGroup.visible = this.showVortex;
     if (this.showVortex) {
       this.flow.updateVortexRibbons(
         this.camera,
-        this.wings.map((w) => w.tipWorld),
+        this.rig.wingTipWorlds,
         frame.wind_world,
         frame.f_act_hz,
         frame.telemetry.stall_ratio > 0.22,
@@ -1049,82 +2476,261 @@ export class DragonflyScene {
       );
     }
 
-    if (!isReplay) this._lastSimT = frame.t;
+    if (!isReplay) this.lastSimT = frame.t;
+  }
 
-    // 10) Smart Camera Modes (True Yaw-Chase + Compound-Eye FPV + Fixed Presets)
-    this._smoothTarget.lerp(this.craftRoot.position, 0.16);
+  private updateSpatialGuides(frame: SimFrame, px: number, py: number, pz: number): void {
+    const a = this.arena;
+
+    // Target beacon with proximity auto-fade (never clips thorax)
+    const [tx, ty, tz] = frame.target_pos;
+    const distToTarget = Math.hypot(tx - px, ty - py, tz - pz);
+    const showTarget = frame.control_mode !== 'manual';
+    const proxFade = THREE.MathUtils.smoothstep(distToTarget, 0.22, 0.58);
+
+    a.targetMarker.position.set(tx, ty, tz);
+    a.targetMarker.visible = showTarget && proxFade > 0.02;
+    a.targetRingMat.opacity = 0.68 * proxFade;
+    a.targetCoreMat.opacity = 0.72 * proxFade;
+
+    a.targetFloorRing.visible = showTarget;
+    a.targetFloorRing.position.set(tx, 0.014, tz);
+
+    a.targetStem.visible = showTarget && proxFade > 0.02 && ty > 0.22;
+    if (a.targetStem.visible) {
+      const stemArr = a.targetStemGeo.attributes.position.array as Float32Array;
+      stemArr[0] = tx; stemArr[1] = Math.max(0.02, ty - 0.08); stemArr[2] = tz;
+      stemArr[3] = tx; stemArr[4] = 0.014; stemArr[5] = tz;
+      a.targetStemGeo.attributes.position.needsUpdate = true;
+      a.targetStemMat.opacity = 0.16 * proxFade;
+    }
+
+    // Smooth vertex-alpha vertical altitude drop-line & ground footprint reticle
+    const topY = py - 0.14;
+    const showPlumb = topY > 0.08;
+    a.plumbLine.visible = showPlumb;
+    if (showPlumb) {
+      const plumbArr = a.plumbGeo.attributes.position.array as Float32Array;
+      plumbArr[0] = px; plumbArr[1] = topY; plumbArr[2] = pz;
+      plumbArr[3] = px; plumbArr[4] = 0.015; plumbArr[5] = pz;
+      a.plumbGeo.attributes.position.needsUpdate = true;
+      a.plumbUniforms.uOpacity.value = 0.36 * THREE.MathUtils.smoothstep(py, 0.16, 0.45);
+    }
+
+    a.floorFootprint.position.set(px, 0.015, pz);
+    const fpScale = THREE.MathUtils.clamp(0.75 + py * 0.10, 0.75, 1.45);
+    a.floorFootprint.scale.setScalar(fpScale);
+
+    // Volumetric Ground-Effect Downwash Cushion
+    const gePct = frame.physics?.ground_effect_pct ?? 0;
+    const geNorm = THREE.MathUtils.clamp((gePct - 1.2) / 22.0, 0, 1);
+    a.geDisk.visible = geNorm > 0.01;
+    if (a.geDisk.visible) {
+      a.geDisk.position.set(px, 0.012, pz);
+      a.geDisk.scale.setScalar(0.78 + geNorm * 0.45);
+      a.geUniforms.uIntensity.value = geNorm;
+    }
+  }
+
+  private updateCameraAndShadow(dt: number): void {
+    // 1) Frame-rate-independent target tracking
+    const targetLerp = 1 - Math.exp(-10.5 * dt);
+    this.smoothTarget.lerp(this.rig.craftRoot.position, targetLerp);
+
     if (this.cameraMode === 'fpv') {
-      // First-person view from optical head looking forward (+Z in body frame)
-      this._headWorld.set(0, 0.055 * VIS_SCALE, 0.22 * VIS_SCALE).applyMatrix4(this.craftRoot.matrixWorld);
-      this._lookWorld.set(0, 0.03 * VIS_SCALE, 2.2).applyMatrix4(this.craftRoot.matrixWorld);
-      this.camera.position.copy(this._headWorld);
-      this.controls.target.copy(this._lookWorld);
+      // Horizon-stabilized optical-head FPV (mimicking real dragonfly ocellar gaze stabilization)
+      this.headWorld.set(0, 0.052 * VIS_SCALE, 0.215 * VIS_SCALE).applyMatrix4(this.rig.craftRoot.matrixWorld);
+      this.lookWorld.set(0, 0.025 * VIS_SCALE, 2.4).applyMatrix4(this.rig.craftRoot.matrixWorld);
+      this.camera.up.set(0, 1, 0);
+      this.camera.position.copy(this.headWorld);
+      this.controls.target.copy(this.lookWorld);
       this.controls.enabled = false;
     } else {
       this.controls.enabled = true;
-      if (this.cameraMode === 'chase' && !this._userOrbiting) {
-        // Yaw-aligned chase camera strictly behind the dragonfly's tail!
-        const yawRad = frame.euler_deg[2] * DEG2RAD;
-        const distBack = 2.35;
-        this._desPos.set(
-          this._smoothTarget.x - Math.sin(yawRad) * distBack,
-          Math.max(0.65, this._smoothTarget.y + 0.85),
-          this._smoothTarget.z - Math.cos(yawRad) * distBack,
+      this.camera.up.set(0, 1, 0);
+
+      if (this.transitionActive) {
+        // Smooth cubic ease-out preset glide (immediately yields if user orbits)
+        this.transitionElapsed += dt;
+        const p = Math.min(1, this.transitionElapsed / this.transitionDuration);
+        const ease = 1 - Math.pow(1 - p, 3);
+        this.desPos.lerpVectors(this.transStartOffset, this.transEndOffset, ease).add(this.smoothTarget);
+        this.camera.position.copy(this.desPos);
+        this.controls.target.copy(this.smoothTarget);
+        if (p >= 1) this.transitionActive = false;
+      } else if (this.cameraMode === 'chase' && !this.userOrbiting) {
+        const distBack = 2.38;
+        this.desPos.set(
+          this.smoothTarget.x - Math.sin(this.lastYawRad) * distBack,
+          Math.max(0.65, this.smoothTarget.y + 0.84),
+          this.smoothTarget.z - Math.cos(this.lastYawRad) * distBack,
         );
-        this.camera.position.lerp(this._desPos, 0.09);
-        this.controls.target.copy(this._smoothTarget);
+        const camLerp = 1 - Math.exp(-5.4 * dt);
+        this.camera.position.lerp(this.desPos, camLerp);
+        this.controls.target.copy(this.smoothTarget);
       } else {
-        this._camDelta.subVectors(this._smoothTarget, this.controls.target);
-        this.controls.target.copy(this._smoothTarget);
-        this.camera.position.add(this._camDelta);
+        this.camDelta.subVectors(this.smoothTarget, this.controls.target);
+        this.controls.target.copy(this.smoothTarget);
+        this.camera.position.add(this.camDelta);
       }
     }
+
+    // 2) Keep skyDome centered around camera XZ so horizon never shifts
+    this.arena.skyDome.position.set(this.camera.position.x, 0, this.camera.position.z);
+
+    // 3) Texel-snapped following shadow frustum (razor-sharp shadows anywhere across the +/-18m arena)
+    const texelWorld = 18.0 / 2048; // frustum width 18m / 2048px
+    const snapX = Math.round(this.smoothTarget.x / texelWorld) * texelWorld;
+    const snapZ = Math.round(this.smoothTarget.z / texelWorld) * texelWorld;
+    this.arena.keyLight.target.position.set(snapX, 0, snapZ);
+    this.arena.keyLight.position.set(snapX + 5.5, 11.0, snapZ + 6.0);
   }
 
-  public setCameraPreset(preset: CameraPreset) {
+  public setCameraPreset(preset: CameraPreset): void {
+    const leavingFpv = this.cameraMode === 'fpv' && preset !== 'fpv';
     this.cameraMode = preset;
-    this._userOrbiting = false;
-    if (preset === 'fpv' || preset === 'chase') return;
-    const offMap: Record<string, [number, number, number]> = {
-      iso: [1.85, 0.95, 1.85],
-      front: [0.0, 0.30, 2.35],
-      side: [2.45, 0.25, 0.0],
-      top: [0.0, 4.2, 0.01],
-      wake: [-1.0, 0.65, -2.45],
-    };
-    const off = offMap[preset];
-    if (off) {
-      this.controls.target.copy(this._smoothTarget);
-      this.camera.position.set(this._smoothTarget.x + off[0], this._smoothTarget.y + off[1], this._smoothTarget.z + off[2]);
+    this.userOrbiting = false;
+
+    if (preset === 'fpv') {
+      this.transitionActive = false;
+      return;
+    }
+
+    if (leavingFpv) {
+      this.controls.enabled = true;
+      this.camera.up.set(0, 1, 0);
+    }
+
+    if (preset === 'chase') {
+      this.transitionActive = false;
+      if (leavingFpv) {
+        // Jump cleanly behind tail when exiting FPV rather than zooming out from inside the head
+        const distBack = 2.38;
+        this.camera.position.set(
+          this.smoothTarget.x - Math.sin(this.lastYawRad) * distBack,
+          Math.max(0.65, this.smoothTarget.y + 0.84),
+          this.smoothTarget.z - Math.cos(this.lastYawRad) * distBack,
+        );
+        this.controls.target.copy(this.smoothTarget);
+      }
+      return;
+    }
+
+    const off = CAMERA_PRESET_OFFSETS[preset];
+    if (!off) return;
+
+    if (leavingFpv) {
+      this.transitionActive = false;
+      this.controls.target.copy(this.smoothTarget);
+      this.camera.position.set(
+        this.smoothTarget.x + off[0],
+        this.smoothTarget.y + off[1],
+        this.smoothTarget.z + off[2],
+      );
+    } else {
+      // Smooth eased glide to selected preset vantage point
+      this.transStartOffset.subVectors(this.camera.position, this.smoothTarget);
+      this.transEndOffset.set(off[0], off[1], off[2]);
+      this.transitionElapsed = 0;
+      this.transitionActive = true;
     }
   }
 
-  public resize() {
+  public resize(): void {
     const r = this.container.getBoundingClientRect();
-    const w = Math.max(1, Math.floor(r.width));
-    const h = Math.max(1, Math.floor(r.height));
+    const w = Math.floor(r.width);
+    const h = Math.floor(r.height);
+    if (w <= 0 || h <= 0) return;
+    if (w === this.lastViewportW && h === this.lastViewportH) return;
+
+    this.lastViewportW = w;
+    this.lastViewportH = h;
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
   }
 
-  public render() {
-    if (this.cameraMode !== 'fpv') this.controls.update();
-    else this.camera.lookAt(this.controls.target);
+  public render(): void {
+    const now = performance.now();
+    const dt = THREE.MathUtils.clamp((now - this.lastRenderMs) * 0.001, 0.001, 0.05);
+    this.lastRenderMs = now;
+    this.ambientTime += dt;
+
+    // Sync overlay visibility immediately even while physics is paused
+    this.flow.vortexGroup.visible = this.showVortex;
+    this.flow.trailGroup.visible = this.showTrails;
+    this.flow.vectorGroup.visible = this.showVectors;
+    if (!this.showWind) this.flow.windGroup.visible = false;
+    this.arena.refPathLine.visible =
+      this.showRefPath && (this.arena.refPathLine.geometry.attributes.position?.count ?? 0) >= 2;
+
+    // Frame-rate-independent subtle ambient animations
+    if (this.arena.targetMarker.visible) {
+      this.arena.targetOuterRing.rotation.z = this.ambientTime * 0.65;
+      this.arena.targetInnerRing.rotation.z = -this.ambientTime * 1.15;
+      this.arena.targetCore.rotation.y = this.ambientTime * 1.4;
+      this.arena.targetCore.position.y = Math.sin(this.ambientTime * 3.2) * 0.016;
+    }
+    if (this.arena.geDisk.visible) {
+      this.arena.geUniforms.uTime.value = this.ambientTime;
+    }
+    if (this.arena.floorUniforms.uPingAge.value < 1.0) {
+      this.arena.floorUniforms.uPingAge.value += dt;
+    }
+
+    this.updateCameraAndShadow(dt);
+
+    if (this.cameraMode !== 'fpv') {
+      this.controls.update();
+    } else {
+      this.camera.lookAt(this.controls.target);
+    }
+
     this.renderer.render(this.scene, this.camera);
   }
 
-  public dispose() {
+  public dispose(): void {
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
+
+    this.canvas.removeEventListener('pointerdown', this.handlePointerDown);
+    this.canvas.removeEventListener('pointerup', this.handlePointerUp);
+    this.controls.removeEventListener('start', this.handleControlsStart);
     this.controls.dispose();
+
+    const disposableFlow = this.flow as { dispose?: () => void };
+    disposableFlow.dispose?.();
+
+    // Deduplicated disposal of all geometries, materials, and GPU textures
+    const geos = new Set<THREE.BufferGeometry>();
+    const mats = new Set<THREE.Material>();
+    const texs = new Set<THREE.Texture>(this.textures.all);
+
     this.scene.traverse((obj) => {
-      const m = obj as THREE.Mesh;
-      if (m.geometry) m.geometry.dispose();
-      const mats = Array.isArray(m.material) ? m.material : (m.material ? [m.material] : []);
-      for (const mat of mats) mat.dispose();
+      const renderable = obj as THREE.Mesh;
+      if (renderable.geometry) geos.add(renderable.geometry);
+      if (renderable.material) {
+        const list = Array.isArray(renderable.material) ? renderable.material : [renderable.material];
+        for (const m of list) {
+          mats.add(m);
+          const anyMat = m as unknown as Record<string, unknown>;
+          for (const key of ['map', 'bumpMap', 'roughnessMap', 'normalMap', 'alphaMap', 'emissiveMap']) {
+            const t = anyMat[key];
+            if (t instanceof THREE.Texture) texs.add(t);
+          }
+        }
+      }
     });
-    if (this.scene.environment) this.scene.environment.dispose();
+
+    geos.forEach((g) => g.dispose());
+    mats.forEach((m) => m.dispose());
+    texs.forEach((t) => t.dispose());
+
+    if (this.scene.environment) {
+      this.scene.environment.dispose();
+      this.scene.environment = null;
+    }
     this.renderer.dispose();
   }
 }

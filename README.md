@@ -29,16 +29,25 @@ D:\WORKSPACE\Flydragon
 │   │   └── ppo.py                     # 36,809-param Asymmetric GRU/TCN-RMA PPO trainer,
 │   │                                  #   Adaptive KL LR, timeout bootstrap, batched 4-task eval
 │   ├── sysid/bench_sysid.py           # Servo FOPDT & 12-point tethered load-cell SysID
-│   ├── api/server.py                  # FastAPI + WebSocket 5-mode real-time server & static host
-│   └── tests/                         # 19 unit, physics, SBUS/CRSF, Schmitt-glide, RL & WS tests
-├── frontend/                          # Vite + TypeScript + Three.js 3D aerospace console
+│   ├── api/server.py                  # FastAPI + WebSocket real-time server & static host
+│   └── tests/                         # 20 unit, physics, SBUS/CRSF, Schmitt-glide, RL & WS tests
+├── frontend/                          # Vite + TypeScript + Three.js CNC flight-test console
 │   └── src/
-│       ├── scene/DragonflyScene.ts    # Twill-carbon/titanium/iridescent 3D model, trails, cameras
+│       ├── state/ConsoleStore.ts      # Reactive single-source-of-truth store & replay buffer
+│       ├── state/AlertEngine.ts       # Hysteresis + minimum-hold debounced annunciator engine
+│       ├── net/SimClient.ts           # Exponential-backoff WebSocket & REST telemetry client
+│       ├── scene/DragonflyScene.ts    # Twill-carbon/titanium/iridescent 3D model & cameras
+│       ├── scene/AirflowVisuals.ts    # Optical vortex ribbons, keep-out wind & Fresnel thermal
+│       ├── ui/TopBar.ts               # 4-mode rocker, live link Hz & transport controls
+│       ├── ui/LeftDock.ts             # Mode-contextual commands, plant scaling, waypoints & rig
+│       ├── ui/RightDock.ts            # OLED KPIs, scopes, collapsible RMA, powertrain & replay
+│       ├── ui/ViewportHud.ts          # Inline wind compass, debounced alerts & layer controls
+│       ├── ui/LogDrawer.ts            # Collapsible bottom event terminal (filter/search/export)
 │       ├── ui/RCCockpit.ts            # Mode-2 dual sticks + keyboard + Gamepad API
-│       ├── ui/HudOverlay.ts           # Artificial horizon & Click-to-Fly top-down radar
+│       ├── ui/HudOverlay.ts           # Toggleable artificial horizon & Click-to-Fly radar
 │       ├── ui/Scopes.ts               # Real-time lift/recoil, residual, RC PWM & UVLM scopes
 │       ├── audio/SoundEngine.ts       # WebAudio wingbeat hum & avionics alert synthesizer
-│       └── main.ts                    # Telemetry stream, recorder/replay, A/B ghost & CSV/JSON
+│       └── main.ts                    # Thin modular application bootstrapper
 ├── experiments/
 │   ├── run_uvlm_and_sysid.py          # 3D UVLM tandem phase sweep + benchtop SysID
 │   ├── run_rma_window_ablation.py     # Controlled TCN-H8 vs TCN-H20 vs GRU-H20 RMA ablation
@@ -85,7 +94,7 @@ D:\WORKSPACE\Flydragon
 ## 3. Verification, Build & Reproducing Experiments
 
 ```powershell
-# Run all 19 backend unit, physics, Schmitt-glide, SBUS/CRSF, RL & WebSocket tests
+# Run all 20 backend unit, physics, Schmitt-glide, SBUS/CRSF, RL & WebSocket tests
 .\.venv\Scripts\python.exe -m pytest backend/tests -v
 
 # Rebuild TypeScript + Three.js production bundle

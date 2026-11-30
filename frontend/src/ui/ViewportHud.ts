@@ -274,11 +274,15 @@ export class ViewportHud {
     windSvg.style.color = wMag > 2.4 ? 'var(--warn)' : 'var(--accent)';
 
     // Render debounced annunciators (never flickers!)
-    const displayAlerts = [...alerts];
+    const displayAlerts: { key: string; label: string; severity: string }[] = alerts.map((a) => ({
+      key: a.id,
+      label: a.label,
+      severity: a.severity,
+    }));
     if (this.store.isReplaying) {
-      displayAlerts.unshift({ id: 'glide', label: '历史时间轴回放', severity: 'info' });
+      displayAlerts.unshift({ key: 'replay', label: '历史时间轴回放', severity: 'info' });
     }
-    const sig = displayAlerts.map((a) => `${a.id}:${a.label}`).join('|');
+    const sig = displayAlerts.map((a) => `${a.key}:${a.label}`).join('|');
     if (sig !== this.lastAlertSig) {
       this.lastAlertSig = sig;
       this.q('#vp-annunc-rail').innerHTML = displayAlerts
