@@ -1,8 +1,13 @@
 export type ControlMode = 'manual' | 'classical' | 'residual_rl' | 'rc' | 'waypoint';
+export type PrimaryMode = 'autonomous' | 'rc' | 'waypoint' | 'manual';
 export type CameraPreset = 'chase' | 'fpv' | 'iso' | 'front' | 'side' | 'top' | 'wake';
 export type TrailColorMode = 'speed' | 'power' | 'stall' | 'altitude';
 export type RCFlightSubMode = 'pos_hold' | 'stabilize' | 'glide';
 export type RCArmState = 'kill' | 'armed' | 'rth';
+export type ManualPreset = 'cruise' | 'stall' | 'glide';
+export type LinkStatus = 'connecting' | 'online' | 'reconnecting';
+export type LeftDockTab = 'control' | 'environment';
+export type RightDockTab = 'telemetry' | 'airframe' | 'lab';
 
 export interface StripTelemetry {
   w: number;
@@ -12,6 +17,49 @@ export interface StripTelemetry {
   fz: number;
   aoa: number;
   st: boolean;
+}
+
+export interface ManualCmd {
+  freq: number;
+  dphi_deg: number;
+  airspeed: number;
+  theta_FL_deg: number;
+  theta_FR_deg: number;
+  theta_HL_deg: number;
+  theta_HR_deg: number;
+  abd_pitch_deg: number;
+  abd_yaw_deg: number;
+  body_pitch_deg: number;
+  body_roll_deg: number;
+}
+
+export interface SessionState {
+  alpha_rl_setting: number;
+  base_gate: number;
+  glide_latched: boolean;
+  wind_base: [number, number, number];
+  turb_sigma: number;
+  wind_user_override: boolean;
+  fault_wing: number;
+  fault_health: number;
+  fault_stuck_deg: number;
+  waypoint_patrol: boolean;
+  waypoint_idx: number;
+  active_waypoint: [number, number, number];
+  waypoints: [number, number, number][];
+  manual: ManualCmd;
+}
+
+export interface RMATelemetry {
+  available: boolean;
+  encoder: string;
+  history_len: number;
+  wind_true_mps: [number, number, number];
+  wind_est_mps: [number, number, number];
+  tw_true: number;
+  tw_est: number;
+  health_true: [number, number, number, number];
+  health_est: [number, number, number, number];
 }
 
 export interface AeroTelemetry {
@@ -76,8 +124,10 @@ export interface RCTelemetry {
 export interface SensorComparison {
   noise_on: boolean;
   gyro_true: [number, number, number];
+  gyro_filt: [number, number, number];
   gyro_meas: [number, number, number];
   accel_true: [number, number, number];
+  accel_filt: [number, number, number];
   accel_meas: [number, number, number];
 }
 
@@ -110,6 +160,8 @@ export interface SimFrame {
   cmd_base: number[];
   res_action: number[];
   wind_world: [number, number, number];
+  session: SessionState;
+  rma: RMATelemetry;
   telemetry: AeroTelemetry;
   physics: PhysicsState;
   structural: StructuralState;
@@ -141,6 +193,17 @@ export interface UVLMSweepPoint {
   induced_power_factor: number;
 }
 
+export interface RMAModelSummary {
+  encoder: string;
+  history_len: number;
+  window_s: number;
+  actor_params: number;
+  mean_4task_return_alpha1: number;
+  mean_4task_return_alpha05: number;
+  mean_4task_pos_err_m: number;
+  mean_4task_survival_pct: number;
+}
+
 export interface ExperimentsSummary {
   uvlm: {
     calibrated_params: Record<string, number>;
@@ -156,4 +219,22 @@ export interface ExperimentsSummary {
     gpu_name: string;
     aggregated_results: Record<string, Record<string, Record<string, number>>>;
   } | null;
+  rma_ablation?: {
+    models: Record<string, RMAModelSummary>;
+  } | null;
+}
+
+export interface VisualLayerState {
+  vectors: boolean;
+  vortex: boolean;
+  cpMap: boolean;
+  trails: boolean;
+  refPath: boolean;
+  instruments: boolean;
+  trailColor: TrailColorMode;
+}
+
+export function toPrimaryMode(mode: ControlMode): PrimaryMode {
+  if (mode === 'residual_rl' || mode === 'classical') return 'autonomous';
+  return mode;
 }

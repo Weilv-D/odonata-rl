@@ -281,7 +281,9 @@ export class DragonflyScene {
   public showRefPath = true;
   public trailColorMode: TrailColorMode = 'speed';
   public cameraMode: CameraPreset = 'chase';
+  public getWaypointAltM: () => number = () => 2.2;
   public onGroundWaypointClick?: (pos: [number, number, number]) => void;
+  private resizeObserver: ResizeObserver | null = null;
 
   private _upY = new THREE.Vector3(0, 1, 0);
   private _dir = new THREE.Vector3();
@@ -351,13 +353,19 @@ export class DragonflyScene {
       const hits = this._raycaster.intersectObject(this.floorMesh);
       if (hits.length > 0) {
         const pt = hits[0].point;
+        const alt = Math.max(0.6, Math.min(8.5, Math.round(this.getWaypointAltM() * 10) / 10));
         this.onGroundWaypointClick([
-          Math.max(-18, Math.min(18, pt.x)),
-          2.2,
-          Math.max(-18, Math.min(18, pt.z)),
+          Math.max(-18, Math.min(18, Math.round(pt.x * 10) / 10)),
+          alt,
+          Math.max(-18, Math.min(18, Math.round(pt.z * 10) / 10)),
         ]);
       }
     });
+
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(() => this.resize());
+      this.resizeObserver.observe(this.container);
+    }
 
     // Lighting
     this.scene.add(new THREE.HemisphereLight(0xcbe2f5, 0x1a222b, 0.94));
@@ -985,10 +993,12 @@ export class DragonflyScene {
       this.abdSegments[i].rotation.set(abdP * w, abdY * w, 0);
     }
 
-    // 7) 4 Flexible Venated Wings with Aeroelastic Bending & Pushrods
+    // 7) 4 Flexible Venated Wings with Aeroelastic Bending & Pushrods (synced with ubet_sim.py)
     const ampScale = THREE.MathUtils.clamp(frame.f_act_hz / 2.2, 0, 1);
     const uAir = frame.telemetry.airspeed_mps;
     const cruiseW = 1 - Math.exp(-uAir / 2.2);
+    const ampGain = 1.10 - 0.45 * cruiseW;
+    const pitchTrimGain = 0.22 + 0.78 * cruiseW;
     const freqRatio = THREE.MathUtils.clamp(frame.f_act_hz / 12.0, 0, 1.15);
     const pronAmp = FEATH_NOM * freqRatio * cruiseW;
     const supAmp = FEATH_NOM * freqRatio + 86 * DEG2RAD * (1 - cruiseW) * THREE.MathUtils.clamp(frame.f_act_hz / 8.0, 0, 1);
@@ -997,7 +1007,8 @@ export class DragonflyScene {
       const psi = wing.isHind ? frame.psi_h : frame.psi_f;
       const baseDih = (wing.isHind ? 2.0 : 4.0) * DEG2RAD;
       const thetaBias = frame.theta_act_deg[wing.wIdx] * DEG2RAD;
-      const ampMod = THREE.MathUtils.clamp(1.0 + 0.72 * thetaBias, 0.55, 1.45);
+      const ampMod = THREE.MathUtils.clamp(1.0 + ampGain * thetaBias, 0.48, 1.55);
+      const thetaPitchEff = thetaBias * pitchTrimGain;
       const beta = baseDih + AMP_NOM * ampScale * ampMod * Math.cos(psi);
       const cosB = Math.cos(beta), sinB = Math.sin(beta);
       const cosG = Math.cos(CANT_RAD), sinG = Math.sin(CANT_RAD);
@@ -1056,7 +1067,7 @@ export class DragonflyScene {
         const sy = ym + r * sinB * cosG + bendOff;
         const sz = zm - r * sinB * sinG;
 
-        const tw = thetaBias + (2.0 * DEG2RAD) * (1 - 0.5 * s) + (-pronAmp * downMask + supAmp * upMask) * (0.88 + 0.12 * s);
+        const tw = thetaPitchEff + (2.0 * DEG2RAD) * (1 - 0.5 * s) + (-pronAmp * downMask + supAmp * upMask) * (0.88 + 0.12 * s);
         const ct = Math.cos(tw), st = Math.sin(tw);
 
         const jStrip = Math.min(7, Math.floor(s * 8));
@@ -1095,7 +1106,7 @@ export class DragonflyScene {
         const wing = this.wings[w];
         const psi = wing.isHind ? frame.psi_h : frame.psi_f;
         const thetaBias = frame.theta_act_deg[wing.wIdx] * DEG2RAD;
-        const ampMod = THREE.MathUtils.clamp(1.0 + 0.72 * thetaBias, 0.55, 1.45);
+        const ampMod = THREE.MathUtils.clamp(1.0 + ampGain * thetaBias, 0.48, 1.55);
         const beta = (wing.isHind ? 2.0 : 4.0) * DEG2RAD + AMP_NOM * ampScale * ampMod * Math.cos(psi);
         const span = wing.isHind ? HIND_SPAN : FORE_SPAN;
         const zm = wing.isHind ? HIND_Z : FORE_Z;
@@ -1254,6 +1265,8 @@ export class DragonflyScene {
   }
 
   public dispose() {
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
     this.controls.dispose();
     this.scene.traverse((obj) => {
       const m = obj as THREE.Mesh;

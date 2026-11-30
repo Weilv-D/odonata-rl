@@ -1,5 +1,6 @@
 import type { SimFrame, UVLMSweepPoint } from '../types';
 
+/** Precision flat-surface telemetry oscilloscopes (Force, Residual, RC PWM, UVLM Curve). */
 export class ScopesRenderer {
   private forceCanvas: HTMLCanvasElement;
   private resCanvas: HTMLCanvasElement;
@@ -25,7 +26,7 @@ export class ScopesRenderer {
     this.resize();
   }
 
-  public resize() {
+  public resize(): void {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     for (const cv of [this.forceCanvas, this.resCanvas, this.rcCanvas, this.uvlmCanvas]) {
       const r = cv.getBoundingClientRect();
@@ -36,7 +37,7 @@ export class ScopesRenderer {
     }
   }
 
-  public clearHistory() {
+  public clearHistory(): void {
     this.histTotal = [];
     this.histFore = [];
     this.histHind = [];
@@ -47,7 +48,7 @@ export class ScopesRenderer {
     frame: SimFrame,
     uvlmCruise: UVLMSweepPoint[] | null,
     replaySlice: SimFrame[] | null = null,
-  ) {
+  ): void {
     if (replaySlice !== null) {
       const slice = replaySlice.slice(-this.maxLen);
       this.drawForceScope(
@@ -79,7 +80,7 @@ export class ScopesRenderer {
     frame: SimFrame,
     uvlmCruise: UVLMSweepPoint[] | null,
     replaySlice: SimFrame[] | null = null,
-  ) {
+  ): void {
     if (replaySlice !== null) {
       this.pushAndDraw(frame, uvlmCruise, replaySlice);
       return;
@@ -96,37 +97,50 @@ export class ScopesRenderer {
     sFore: number[],
     sHind: number[],
     sRecoil: number[],
-  ) {
+  ): void {
     const ctx = this.forceCanvas.getContext('2d');
     if (!ctx) return;
-    const w = this.forceCanvas.width, h = this.forceCanvas.height;
+    const w = this.forceCanvas.width;
+    const h = this.forceCanvas.height;
     if (!w || !h) return;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     ctx.clearRect(0, 0, w, h);
 
-    const padL = 28 * dpr, padR = 8 * dpr, padT = 8 * dpr, padB = 16 * dpr;
-    const pw = w - padL - padR, ph = h - padT - padB;
-    const yMin = -1.5, yMax = 5.2;
+    const padL = 28 * dpr;
+    const padR = 8 * dpr;
+    const padT = 8 * dpr;
+    const padB = 18 * dpr;
+    const pw = w - padL - padR;
+    const ph = h - padT - padB;
+    const yMin = -1.2;
+    const yMax = 5.0;
     const mapY = (v: number) => padT + ph * (1 - Math.max(0, Math.min(1, (v - yMin) / (yMax - yMin))));
 
-    ctx.strokeStyle = 'rgba(47,230,139,0.14)';
+    // Minimal horizontal reference gridlines
+    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
     ctx.lineWidth = 1;
-    for (const v of [0, 1, 2, 3, 4]) {
+    ctx.font = `500 ${8.5 * dpr}px "JetBrains Mono", monospace`;
+    ctx.fillStyle = '#6c7788';
+    ctx.textAlign = 'right';
+    for (const v of [0, 2, 4]) {
       const yy = mapY(v);
-      ctx.beginPath(); ctx.moveTo(padL, yy); ctx.lineTo(w - padR, yy); ctx.stroke();
-      ctx.fillStyle = 'rgba(47,230,139,0.55)';
-      ctx.font = `${8 * dpr}px "JetBrains Mono"`;
-      ctx.textAlign = 'right';
-      ctx.fillText(`${v}N`, padL - 3 * dpr, yy + 3 * dpr);
+      ctx.beginPath();
+      ctx.moveTo(padL, yy);
+      ctx.lineTo(w - padR, yy);
+      ctx.stroke();
+      ctx.fillText(`${v}N`, padL - 5 * dpr, yy + 3 * dpr);
     }
 
-    // Weight reference line
+    // Weight reference line (1.96 N)
     const wy = mapY(weightN);
     ctx.save();
     ctx.setLineDash([4 * dpr, 3 * dpr]);
-    ctx.strokeStyle = 'rgba(255,157,28,0.8)';
-    ctx.lineWidth = 1.2 * dpr;
-    ctx.beginPath(); ctx.moveTo(padL, wy); ctx.lineTo(w - padR, wy); ctx.stroke();
+    ctx.strokeStyle = 'rgba(245, 166, 35, 0.55)';
+    ctx.lineWidth = 1.1 * dpr;
+    ctx.beginPath();
+    ctx.moveTo(padL, wy);
+    ctx.lineTo(w - padR, wy);
+    ctx.stroke();
     ctx.restore();
 
     const drawSeries = (arr: number[], color: string, lw: number) => {
@@ -137,66 +151,79 @@ export class ScopesRenderer {
       for (let i = 0; i < arr.length; i++) {
         const x = padL + (i / (this.maxLen - 1)) * pw;
         const y = mapY(arr[i]);
-        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
       }
       ctx.stroke();
     };
-    drawSeries(sRecoil, 'rgba(192,132,252,0.8)', 1.1);
-    drawSeries(sFore, '#38c9e8', 1.3);
-    drawSeries(sHind, '#2fe68b', 1.3);
-    drawSeries(sTotal, '#ff9d1c', 2.0);
+    drawSeries(sRecoil, 'rgba(167, 139, 250, 0.72)', 1.0);
+    drawSeries(sFore, 'rgba(56, 189, 248, 0.85)', 1.2);
+    drawSeries(sHind, 'rgba(52, 211, 153, 0.85)', 1.2);
+    drawSeries(sTotal, '#f5a623', 1.9);
 
-    ctx.font = `${7.8 * dpr}px "JetBrains Mono"`;
+    ctx.font = `500 ${8 * dpr}px "JetBrains Mono", monospace`;
     ctx.textAlign = 'left';
-    ctx.fillStyle = '#ff9d1c'; ctx.fillText('TOT', padL + 2 * dpr, h - 4 * dpr);
-    ctx.fillStyle = '#38c9e8'; ctx.fillText('FORE', padL + 32 * dpr, h - 4 * dpr);
-    ctx.fillStyle = '#2fe68b'; ctx.fillText('HIND', padL + 68 * dpr, h - 4 * dpr);
-    ctx.fillStyle = '#c084fc'; ctx.fillText('RECOIL', padL + 104 * dpr, h - 4 * dpr);
+    ctx.fillStyle = '#f5a623'; ctx.fillText('总升力', padL + pw * 0.01, h - 5 * dpr);
+    ctx.fillStyle = '#38bdf8'; ctx.fillText('前翼', padL + pw * 0.30, h - 5 * dpr);
+    ctx.fillStyle = '#34d399'; ctx.fillText('后翼', padL + pw * 0.54, h - 5 * dpr);
+    ctx.fillStyle = '#a78bfa'; ctx.fillText('反冲', padL + pw * 0.77, h - 5 * dpr);
   }
 
-  private drawResidualScope(resAction: number[], alphaRl: number) {
+  private drawResidualScope(resAction: number[], alphaRl: number): void {
     const ctx = this.resCanvas.getContext('2d');
     if (!ctx) return;
-    const w = this.resCanvas.width, h = this.resCanvas.height;
+    const w = this.resCanvas.width;
+    const h = this.resCanvas.height;
     if (!w || !h) return;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     ctx.clearRect(0, 0, w, h);
 
     const labels = ['Δf', 'ΔΦ', 'θFL', 'θFR', 'θHL', 'θHR', 'AbP', 'AbY'];
-    const padL = 8 * dpr, padR = 8 * dpr, padT = 8 * dpr, padB = 18 * dpr;
-    const pw = w - padL - padR, ph = h - padT - padB;
+    const padL = 8 * dpr;
+    const padR = 8 * dpr;
+    const padT = 8 * dpr;
+    const padB = 18 * dpr;
+    const pw = w - padL - padR;
+    const ph = h - padT - padB;
     const midY = padT + ph * 0.5;
 
-    ctx.strokeStyle = 'rgba(56,201,232,0.28)';
+    ctx.strokeStyle = 'rgba(255,255,255,0.10)';
     ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.moveTo(padL, midY); ctx.lineTo(w - padR, midY); ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(padL, midY);
+    ctx.lineTo(w - padR, midY);
+    ctx.stroke();
 
     const step = pw / 8;
-    const barW = step * 0.56;
+    const barW = Math.max(6 * dpr, step * 0.5);
     for (let i = 0; i < 8; i++) {
       const val = (resAction[i] ?? 0) * alphaRl;
       const cx = padL + i * step + step * 0.5;
       const bh = Math.max(-1, Math.min(1, val)) * (ph * 0.44);
-      ctx.fillStyle = val >= 0 ? '#2fe68b' : '#ff9d1c';
+      ctx.fillStyle = val >= 0 ? '#34d399' : '#f5a623';
       ctx.fillRect(cx - barW * 0.5, bh >= 0 ? midY - bh : midY, barW, Math.abs(bh));
 
-      ctx.fillStyle = '#9aa6b4';
-      ctx.font = `${7.8 * dpr}px "JetBrains Mono"`;
+      ctx.fillStyle = '#7e8a9c';
+      ctx.font = `500 ${8 * dpr}px "JetBrains Mono", monospace`;
       ctx.textAlign = 'center';
       ctx.fillText(labels[i], cx, h - 4 * dpr);
     }
   }
 
-  private drawRCScope(pwms: number[], failsafe: boolean) {
+  private drawRCScope(pwms: number[], failsafe: boolean): void {
     const ctx = this.rcCanvas.getContext('2d');
     if (!ctx) return;
-    const w = this.rcCanvas.width, h = this.rcCanvas.height;
+    const w = this.rcCanvas.width;
+    const h = this.rcCanvas.height;
     if (!w || !h) return;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     ctx.clearRect(0, 0, w, h);
 
-    const names = ['1:ROL', '2:PIT', '3:THR', '4:YAW', '5:MOD', '6:αRL', '7:ΔΦ ', '8:ARM'];
-    const padL = 38 * dpr, padR = 34 * dpr, padT = 4 * dpr, padB = 4 * dpr;
+    const names = ['CH1 ROL', 'CH2 PIT', 'CH3 THR', 'CH4 YAW', 'CH5 MOD', 'CH6 αRL', 'CH7 ΔΦ ', 'CH8 ARM'];
+    const padL = 46 * dpr;
+    const padR = 36 * dpr;
+    const padT = 4 * dpr;
+    const padB = 4 * dpr;
     const rowH = (h - padT - padB) / 8;
     const barW = w - padL - padR;
 
@@ -205,80 +232,100 @@ export class ScopesRenderer {
       const norm = Math.max(0, Math.min(1, (val - 1000) / 1000));
       const y = padT + i * rowH;
 
-      ctx.fillStyle = failsafe ? '#ff5c52' : '#9aa6b4';
-      ctx.font = `${7.5 * dpr}px "JetBrains Mono"`;
+      ctx.fillStyle = failsafe ? '#f87171' : '#8b97a8';
+      ctx.font = `500 ${7.8 * dpr}px "JetBrains Mono", monospace`;
       ctx.textAlign = 'left';
       ctx.fillText(names[i], 3 * dpr, y + rowH * 0.72);
 
-      // Bar background
       ctx.fillStyle = 'rgba(255,255,255,0.06)';
-      ctx.fillRect(padL, y + 2 * dpr, barW, rowH - 4 * dpr);
+      ctx.fillRect(padL, y + 3 * dpr, barW, rowH - 6 * dpr);
 
-      // Center tick
-      ctx.fillStyle = 'rgba(255,255,255,0.22)';
-      ctx.fillRect(padL + barW * 0.5, y + 1 * dpr, 1, rowH - 2 * dpr);
+      ctx.fillStyle = 'rgba(255,255,255,0.20)';
+      ctx.fillRect(padL + barW * 0.5, y + 2 * dpr, 1, rowH - 4 * dpr);
 
-      // Value fill
-      ctx.fillStyle = failsafe ? '#ff3b30' : (i < 4 ? '#38c9e8' : '#2fe68b');
-      ctx.fillRect(padL, y + 2 * dpr, barW * norm, rowH - 4 * dpr);
+      ctx.fillStyle = failsafe ? '#ef4444' : (i < 4 ? '#38bdf8' : '#34d399');
+      ctx.fillRect(padL, y + 3 * dpr, barW * norm, rowH - 6 * dpr);
 
-      ctx.fillStyle = '#dce3ec';
+      ctx.fillStyle = '#d3dbe6';
       ctx.textAlign = 'right';
       ctx.fillText(`${val}`, w - 3 * dpr, y + rowH * 0.72);
     }
   }
 
-  private drawUVLMScope(cruise: UVLMSweepPoint[] | null, currentDPhi: number) {
+  private drawUVLMScope(cruise: UVLMSweepPoint[] | null, currentDPhi: number): void {
     const ctx = this.uvlmCanvas.getContext('2d');
     if (!ctx) return;
-    const w = this.uvlmCanvas.width, h = this.uvlmCanvas.height;
+    const w = this.uvlmCanvas.width;
+    const h = this.uvlmCanvas.height;
     if (!w || !h) return;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     ctx.clearRect(0, 0, w, h);
 
-    const padL = 28 * dpr, padR = 10 * dpr, padT = 8 * dpr, padB = 18 * dpr;
-    const pw = w - padL - padR, ph = h - padT - padB;
+    const padL = 24 * dpr;
+    const padR = 10 * dpr;
+    const padT = 8 * dpr;
+    const padB = 18 * dpr;
+    const pw = w - padL - padR;
+    const ph = h - padT - padB;
 
     if (!cruise || cruise.length === 0) {
-      ctx.fillStyle = 'rgba(47,230,139,0.5)';
-      ctx.font = `${9 * dpr}px "JetBrains Mono"`;
-      ctx.fillText('LOADING UVLM CURVE...', padL, h * 0.5);
+      ctx.fillStyle = '#6c7788';
+      ctx.font = `500 ${9 * dpr}px "JetBrains Mono", monospace`;
+      ctx.textAlign = 'center';
+      ctx.fillText('等待 UVLM 标定曲线...', w * 0.5, h * 0.5);
       return;
     }
+
     const mapX = (deg: number) => padL + (deg / 180) * pw;
     const lVals = cruise.map((c) => c.mean_lift_total);
     const rVals = cruise.map((c) => c.lift_ripple_rms);
-    const lMin = Math.min(...lVals) - 0.15, lMax = Math.max(...lVals) + 0.15;
+    const lMin = Math.min(...lVals) - 0.15;
+    const lMax = Math.max(...lVals) + 0.15;
     const rMax = Math.max(...rVals, 1.0);
 
-    ctx.strokeStyle = '#38c9e8';
-    ctx.lineWidth = 1.5 * dpr;
+    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+    ctx.lineWidth = 1;
+    for (const deg of [0, 90, 180]) {
+      const xx = mapX(deg);
+      ctx.beginPath();
+      ctx.moveTo(xx, padT);
+      ctx.lineTo(xx, h - padB);
+      ctx.stroke();
+    }
+
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.78)';
+    ctx.lineWidth = 1.4 * dpr;
     ctx.beginPath();
     cruise.forEach((p, i) => {
       const x = mapX(p.dphi_deg);
       const y = padT + ph * (1 - p.lift_ripple_rms / (rMax * 1.1));
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
     });
     ctx.stroke();
 
-    ctx.strokeStyle = '#2fe68b';
-    ctx.lineWidth = 2.0 * dpr;
+    ctx.strokeStyle = '#34d399';
+    ctx.lineWidth = 1.9 * dpr;
     ctx.beginPath();
     cruise.forEach((p, i) => {
       const x = mapX(p.dphi_deg);
       const y = padT + ph * (1 - (p.mean_lift_total - lMin) / Math.max(0.2, lMax - lMin));
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
     });
     ctx.stroke();
 
     const curX = mapX(Math.max(0, Math.min(180, currentDPhi)));
-    ctx.strokeStyle = '#ff9d1c';
-    ctx.lineWidth = 1.5 * dpr;
-    ctx.beginPath(); ctx.moveTo(curX, padT); ctx.lineTo(curX, h - padB); ctx.stroke();
+    ctx.strokeStyle = '#f5a623';
+    ctx.lineWidth = 1.4 * dpr;
+    ctx.beginPath();
+    ctx.moveTo(curX, padT);
+    ctx.lineTo(curX, h - padB);
+    ctx.stroke();
 
-    ctx.font = `${7.8 * dpr}px "JetBrains Mono"`;
-    ctx.fillStyle = '#2fe68b'; ctx.textAlign = 'left'; ctx.fillText('LIFT(ΔΦ)', padL + 2 * dpr, h - 4 * dpr);
-    ctx.fillStyle = '#38c9e8'; ctx.fillText('RIPPLE', padL + 60 * dpr, h - 4 * dpr);
-    ctx.fillStyle = '#ff9d1c'; ctx.textAlign = 'right'; ctx.fillText(`NOW:${Math.round(currentDPhi)}°`, w - padR, h - 4 * dpr);
+    ctx.font = `500 ${7.8 * dpr}px "JetBrains Mono", monospace`;
+    ctx.fillStyle = '#34d399'; ctx.textAlign = 'left'; ctx.fillText('升力 L(ΔΦ)', padL + 2 * dpr, h - 4 * dpr);
+    ctx.fillStyle = '#38bdf8'; ctx.fillText('脉动 RMS', padL + 66 * dpr, h - 4 * dpr);
+    ctx.fillStyle = '#f5a623'; ctx.textAlign = 'right'; ctx.fillText(`当前 ${Math.round(currentDPhi)}°`, w - padR, h - 4 * dpr);
   }
 }

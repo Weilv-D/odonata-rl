@@ -1,4 +1,4 @@
-import type { RCArmState, RCFlightSubMode } from '../types';
+import type { RCArmState, RCFlightSubMode, RCTelemetry } from '../types';
 
 export interface RCInputPayload {
   type: 'rc_input';
@@ -21,7 +21,6 @@ export class RCCockpit {
   public dphiDeg = 90.0;
   public armState: RCArmState = 'armed';
 
-  // Virtual stick states (Mode 2: Left = Throttle/Yaw, Right = Pitch/Roll)
   private vThrottle = 0.5;
   private vYaw = 0.0;
   private vPitch = 0.0;
@@ -36,6 +35,13 @@ export class RCCockpit {
 
   private leftKnob: HTMLElement | null = null;
   private rightKnob: HTMLElement | null = null;
+  private tickTimer: number;
+
+  private readonly onKeyDown: (e: KeyboardEvent) => void;
+  private readonly onKeyUp: (e: KeyboardEvent) => void;
+  private readonly onBlur: () => void;
+  private readonly onGpConn: (e: GamepadEvent) => void;
+  private readonly onGpDisc: () => void;
 
   constructor(
     onEmit: (payload: RCInputPayload) => void,
@@ -43,20 +49,112 @@ export class RCCockpit {
   ) {
     this.onEmit = onEmit;
     this.onGamepadStatus = onGamepadStatus;
-    this.bindKeyboard();
-    this.bindGamepadEvents();
-    window.setInterval(() => this.tick(), 33); // 30 Hz smooth RC link heartbeat
+
+    this.onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.target instanceof HTMLInputElement
+        || e.target instanceof HTMLTextAreaElement
+        || e.target instanceof HTMLSelectElement
+      ) {
+        return;
+      }
+      if (
+        this.active
+        && (e.code === 'ArrowUp' || e.code === 'ArrowDown' || e.code === 'ArrowLeft' || e.code === 'ArrowRight')
+      ) {
+        e.preventDefault();
+      }
+      this.keys.add(e.code);
+    };
+    this.onKeyUp = (e: KeyboardEvent) => {
+      this.keys.delete(e.code);
+    };
+    this.onBlur = () => {
+      this.keys.clear();
+    };
+    this.onGpConn = (e: GamepadEvent) => {
+      this.gamepadName = e.gamepad.id;
+      this.onGamepadStatus(this.gamepadName);
+    };
+    this.onGpDisc = () => {
+      this.gamepadName = null;
+      this.gamepadActive = false;
+      this.onGamepadStatus(null);
+    };
+
+    window.addEventListener('keydown', this.onKeyDown);
+    window.addEventListener('keyup', this.onKeyUp);
+    window.addEventListener('blur', this.onBlur);
+    window.addEventListener('gamepadconnected', this.onGpConn);
+    window.addEventListener('gamepaddisconnected', this.onGpDisc);
+    this.tickTimer = window.setInterval(() => this.tick(), 33); // 30 Hz RC link
   }
 
-  public setFlightMode(mode: RCFlightSubMode) {
+  public dispose(): void {
+    window.clearInterval(this.tickTimer);
+    window.removeEventListener('keydown', this.onKeyDown);
+    window.removeEventListener('keyup', this.onKeyUp);
+    window.removeEventListener('blur', this.onBlur);
+    window.removeEventListener('gamepadconnected', this.onGpConn);
+    window.removeEventListener('gamepaddisconnected', this.onGpDisc);
+  }
+
+  public syncSwitchesFromTelemetry(rc: RCTelemetry): void {
+    // Only sync auxiliary switches when backend source is external (SBUS/CRSF/HIL)
+    if (rc.source === 'sbus' || rc.source === 'crsf' || rc.source === 'hil') {
+      this.flightMode = rc.submode;
+      this.alphaSwitch = rc.alpha_switch;
+      this.dphiDeg = rc.dphi_knob_deg;
+      this.armState = rc.arm_state;
+    }
+  }
+
+  public setFlightMode(mode: RCFlightSubMode): void {
     this.flightMode = mode;
     if (mode === 'pos_hold') {
       this.vThrottle = 0.5;
       this.renderKnobs(this.vRoll, this.vPitch, this.vThrottle, this.vYaw);
     }
+    this.emitImmediate();
   }
 
-  public bindVirtualSticks(leftWell: HTMLElement, leftKnob: HTMLElement, rightWell: HTMLElement, rightKnob: HTMLElement) {
+  public setAlphaSwitch(alpha: number): void {
+    this.alphaSwitch = alpha;
+    this.emitImmediate();
+  }
+
+  public setArmState(arm: RCArmState): void {
+    this.armState = arm;
+    this.emitImmediate();
+  }
+
+  public setDphiDeg(deg: number): void {
+    this.dphiDeg = deg;
+    this.emitImmediate();
+  }
+
+  private emitImmediate(): void {
+    if (!this.active) return;
+    this.onEmit({
+      type: 'rc_input',
+      roll: this.vRoll,
+      pitch: this.vPitch,
+      throttle: this.vThrottle,
+      yaw: this.vYaw,
+      flight_mode: this.flightMode,
+      alpha_switch: this.alphaSwitch,
+      dphi_deg: this.dphiDeg,
+      arm_state: this.armState,
+      source: 'virtual',
+    });
+  }
+
+  public bindVirtualSticks(
+    leftWell: HTMLElement,
+    leftKnob: HTMLElement,
+    rightWell: HTMLElement,
+    rightKnob: HTMLElement,
+  ): void {
     this.leftKnob = leftKnob;
     this.rightKnob = rightKnob;
     this.setupStickDrag(leftWell, leftKnob, true);
@@ -64,19 +162,22 @@ export class RCCockpit {
     this.renderKnobs(0, 0, 0.5, 0);
   }
 
-  private setupStickDrag(well: HTMLElement, knob: HTMLElement, isLeft: boolean) {
+  private setupStickDrag(well: HTMLElement, knob: HTMLElement, isLeft: boolean): void {
     let dragging = false;
     const update = (ev: PointerEvent) => {
       const r = well.getBoundingClientRect();
       const cx = r.left + r.width * 0.5;
       const cy = r.top + r.height * 0.5;
-      const maxR = r.width * 0.38;
+      const maxR = Math.max(12, r.width * 0.36);
       let nx = (ev.clientX - cx) / maxR;
-      let ny = -(ev.clientY - cy) / maxR; // up is positive
+      let ny = -(ev.clientY - cy) / maxR;
       const mag = Math.hypot(nx, ny);
-      if (mag > 1) { nx /= mag; ny /= mag; }
+      if (mag > 1) {
+        nx /= mag;
+        ny /= mag;
+      }
       if (isLeft) {
-        this.vYaw = -nx; // left stick X: pushing left (-nx) turns left (+yaw)
+        this.vYaw = -nx;
         this.vThrottle = Math.max(0, Math.min(1, (ny + 1) * 0.5));
       } else {
         this.vRoll = nx;
@@ -86,6 +187,7 @@ export class RCCockpit {
     };
 
     well.addEventListener('pointerdown', (ev) => {
+      if (!this.active) return;
       dragging = true;
       this.draggingStick = true;
       this.gamepadActive = false;
@@ -101,7 +203,7 @@ export class RCCockpit {
       this.draggingStick = false;
       if (isLeft) {
         this.vYaw = 0;
-        if (this.flightMode === 'pos_hold') this.vThrottle = 0.5; // spring-center in POS-HOLD; hold throttle in STABILIZE!
+        if (this.flightMode === 'pos_hold') this.vThrottle = 0.5;
       } else {
         this.vRoll = 0;
         this.vPitch = 0;
@@ -113,43 +215,17 @@ export class RCCockpit {
     knob.style.touchAction = 'none';
   }
 
-  private renderKnobs(roll: number, pitch: number, throttle: number, yaw: number) {
+  private renderKnobs(roll: number, pitch: number, throttle: number, yaw: number): void {
     if (this.leftKnob) {
-      const lx = -yaw * 34;
-      const ly = -(throttle * 2 - 1) * 34;
+      const lx = -yaw * 30;
+      const ly = -(throttle * 2 - 1) * 30;
       this.leftKnob.style.transform = `translate(${lx.toFixed(1)}px, ${ly.toFixed(1)}px)`;
     }
     if (this.rightKnob) {
-      const rx = roll * 34;
-      const ry = -pitch * 34;
+      const rx = roll * 30;
+      const ry = -pitch * 30;
       this.rightKnob.style.transform = `translate(${rx.toFixed(1)}px, ${ry.toFixed(1)}px)`;
     }
-  }
-
-  private bindKeyboard() {
-    window.addEventListener('keydown', (e) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
-      if (this.active && (e.code === 'ArrowUp' || e.code === 'ArrowDown' || e.code === 'ArrowLeft' || e.code === 'ArrowRight')) {
-        e.preventDefault();
-      }
-      this.keys.add(e.code);
-    });
-    window.addEventListener('keyup', (e) => {
-      this.keys.delete(e.code);
-    });
-    window.addEventListener('blur', () => this.keys.clear());
-  }
-
-  private bindGamepadEvents() {
-    window.addEventListener('gamepadconnected', (e) => {
-      this.gamepadName = e.gamepad.id;
-      this.onGamepadStatus(this.gamepadName);
-    });
-    window.addEventListener('gamepaddisconnected', () => {
-      this.gamepadName = null;
-      this.gamepadActive = false;
-      this.onGamepadStatus(null);
-    });
   }
 
   private pollGamepad(): { roll: number; pitch: number; throttle: number; yaw: number } | null {
@@ -160,7 +236,6 @@ export class RCCockpit {
         this.gamepadName = gp.id;
         this.onGamepadStatus(this.gamepadName);
       }
-      // Standard Mode-2 mapping (Xbox/PS/EdgeTX USB-HID)
       const lx = gp.axes[0] ?? 0;
       const ly = -(gp.axes[1] ?? 0);
       const rx = gp.axes[2] ?? 0;
@@ -179,10 +254,9 @@ export class RCCockpit {
     return null;
   }
 
-  private tick() {
+  private tick(): void {
     if (!this.active) return;
 
-    // Priority: Gamepad (if deflecting) > Keyboard (if held) > Virtual Dual Sticks
     const gp = this.pollGamepad();
     let roll = this.vRoll;
     let pitch = this.vPitch;
@@ -191,7 +265,10 @@ export class RCCockpit {
     let source: 'keyboard' | 'virtual' | 'gamepad' = 'virtual';
 
     let kbUsed = false;
-    let kPitch = 0, kRoll = 0, kYaw = 0, kThr = 0;
+    let kPitch = 0;
+    let kRoll = 0;
+    let kYaw = 0;
+    let kThr = 0;
     if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) { kPitch += 1; kbUsed = true; }
     if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) { kPitch -= 1; kbUsed = true; }
     if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) { kRoll += 1; kbUsed = true; }
@@ -209,13 +286,15 @@ export class RCCockpit {
       if (this.flightMode === 'pos_hold') {
         throttle = 0.5 + kThr * 0.42;
       } else {
-        // In STABILIZE mode, R/Shift ramps throttle smoothly up, F/Ctrl ramps down!
         this.vThrottle = Math.max(0, Math.min(1, this.vThrottle + kThr * 0.025));
         throttle = this.vThrottle;
       }
       source = 'keyboard';
     } else if (gp) {
-      roll = gp.roll; pitch = gp.pitch; throttle = gp.throttle; yaw = gp.yaw;
+      roll = gp.roll;
+      pitch = gp.pitch;
+      throttle = gp.throttle;
+      yaw = gp.yaw;
       source = 'gamepad';
     }
 

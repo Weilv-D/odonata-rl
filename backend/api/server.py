@@ -58,6 +58,57 @@ app.add_middleware(
 )
 
 
+def _safe_float(val: Any, default: float, lo: float, hi: float) -> float:
+    """Parse finite float and clamp to [lo, hi]; reject NaN/Inf cleanly."""
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(v):
+        return default
+    return float(max(lo, min(hi, v)))
+
+
+DEFAULT_WAYPOINTS: List[List[float]] = [
+    [0.0, 2.2, 4.0],
+    [3.5, 2.8, 4.5],
+    [3.5, 2.2, -2.0],
+    [-2.5, 2.0, 0.0],
+]
+
+MANUAL_BOUNDS: Dict[str, Tuple[float, float]] = {
+    "freq": (0.0, 16.5),
+    "dphi_deg": (0.0, 180.0),
+    "airspeed": (0.0, 12.0),
+    "theta_FL_deg": (-30.0, 30.0),
+    "theta_FR_deg": (-30.0, 30.0),
+    "theta_HL_deg": (-30.0, 30.0),
+    "theta_HR_deg": (-30.0, 30.0),
+    "abd_pitch_deg": (-25.0, 25.0),
+    "abd_yaw_deg": (-25.0, 25.0),
+    "body_pitch_deg": (-20.0, 45.0),
+    "body_roll_deg": (-35.0, 35.0),
+}
+
+MANUAL_PRESETS: Dict[str, Dict[str, float]] = {
+    "cruise": {
+        "freq": 11.5, "dphi_deg": 90.0, "airspeed": 5.5,
+        "theta_FL_deg": 4.0, "theta_FR_deg": 4.0, "theta_HL_deg": 4.0, "theta_HR_deg": 4.0,
+        "abd_pitch_deg": 0.0, "abd_yaw_deg": 0.0, "body_pitch_deg": 6.0, "body_roll_deg": 0.0,
+    },
+    "stall": {
+        "freq": 12.0, "dphi_deg": 90.0, "airspeed": 4.2,
+        "theta_FL_deg": 18.0, "theta_FR_deg": 18.0, "theta_HL_deg": 18.0, "theta_HR_deg": 18.0,
+        "abd_pitch_deg": 0.0, "abd_yaw_deg": 0.0, "body_pitch_deg": 22.0, "body_roll_deg": 0.0,
+    },
+    "glide": {
+        "freq": 0.0, "dphi_deg": 90.0, "airspeed": 6.8,
+        "theta_FL_deg": 2.0, "theta_FR_deg": 2.0, "theta_HL_deg": 2.0, "theta_HR_deg": 2.0,
+        "abd_pitch_deg": 4.0, "abd_yaw_deg": 0.0, "body_pitch_deg": 4.0, "body_roll_deg": 0.0,
+    },
+}
+
+
 def _load_calibrated_cfg() -> OdonataConfig:
     cfg = OdonataConfig()
     cal_path = RESULTS_DIR / "calibrated_aero.json"
@@ -108,30 +159,19 @@ class LiveDigitalTwinSession:
         self.rc_prev_armed = True
 
         # Click-to-Fly 3D Waypoint mission queue
-        self.waypoints: List[List[float]] = [[0.0, 2.2, 4.0], [3.5, 2.8, 4.5], [3.5, 2.2, -2.0], [-2.5, 2.0, 0.0]]
+        self.waypoints: List[List[float]] = [list(w) for w in DEFAULT_WAYPOINTS]
         self.waypoint_idx: int = 0
         self.waypoint_patrol: bool = False
-        self.active_waypoint: List[float] = [0.0, 2.2, 4.0]
+        self.active_waypoint: List[float] = list(DEFAULT_WAYPOINTS[0])
 
         # Full 10-parameter manual tethered wind-tunnel rig overrides
-        self.manual_cmd: Dict[str, float] = {
-            "freq": 11.5,
-            "dphi_deg": 90.0,
-            "airspeed": 5.5,
-            "theta_FL_deg": 4.0,
-            "theta_FR_deg": 4.0,
-            "theta_HL_deg": 4.0,
-            "theta_HR_deg": 4.0,
-            "abd_pitch_deg": 0.0,
-            "abd_yaw_deg": 0.0,
-            "body_pitch_deg": 6.0,
-            "body_roll_deg": 0.0,
-        }
+        self.manual_cmd: Dict[str, float] = dict(MANUAL_PRESETS["cruise"])
 
         # Environment, disturbances & fault injection
         self.gust_remaining_s: float = 0.0
         self.gust_total_s: float = 1.5
         self.gust_vector: List[float] = [0.0, 0.0, 0.0]
+        self.wind_user_override: bool = False
         self.wind_base_vec: List[float] = [0.0, 0.0, 0.0]
         self.turb_sigma: float = 0.40
         self.fault_wing: int = -1
@@ -139,6 +179,7 @@ class LiveDigitalTwinSession:
         self.fault_stuck_deg: float = 0.0
 
         self.obs_a, _ = self.env.reset(forced_task=self.task_id, eval_mode=True)
+        self._capture_env_wind()
         self.last_cmd = torch.zeros((1, 8))
         self.last_base_cmd = torch.zeros((1, 8))
         self.last_res_action = torch.zeros((1, 8))
@@ -177,6 +218,10 @@ class LiveDigitalTwinSession:
                 logger.warning("Failed to load policy checkpoint %s: %s", CKPT_PATH, exc)
                 self.policy = None
                 self.policy_loaded = False
+
+    def _capture_env_wind(self) -> None:
+        self.wind_base_vec = [round(float(x), 3) for x in self.env.sim.wind_base[0].tolist()]
+        self.turb_sigma = round(float(self.env.sim.turb_sigma[0].item()), 3)
 
     def _restore_user_wind(self) -> None:
         self.env.sim.set_wind(
@@ -235,7 +280,10 @@ class LiveDigitalTwinSession:
         self._auto_step_ctx = None
         self._custom_goal = None
         self.last_res_action.zero_()
-        self._restore_user_wind()
+        if self.wind_user_override:
+            self._restore_user_wind()
+        else:
+            self._capture_env_wind()
         if 0 <= self.fault_wing <= 3:
             self._apply_fault_state()
         self._ref_path_dirty = True
@@ -287,7 +335,7 @@ class LiveDigitalTwinSession:
             if "slow_mo" in msg:
                 self.time_scale = 0.25 if bool(msg["slow_mo"]) else 1.0
             if "time_scale" in msg:
-                self.time_scale = float(max(0.05, min(2.0, msg["time_scale"])))
+                self.time_scale = _safe_float(msg["time_scale"], self.time_scale, 0.05, 2.0)
             if "control_mode" in msg and msg["control_mode"] in ("manual", "classical", "residual_rl", "rc", "waypoint"):
                 new_mode = str(msg["control_mode"])
                 if new_mode != self.control_mode:
@@ -312,13 +360,18 @@ class LiveDigitalTwinSession:
             if "free_flight" in msg:
                 self.free_flight = bool(msg["free_flight"])
             if "alpha_rl" in msg:
-                self.alpha_rl = float(max(0.0, min(1.0, msg["alpha_rl"])))
+                self.alpha_rl = _safe_float(msg["alpha_rl"], self.alpha_rl, 0.0, 1.0)
                 self.env.alpha_rl = self.alpha_rl
             if "turb_sigma" in msg:
-                self.turb_sigma = float(max(0.0, min(3.0, msg["turb_sigma"])))
+                self.turb_sigma = _safe_float(msg["turb_sigma"], self.turb_sigma, 0.0, 3.0)
+                self.wind_user_override = True
                 sim.set_wind(turb_sigma=torch.tensor([self.turb_sigma]))
             if "wind_base" in msg and isinstance(msg["wind_base"], list) and len(msg["wind_base"]) == 3:
-                self.wind_base_vec = [float(max(-5.0, min(5.0, x))) for x in msg["wind_base"]]
+                self.wind_base_vec = [
+                    _safe_float(msg["wind_base"][i], self.wind_base_vec[i], -5.0, 5.0)
+                    for i in range(3)
+                ]
+                self.wind_user_override = True
                 sim.set_wind(wind_base=torch.tensor([self.wind_base_vec], dtype=torch.float32))
             if "physics" in msg and isinstance(msg["physics"], dict):
                 ph = msg["physics"]
@@ -335,7 +388,37 @@ class LiveDigitalTwinSession:
             if "manual" in msg and isinstance(msg["manual"], dict):
                 for k, v in msg["manual"].items():
                     if k in self.manual_cmd:
-                        self.manual_cmd[k] = float(v)
+                        lo, hi = MANUAL_BOUNDS[k]
+                        self.manual_cmd[k] = _safe_float(v, self.manual_cmd[k], lo, hi)
+
+        elif mtype == "reset_wind":
+            self.wind_user_override = False
+            # Restore calibrated task wind without resetting craft pose
+            if self.task_id == 0:
+                self.wind_base_vec = [0.8, 0.0, 0.0]
+                self.turb_sigma = 0.85
+            elif self.task_id == 1:
+                self.wind_base_vec = [0.0, 0.0, 0.0]
+                self.turb_sigma = 0.25
+            elif self.task_id == 2:
+                self.wind_base_vec = [0.0, 0.0, 0.0]
+                self.turb_sigma = 0.35
+            else:
+                self.wind_base_vec = [0.0, 0.0, 0.0]
+                self.turb_sigma = 0.45
+            self._restore_user_wind()
+
+        elif mtype == "set_manual_preset":
+            preset_name = str(msg.get("preset", "cruise"))
+            if preset_name in MANUAL_PRESETS:
+                self.manual_cmd.update(MANUAL_PRESETS[preset_name])
+                if self.control_mode != "manual":
+                    self.control_mode = "manual"
+                    self.free_flight = False
+                    self._ref_path_dirty = True
+                    self._ctrl_sub_idx = 0
+                    self._auto_step_ctx = None
+                    self._custom_goal = None
 
         elif mtype == "rc_input":
             if "sbus_hex" in msg:
@@ -400,7 +483,7 @@ class LiveDigitalTwinSession:
 
         elif mtype == "set_patrol":
             self.waypoint_patrol = bool(msg.get("enabled", True))
-            if self.waypoint_patrol:
+            if self.waypoint_patrol and len(self.waypoints) > 0:
                 if self.control_mode == "manual":
                     self._restore_user_wind()
                     self._sync_obs_history_snapshot()
@@ -411,6 +494,18 @@ class LiveDigitalTwinSession:
                 self._ctrl_sub_idx = 0
                 self._auto_step_ctx = None
                 self._custom_goal = None
+            self._ref_path_dirty = True
+
+        elif mtype == "clear_waypoints":
+            self.waypoints = []
+            self.waypoint_idx = 0
+            self.waypoint_patrol = False
+            self._ref_path_dirty = True
+
+        elif mtype == "reset_waypoints":
+            self.waypoints = [list(w) for w in DEFAULT_WAYPOINTS]
+            self.waypoint_idx = 0
+            self.active_waypoint = list(self.waypoints[0])
             self._ref_path_dirty = True
 
         elif mtype == "step_once":
@@ -463,8 +558,8 @@ class LiveDigitalTwinSession:
 
         elif mtype == "set_fault":
             self.fault_wing = int(msg.get("wing_idx", -1))
-            self.fault_health = float(msg.get("health", 0.30))
-            self.fault_stuck_deg = float(msg.get("stuck_deg", 8.0))
+            self.fault_health = _safe_float(msg.get("health", 0.30), 0.30, 0.0, 1.0)
+            self.fault_stuck_deg = _safe_float(msg.get("stuck_deg", 8.0), 8.0, -25.0, 25.0)
             self.env.sim.servo_health[:] = 1.0
             self.env.sim.servo_stuck_val[:] = 0.0
             self._apply_fault_state()
@@ -866,15 +961,46 @@ class LiveDigitalTwinSession:
             for j in range(sim.n_strips)
         ]
 
-        # Simulated noisy onboard IMU comparison vs ground truth
+        # Onboard IMU comparison: raw truth vs 500 Hz anti-aliased Butterworth (12 Hz) vs noisy readout
         noise_g = 0.08 if self.env.sensor_noise else 0.0
         noise_a = 0.30 if self.env.sensor_noise else 0.0
         omega_list = sim.omega[0].tolist()
         accel_list = sim.last_body_accel[0].tolist()
+        omega_filt_list = sim.imu_omega_filt[0].tolist()
+        accel_filt_list = sim.imu_accel_filt[0].tolist()
         gyro_true = [round(float(x), 3) for x in omega_list]
-        gyro_meas = [round(float(x) + (self._rng.gauss(0.0, noise_g) if noise_g > 0.0 else 0.0), 3) for x in omega_list]
+        gyro_filt = [round(float(x), 3) for x in omega_filt_list]
+        gyro_meas = [round(float(x) + (self._rng.gauss(0.0, noise_g) if noise_g > 0.0 else 0.0), 3) for x in omega_filt_list]
         accel_true = [round(float(x), 2) for x in accel_list]
-        accel_meas = [round(float(x) + (self._rng.gauss(0.0, noise_a) if noise_a > 0.0 else 0.0), 2) for x in accel_list]
+        accel_filt = [round(float(x), 2) for x in accel_filt_list]
+        accel_meas = [round(float(x) + (self._rng.gauss(0.0, noise_a) if noise_a > 0.0 else 0.0), 2) for x in accel_filt_list]
+
+        # Live GRU-H20 RMA online estimator vs privileged ground truth
+        true_priv = self.env.get_privileged_targets()[0].tolist()
+        rma_payload: Dict[str, Any] = {
+            "available": bool(self.policy_loaded and self.policy is not None),
+            "encoder": self.policy.encoder_type if self.policy is not None else "none",
+            "history_len": self.env.history_len,
+            "wind_true_mps": [round(float(true_priv[i] * 4.0), 2) for i in range(3)],
+            "wind_est_mps": [0.0, 0.0, 0.0],
+            "tw_true": round(float(1.0 + true_priv[3] / 3.0), 3),
+            "tw_est": 1.0,
+            "health_true": [round(float(true_priv[4 + i]), 2) for i in range(4)],
+            "health_est": [1.0, 1.0, 1.0, 1.0],
+        }
+        if self.policy_loaded and self.policy is not None:
+            est_priv = self.policy.estimate_privileged(self.obs_a)[0].tolist()
+            rma_payload["wind_est_mps"] = [round(float(est_priv[i] * 4.0), 2) for i in range(3)]
+            rma_payload["tw_est"] = round(float(1.0 + est_priv[3] / 3.0), 3)
+            rma_payload["health_est"] = [round(float(max(0.0, min(1.0, est_priv[4 + i]))), 2) for i in range(4)]
+
+        glide_latch_tensor = self.env.base_ctrl._glide_latched
+        glide_latched = bool(glide_latch_tensor is not None and glide_latch_tensor.numel() > 0 and glide_latch_tensor[0].item())
+        base_gate_now = (
+            round(float(self.env.prev_base_gate[0].item()), 3)
+            if (eff_alpha_report > 1e-6 and self.control_mode != "manual")
+            else 1.0
+        )
 
         pos_err_val = math.sqrt(
             (self.last_goal_pos[0] - float(sim.pos[0, 0])) ** 2
@@ -918,6 +1044,23 @@ class LiveDigitalTwinSession:
             "cmd_base": [round(float(x), 3) for x in self.last_base_cmd[0].tolist()],
             "res_action": [round(float(x), 3) for x in self.last_res_action[0].tolist()],
             "wind_world": [round(float(x), 3) for x in wind_tot.tolist()],
+            "session": {
+                "alpha_rl_setting": round(self.alpha_rl, 2),
+                "base_gate": base_gate_now,
+                "glide_latched": glide_latched,
+                "wind_base": [round(float(x), 2) for x in self.wind_base_vec],
+                "turb_sigma": round(float(self.turb_sigma), 2),
+                "wind_user_override": self.wind_user_override,
+                "fault_wing": self.fault_wing,
+                "fault_health": round(float(self.fault_health), 2),
+                "fault_stuck_deg": round(float(self.fault_stuck_deg), 1),
+                "waypoint_patrol": self.waypoint_patrol,
+                "waypoint_idx": self.waypoint_idx,
+                "active_waypoint": [round(float(x), 2) for x in self.active_waypoint],
+                "waypoints": [[round(float(c), 2) for c in w] for w in self.waypoints],
+                "manual": {k: round(float(v), 2) for k, v in self.manual_cmd.items()},
+            },
+            "rma": rma_payload,
             "telemetry": {
                 "lift_total_N": round(float(sim.last_lift_total[0].item()), 3),
                 "lift_fore_N": round(float(sim.last_lift_fore[0].item()), 3),
@@ -966,8 +1109,10 @@ class LiveDigitalTwinSession:
             "sensors": {
                 "noise_on": self.env.sensor_noise,
                 "gyro_true": gyro_true,
+                "gyro_filt": gyro_filt,
                 "gyro_meas": gyro_meas,
                 "accel_true": accel_true,
+                "accel_filt": accel_filt,
                 "accel_meas": accel_meas,
             },
             "strips": strips_out,
@@ -1009,6 +1154,7 @@ def api_experiments_summary() -> Dict[str, Any]:
         ("uvlm", "uvlm_calibration.json"),
         ("sysid", "bench_sysid.json"),
         ("rl_ablation", "rl_ablation_summary.json"),
+        ("rma_ablation", "rma_window_ablation.json"),
     ]:
         p = RESULTS_DIR / fname
         out[key] = json.loads(p.read_text(encoding="utf-8")) if p.exists() else None

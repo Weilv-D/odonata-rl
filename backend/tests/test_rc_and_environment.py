@@ -213,3 +213,54 @@ def test_rc_timescale_rth_alpha_and_boundary_shear_telemetry() -> None:
     f_sh = sess_sh.step_and_pack()
     expected_wx = 2.0 * ((8.0 / 2.0) ** 0.15)
     assert abs(f_sh["wind_world"][0] - expected_wx) < 0.05
+
+
+def test_session_authoritative_state_rma_and_nan_sanitization() -> None:
+    sess = LiveDigitalTwinSession()
+
+    # 1) Task 0 reset preserves calibrated 0.8 m/s crosswind and 0.85 turbulence unless user overrides
+    sess.handle_message({"type": "reset", "task_id": 0})
+    f0 = sess.step_and_pack()
+    assert f0["session"]["wind_user_override"] is False
+    assert abs(f0["session"]["wind_base"][0] - 0.8) < 1e-3
+    assert abs(f0["session"]["turb_sigma"] - 0.85) < 1e-3
+
+    # User wind override sticks across reset, and reset_wind restores task defaults
+    sess.handle_message({"type": "set_params", "wind_base": [-1.5, 0.0, 0.5], "turb_sigma": 0.1})
+    sess.handle_message({"type": "reset", "task_id": 0})
+    f_ov = sess.step_and_pack()
+    assert f_ov["session"]["wind_user_override"] is True
+    assert abs(f_ov["session"]["wind_base"][0] + 1.5) < 1e-3
+    sess.handle_message({"type": "reset_wind"})
+    f_rst = sess.step_and_pack()
+    assert f_rst["session"]["wind_user_override"] is False
+    assert abs(f_rst["session"]["wind_base"][0] - 0.8) < 1e-3
+
+    # 2) Manual presets echo exact manual_cmd back in session.manual
+    sess.handle_message({"type": "set_manual_preset", "preset": "stall"})
+    f_st = sess.step_and_pack()
+    assert f_st["control_mode"] == "manual"
+    assert abs(f_st["session"]["manual"]["body_pitch_deg"] - 22.0) < 1e-3
+    assert abs(f_st["session"]["manual"]["theta_FL_deg"] - 18.0) < 1e-3
+
+    # 3) NaN / Inf inputs are rejected cleanly without corrupting state
+    sess.handle_message({
+        "type": "set_params",
+        "alpha_rl": float("nan"),
+        "time_scale": float("inf"),
+        "manual": {"freq": float("nan"), "airspeed": 999.0},
+    })
+    assert 0.0 <= sess.alpha_rl <= 1.0
+    assert 0.05 <= sess.time_scale <= 2.0
+    assert 0.0 <= sess.manual_cmd["freq"] <= 16.5
+    assert sess.manual_cmd["airspeed"] == 12.0
+
+    # 4) RMA & anti-aliased IMU telemetry present and well-formed
+    sess.handle_message({"type": "set_params", "control_mode": "residual_rl"})
+    sess.handle_message({"type": "reset", "task_id": 0})
+    f_rl = sess.step_and_pack()
+    assert len(f_rl["rma"]["wind_est_mps"]) == 3
+    assert len(f_rl["rma"]["health_est"]) == 4
+    assert 0.15 <= f_rl["session"]["base_gate"] <= 1.0
+    assert len(f_rl["sensors"]["gyro_filt"]) == 3
+    assert len(f_rl["sensors"]["accel_filt"]) == 3

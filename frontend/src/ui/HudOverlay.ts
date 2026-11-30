@@ -9,31 +9,33 @@ export class HudOverlay {
   private livePts: [number, number, number][] = [];
   private radarRangeM = 12.0;
 
-  public onRadarWaypointClick?: (pos: [number, number, number]) => void;
+  public getWaypointAltM: () => number = () => 2.2;
+  public onRadarWaypointClick?: (pos: [number, number, number], append: boolean) => void;
 
   constructor(horizonCv: HTMLCanvasElement, radarCv: HTMLCanvasElement) {
     this.horizonCv = horizonCv;
     this.radarCv = radarCv;
     this.resize();
 
-    // Click anywhere on top-down radar to set a Click-to-Fly 3D waypoint!
     this.radarCv.addEventListener('click', (ev) => {
       if (!this.onRadarWaypointClick) return;
       const r = this.radarCv.getBoundingClientRect();
-      const pxScale = (Math.min(r.width, r.height) * 0.45) / this.radarRangeM;
+      const pxScale = (Math.min(r.width, r.height) * 0.44) / this.radarRangeM;
       if (pxScale <= 1e-4) return;
-      // Match drawRadar(): +Z is Up (-dy), +X (Left) is Left (-dx)
       const worldX = -(ev.clientX - r.left - r.width * 0.5) / pxScale;
       const worldZ = -(ev.clientY - r.top - r.height * 0.5) / pxScale;
-      this.onRadarWaypointClick([
-        Math.max(-18, Math.min(18, Math.round(worldX * 10) / 10)),
-        2.2,
-        Math.max(-18, Math.min(18, Math.round(worldZ * 10) / 10)),
-      ]);
+      this.onRadarWaypointClick(
+        [
+          Math.max(-18, Math.min(18, Math.round(worldX * 10) / 10)),
+          Math.max(0.6, Math.min(8.5, Math.round(this.getWaypointAltM() * 10) / 10)),
+          Math.max(-18, Math.min(18, Math.round(worldZ * 10) / 10)),
+        ],
+        ev.shiftKey,
+      );
     });
   }
 
-  public resize() {
+  public resize(): void {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     for (const cv of [this.horizonCv, this.radarCv]) {
       const r = cv.getBoundingClientRect();
@@ -44,27 +46,30 @@ export class HudOverlay {
     }
   }
 
-  public setReferencePath(pts: [number, number, number][]) {
+  public setReferencePath(pts: [number, number, number][]): void {
     this.refPath = pts;
   }
 
-  public setGhostPoints(pts: [number, number, number][] | null) {
+  public setGhostPoints(pts: [number, number, number][] | null): void {
     this.ghostPts = pts ?? [];
   }
 
-  public draw(frame: SimFrame, liveTrail: [number, number, number][]) {
+  public draw(frame: SimFrame, liveTrail: [number, number, number][]): void {
     this.livePts = liveTrail;
     this.drawHorizon(frame);
     this.drawRadar(frame);
   }
 
-  private drawHorizon(f: SimFrame) {
+  private drawHorizon(f: SimFrame): void {
     const ctx = this.horizonCv.getContext('2d');
     if (!ctx) return;
-    const w = this.horizonCv.width, h = this.horizonCv.height;
+    const w = this.horizonCv.width;
+    const h = this.horizonCv.height;
     if (!w || !h) return;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const cx = w * 0.5, cy = h * 0.5, rad = Math.min(w, h) * 0.44;
+    const cx = w * 0.5;
+    const cy = h * 0.5;
+    const rad = Math.min(w, h) * 0.41;
     ctx.clearRect(0, 0, w, h);
 
     const [pitchDeg, rollDeg, yawDeg] = f.euler_deg;
@@ -76,100 +81,110 @@ export class HudOverlay {
     ctx.arc(cx, cy, rad, 0, Math.PI * 2);
     ctx.clip();
 
-    // Rotate sky/ground horizon by roll
     ctx.translate(cx, cy);
     ctx.rotate(-rollRad);
     ctx.translate(0, pitchPx);
 
-    ctx.fillStyle = 'rgba(20, 74, 98, 0.65)';
+    ctx.fillStyle = '#153447';
     ctx.fillRect(-rad * 2, -rad * 2.5, rad * 4, rad * 2.5);
-    ctx.fillStyle = 'rgba(72, 46, 22, 0.68)';
+    ctx.fillStyle = '#36271a';
     ctx.fillRect(-rad * 2, 0, rad * 4, rad * 2.5);
 
-    // Horizon & Pitch Ladder
-    ctx.strokeStyle = '#2fe68b';
-    ctx.lineWidth = 1.5 * dpr;
-    ctx.beginPath(); ctx.moveTo(-rad, 0); ctx.lineTo(rad, 0); ctx.stroke();
+    ctx.strokeStyle = '#34d399';
+    ctx.lineWidth = 1.4 * dpr;
+    ctx.beginPath();
+    ctx.moveTo(-rad, 0);
+    ctx.lineTo(rad, 0);
+    ctx.stroke();
 
-    ctx.strokeStyle = 'rgba(215, 240, 230, 0.72)';
+    ctx.strokeStyle = 'rgba(226, 232, 240, 0.58)';
     ctx.lineWidth = 1.0 * dpr;
-    ctx.font = `${7.5 * dpr}px "JetBrains Mono"`;
-    ctx.fillStyle = 'rgba(215, 240, 230, 0.82)';
+    ctx.font = `500 ${7.2 * dpr}px "JetBrains Mono", monospace`;
+    ctx.fillStyle = 'rgba(226, 232, 240, 0.72)';
     for (const deg of [-30, -15, 15, 30, 45]) {
       const yy = -(deg / 45) * rad * 0.85;
-      const bw = deg % 30 === 0 ? rad * 0.36 : rad * 0.2;
-      ctx.beginPath(); ctx.moveTo(-bw, yy); ctx.lineTo(bw, yy); ctx.stroke();
+      const bw = deg % 30 === 0 ? rad * 0.34 : rad * 0.18;
+      ctx.beginPath();
+      ctx.moveTo(-bw, yy);
+      ctx.lineTo(bw, yy);
+      ctx.stroke();
       ctx.textAlign = 'left';
       ctx.fillText(`${deg}`, bw + 3 * dpr, yy + 2.5 * dpr);
     }
     ctx.restore();
 
-    // Outer Ring & Fixed Aircraft Bore Reticle
-    ctx.strokeStyle = 'rgba(47, 230, 139, 0.55)';
-    ctx.lineWidth = 1.4 * dpr;
-    ctx.beginPath(); ctx.arc(cx, cy, rad, 0, Math.PI * 2); ctx.stroke();
-
-    ctx.strokeStyle = '#ff9d1c';
-    ctx.lineWidth = 2.0 * dpr;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+    ctx.lineWidth = 1.2 * dpr;
     ctx.beginPath();
-    ctx.moveTo(cx - 16 * dpr, cy); ctx.lineTo(cx - 5 * dpr, cy);
-    ctx.lineTo(cx, cy + 4 * dpr); ctx.lineTo(cx + 5 * dpr, cy);
-    ctx.lineTo(cx + 16 * dpr, cy);
+    ctx.arc(cx, cy, rad, 0, Math.PI * 2);
     ctx.stroke();
 
-    // Readouts around ring
-    ctx.font = `700 ${8.5 * dpr}px "JetBrains Mono"`;
-    ctx.fillStyle = '#2fe68b';
+    ctx.strokeStyle = '#f5a623';
+    ctx.lineWidth = 1.8 * dpr;
+    ctx.beginPath();
+    ctx.moveTo(cx - 14 * dpr, cy);
+    ctx.lineTo(cx - 4 * dpr, cy);
+    ctx.lineTo(cx, cy + 3.5 * dpr);
+    ctx.lineTo(cx + 4 * dpr, cy);
+    ctx.lineTo(cx + 14 * dpr, cy);
+    ctx.stroke();
+
+    ctx.font = `600 ${8 * dpr}px "JetBrains Mono", monospace`;
+    ctx.fillStyle = '#cbd5e1';
     ctx.textAlign = 'left';
-    ctx.fillText(`SPD ${f.telemetry.airspeed_mps.toFixed(1)}`, 4 * dpr, 11 * dpr);
+    ctx.fillText(`${f.telemetry.airspeed_mps.toFixed(1)}m/s`, 5 * dpr, 11 * dpr);
     ctx.textAlign = 'right';
-    ctx.fillText(`ALT ${f.pos[1].toFixed(2)}m`, w - 4 * dpr, 11 * dpr);
-    ctx.fillStyle = '#38c9e8';
+    ctx.fillText(`${f.pos[1].toFixed(2)}m`, w - 5 * dpr, 11 * dpr);
+    ctx.fillStyle = '#38bdf8';
     ctx.textAlign = 'center';
     const hdg = ((Math.round(-yawDeg) % 360) + 360) % 360;
     ctx.fillText(`HDG ${String(hdg).padStart(3, '0')}°`, cx, h - 4 * dpr);
   }
 
-  private drawRadar(f: SimFrame) {
+  private drawRadar(f: SimFrame): void {
     const ctx = this.radarCv.getContext('2d');
     if (!ctx) return;
-    const w = this.radarCv.width, h = this.radarCv.height;
+    const w = this.radarCv.width;
+    const h = this.radarCv.height;
     if (!w || !h) return;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const cx = w * 0.5, cy = h * 0.5;
-    const scale = (Math.min(w, h) * 0.45) / this.radarRangeM;
-    // Map world (x, z) -> canvas: +Z is Up (-y), +X (Left) is Left (-x)
+    const cx = w * 0.5;
+    const cy = h * 0.5;
+    const scale = (Math.min(w, h) * 0.44) / this.radarRangeM;
     const mx = (wx: number) => cx - wx * scale;
     const my = (wz: number) => cy - wz * scale;
 
     ctx.clearRect(0, 0, w, h);
 
-    // Range rings (4m, 8m, 12m) & crosshairs
-    ctx.strokeStyle = 'rgba(47, 230, 139, 0.16)';
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
     ctx.lineWidth = 1;
     for (const r of [4, 8, 12]) {
-      ctx.beginPath(); ctx.arc(cx, cy, r * scale, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(cx, cy, r * scale, 0, Math.PI * 2);
+      ctx.stroke();
     }
     ctx.beginPath();
-    ctx.moveTo(cx, 6 * dpr); ctx.lineTo(cx, h - 6 * dpr);
-    ctx.moveTo(6 * dpr, cy); ctx.lineTo(w - 6 * dpr, cy);
+    ctx.moveTo(cx, 6 * dpr);
+    ctx.lineTo(cx, h - 6 * dpr);
+    ctx.moveTo(6 * dpr, cy);
+    ctx.lineTo(w - 6 * dpr, cy);
     ctx.stroke();
 
-    // Thermal updraft zone on radar
     if (f.physics?.thermal_on) {
       const [tx, tz] = f.physics.thermal_center;
-      ctx.fillStyle = 'rgba(255, 157, 28, 0.18)';
-      ctx.strokeStyle = 'rgba(255, 157, 28, 0.65)';
-      ctx.beginPath(); ctx.arc(mx(tx), my(tz), f.physics.thermal_radius * scale, 0, Math.PI * 2);
-      ctx.fill(); ctx.stroke();
+      ctx.fillStyle = 'rgba(245, 166, 35, 0.14)';
+      ctx.strokeStyle = 'rgba(245, 166, 35, 0.52)';
+      ctx.beginPath();
+      ctx.arc(mx(tx), my(tz), f.physics.thermal_radius * scale, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
     }
 
-    // Reference Path (dashed green)
     if (this.refPath.length >= 2) {
       ctx.save();
       ctx.setLineDash([3 * dpr, 2 * dpr]);
-      ctx.strokeStyle = 'rgba(47, 230, 139, 0.48)';
-      ctx.lineWidth = 1.2 * dpr;
+      ctx.strokeStyle = 'rgba(52, 211, 153, 0.45)';
+      ctx.lineWidth = 1.1 * dpr;
       ctx.beginPath();
       this.refPath.forEach((p, i) => {
         if (i === 0) ctx.moveTo(mx(p[0]), my(p[2]));
@@ -179,10 +194,9 @@ export class HudOverlay {
       ctx.restore();
     }
 
-    // Ghost Trail (violet)
     if (this.ghostPts.length >= 2) {
-      ctx.strokeStyle = 'rgba(192, 132, 252, 0.72)';
-      ctx.lineWidth = 1.4 * dpr;
+      ctx.strokeStyle = 'rgba(167, 139, 250, 0.72)';
+      ctx.lineWidth = 1.3 * dpr;
       ctx.beginPath();
       this.ghostPts.forEach((p, i) => {
         if (i === 0) ctx.moveTo(mx(p[0]), my(p[2]));
@@ -191,10 +205,9 @@ export class HudOverlay {
       ctx.stroke();
     }
 
-    // Live Trail (amber)
     if (this.livePts.length >= 2) {
-      ctx.strokeStyle = 'rgba(255, 157, 28, 0.88)';
-      ctx.lineWidth = 1.6 * dpr;
+      ctx.strokeStyle = 'rgba(245, 166, 35, 0.85)';
+      ctx.lineWidth = 1.5 * dpr;
       ctx.beginPath();
       this.livePts.forEach((p, i) => {
         if (i === 0) ctx.moveTo(mx(p[0]), my(p[2]));
@@ -203,32 +216,35 @@ export class HudOverlay {
       ctx.stroke();
     }
 
-    // Target Waypoint
-    ctx.strokeStyle = '#2fe68b';
-    ctx.lineWidth = 1.5 * dpr;
-    ctx.beginPath(); ctx.arc(mx(f.target_pos[0]), my(f.target_pos[2]), 4.5 * dpr, 0, Math.PI * 2); ctx.stroke();
+    // Active target waypoint marker
+    if (f.control_mode !== 'manual') {
+      ctx.strokeStyle = '#34d399';
+      ctx.lineWidth = 1.4 * dpr;
+      ctx.beginPath();
+      ctx.arc(mx(f.target_pos[0]), my(f.target_pos[2]), 4 * dpr, 0, Math.PI * 2);
+      ctx.stroke();
+    }
 
-    // Dragonfly Heading Triangle
-    const dx = mx(f.pos[0]), dy = my(f.pos[2]);
+    // Craft heading icon
+    const dx = mx(f.pos[0]);
+    const dy = my(f.pos[2]);
     const yawRad = (f.euler_deg[2] * Math.PI) / 180;
     ctx.save();
     ctx.translate(dx, dy);
     ctx.rotate(-yawRad);
-    ctx.fillStyle = '#38c9e8';
+    ctx.fillStyle = '#38bdf8';
     ctx.beginPath();
-    ctx.moveTo(0, -6.5 * dpr);
-    ctx.lineTo(4.2 * dpr, 5 * dpr);
-    ctx.lineTo(-4.2 * dpr, 5 * dpr);
+    ctx.moveTo(0, -6 * dpr);
+    ctx.lineTo(3.8 * dpr, 4.5 * dpr);
+    ctx.lineTo(-3.8 * dpr, 4.5 * dpr);
     ctx.closePath();
     ctx.fill();
     ctx.restore();
 
-    // Labels
-    ctx.font = `700 ${7.5 * dpr}px "JetBrains Mono"`;
-    ctx.fillStyle = 'rgba(47, 230, 139, 0.75)';
+    ctx.font = `600 ${7.2 * dpr}px "JetBrains Mono", monospace`;
+    ctx.fillStyle = '#6c7788';
     ctx.textAlign = 'center';
-    ctx.fillText('N (+Z)', cx, 10 * dpr);
-    ctx.fillStyle = 'rgba(215, 221, 228, 0.65)';
-    ctx.fillText('CLICK TO FLY', cx, h - 4 * dpr);
+    ctx.fillText('N +Z', cx, 10 * dpr);
+    ctx.fillText('点击设航点', cx, h - 4 * dpr);
   }
 }
