@@ -264,3 +264,26 @@ def test_session_authoritative_state_rma_and_nan_sanitization() -> None:
     assert 0.15 <= f_rl["session"]["base_gate"] <= 1.0
     assert len(f_rl["sensors"]["gyro_filt"]) == 3
     assert len(f_rl["sensors"]["accel_filt"]) == 3
+
+    # 5) Plant mass/aero scale reflects directly in RMA tw_true, and waypoint delete/goto work cleanly
+    sess.handle_message({"type": "set_params", "mass_scale": 1.2, "aero_scale": 0.9})
+    f_sc = sess.step_and_pack()
+    assert abs(f_sc["session"]["mass_scale"] - 1.2) < 1e-3
+    assert abs(f_sc["session"]["aero_scale"] - 0.9) < 1e-3
+    assert abs(f_sc["rma"]["tw_true"] - (0.9 / 1.2)) < 0.01
+    sess.handle_message({"type": "reset_plant_scale"})
+    f_sc2 = sess.step_and_pack()
+    assert abs(f_sc2["session"]["mass_scale"] - 1.0) < 1e-3
+
+    n_wp0 = len(f_sc2["session"]["waypoints"])
+    sess.handle_message({"type": "goto_waypoint", "index": 1})
+    f_wp = sess.step_and_pack()
+    assert f_wp["control_mode"] == "waypoint"
+    assert f_wp["session"]["waypoint_idx"] == 1
+    sess.handle_message({"type": "delete_waypoint", "index": 0})
+    f_wp2 = sess.step_and_pack()
+    assert len(f_wp2["session"]["waypoints"]) == n_wp0 - 1
+
+    sess.handle_message({"type": "set_manual_preset", "preset": "hover"})
+    f_hv = sess.step_and_pack()
+    assert abs(f_hv["session"]["manual"]["dphi_deg"] - 170.0) < 1e-3

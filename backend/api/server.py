@@ -91,6 +91,11 @@ MANUAL_BOUNDS: Dict[str, Tuple[float, float]] = {
 }
 
 MANUAL_PRESETS: Dict[str, Dict[str, float]] = {
+    "hover": {
+        "freq": 12.6, "dphi_deg": 170.0, "airspeed": 0.0,
+        "theta_FL_deg": 0.0, "theta_FR_deg": 0.0, "theta_HL_deg": 0.0, "theta_HR_deg": 0.0,
+        "abd_pitch_deg": 0.0, "abd_yaw_deg": 0.0, "body_pitch_deg": 34.0, "body_roll_deg": 0.0,
+    },
     "cruise": {
         "freq": 11.5, "dphi_deg": 90.0, "airspeed": 5.5,
         "theta_FL_deg": 4.0, "theta_FR_deg": 4.0, "theta_HL_deg": 4.0, "theta_HR_deg": 4.0,
@@ -174,6 +179,8 @@ class LiveDigitalTwinSession:
         self.wind_user_override: bool = False
         self.wind_base_vec: List[float] = [0.0, 0.0, 0.0]
         self.turb_sigma: float = 0.40
+        self.mass_scale_user: float = 1.0
+        self.aero_scale_user: float = 1.0
         self.fault_wing: int = -1
         self.fault_health: float = 1.0
         self.fault_stuck_deg: float = 0.0
@@ -284,6 +291,8 @@ class LiveDigitalTwinSession:
             self._restore_user_wind()
         else:
             self._capture_env_wind()
+        self.env.sim.mass_scale[0] = self.mass_scale_user
+        self.env.sim.aero_scale[0] = self.aero_scale_user
         if 0 <= self.fault_wing <= 3:
             self._apply_fault_state()
         self._ref_path_dirty = True
@@ -362,6 +371,14 @@ class LiveDigitalTwinSession:
             if "alpha_rl" in msg:
                 self.alpha_rl = _safe_float(msg["alpha_rl"], self.alpha_rl, 0.0, 1.0)
                 self.env.alpha_rl = self.alpha_rl
+                if self.control_mode == "classical" and self.alpha_rl > 1e-6 and self.policy_loaded:
+                    self.control_mode = "residual_rl"
+            if "mass_scale" in msg:
+                self.mass_scale_user = _safe_float(msg["mass_scale"], self.mass_scale_user, 0.70, 1.40)
+                sim.mass_scale[0] = self.mass_scale_user
+            if "aero_scale" in msg:
+                self.aero_scale_user = _safe_float(msg["aero_scale"], self.aero_scale_user, 0.70, 1.40)
+                sim.aero_scale[0] = self.aero_scale_user
             if "turb_sigma" in msg:
                 self.turb_sigma = _safe_float(msg["turb_sigma"], self.turb_sigma, 0.0, 3.0)
                 self.wind_user_override = True
@@ -502,11 +519,45 @@ class LiveDigitalTwinSession:
             self.waypoint_patrol = False
             self._ref_path_dirty = True
 
+        elif mtype == "reset_plant_scale":
+            self.mass_scale_user = 1.0
+            self.aero_scale_user = 1.0
+            sim.mass_scale[0] = 1.0
+            sim.aero_scale[0] = 1.0
+
         elif mtype == "reset_waypoints":
             self.waypoints = [list(w) for w in DEFAULT_WAYPOINTS]
             self.waypoint_idx = 0
             self.active_waypoint = list(self.waypoints[0])
             self._ref_path_dirty = True
+
+        elif mtype == "delete_waypoint":
+            idx = int(msg.get("index", -1))
+            if 0 <= idx < len(self.waypoints):
+                self.waypoints.pop(idx)
+                if len(self.waypoints) == 0:
+                    self.waypoint_idx = 0
+                    self.waypoint_patrol = False
+                else:
+                    self.waypoint_idx = self.waypoint_idx % len(self.waypoints)
+                    if self.waypoint_patrol:
+                        self.active_waypoint = list(self.waypoints[self.waypoint_idx])
+                self._ref_path_dirty = True
+
+        elif mtype == "goto_waypoint":
+            idx = int(msg.get("index", -1))
+            if 0 <= idx < len(self.waypoints):
+                self.waypoint_idx = idx
+                self.active_waypoint = list(self.waypoints[idx])
+                if self.control_mode == "manual":
+                    self._restore_user_wind()
+                    self._sync_obs_history_snapshot()
+                self.control_mode = "waypoint"
+                self.free_flight = True
+                self._ctrl_sub_idx = 0
+                self._auto_step_ctx = None
+                self._custom_goal = None
+                self._ref_path_dirty = True
 
         elif mtype == "step_once":
             self.running = False
@@ -923,8 +974,15 @@ class LiveDigitalTwinSession:
                             base_gate=g_base_c, auto_reset=True, forced_task_on_reset=self.task_id,
                         )
                         self._auto_step_ctx = None
-                        if bool(done[0].item()) and 0 <= self.fault_wing <= 3:
-                            self._apply_fault_state()
+                        if bool(done[0].item()):
+                            sim.mass_scale[0] = self.mass_scale_user
+                            sim.aero_scale[0] = self.aero_scale_user
+                            if self.wind_user_override:
+                                self._restore_user_wind()
+                            else:
+                                self._capture_env_wind()
+                            if 0 <= self.fault_wing <= 3:
+                                self._apply_fault_state()
 
         self._last_eff_alpha = eff_alpha_report
 
@@ -1051,6 +1109,8 @@ class LiveDigitalTwinSession:
                 "wind_base": [round(float(x), 2) for x in self.wind_base_vec],
                 "turb_sigma": round(float(self.turb_sigma), 2),
                 "wind_user_override": self.wind_user_override,
+                "mass_scale": round(float(sim.mass_scale[0].item()), 2),
+                "aero_scale": round(float(sim.aero_scale[0].item()), 2),
                 "fault_wing": self.fault_wing,
                 "fault_health": round(float(self.fault_health), 2),
                 "fault_stuck_deg": round(float(self.fault_stuck_deg), 1),

@@ -4,10 +4,24 @@ export type CameraPreset = 'chase' | 'fpv' | 'iso' | 'front' | 'side' | 'top' | 
 export type TrailColorMode = 'speed' | 'power' | 'stall' | 'altitude';
 export type RCFlightSubMode = 'pos_hold' | 'stabilize' | 'glide';
 export type RCArmState = 'kill' | 'armed' | 'rth';
-export type ManualPreset = 'cruise' | 'stall' | 'glide';
+export type ManualPreset = 'hover' | 'cruise' | 'stall' | 'glide';
 export type LinkStatus = 'connecting' | 'online' | 'reconnecting';
 export type LeftDockTab = 'control' | 'environment';
 export type RightDockTab = 'telemetry' | 'airframe' | 'lab';
+export type WaypointClickMode = 'direct' | 'append';
+
+export interface WindTunnelSample {
+  id: number;
+  freq: number;
+  dphi: number;
+  airspeed: number;
+  pitch: number;
+  liftN: number;
+  lwRatio: number;
+  thrustN: number;
+  powerW: number;
+  stallPct: number;
+}
 
 export interface StripTelemetry {
   w: number;
@@ -40,6 +54,8 @@ export interface SessionState {
   wind_base: [number, number, number];
   turb_sigma: number;
   wind_user_override: boolean;
+  mass_scale: number;
+  aero_scale: number;
   fault_wing: number;
   fault_health: number;
   fault_stuck_deg: number;
@@ -226,6 +242,7 @@ export interface ExperimentsSummary {
 
 export interface VisualLayerState {
   vectors: boolean;
+  wind: boolean;
   vortex: boolean;
   cpMap: boolean;
   trails: boolean;

@@ -5,6 +5,7 @@ import { DragonflyScene } from './scene/DragonflyScene';
 import { ConsoleStore } from './state/ConsoleStore';
 import type { CameraPreset, PrimaryMode } from './types';
 import { LeftDock } from './ui/LeftDock';
+import { LogDrawer } from './ui/LogDrawer';
 import { RCCockpit } from './ui/RCCockpit';
 import { RightDock } from './ui/RightDock';
 import { TopBar } from './ui/TopBar';
@@ -18,9 +19,12 @@ function mountShell(root: HTMLElement): void {
       <header class="topbar" id="topbar"></header>
       <div class="workspace" id="workspace">
         <aside class="dock" id="left-dock"></aside>
-        <main class="viewport" id="viewport-wrap">
-          <canvas id="canvas3d"></canvas>
-        </main>
+        <div class="center-col">
+          <main class="viewport" id="viewport-wrap">
+            <canvas id="canvas3d"></canvas>
+          </main>
+          <section class="log-drawer" id="log-drawer"></section>
+        </div>
         <aside class="dock right" id="right-dock"></aside>
       </div>
     </div>
@@ -33,12 +37,12 @@ function mountShell(root: HTMLElement): void {
         </div>
         <div class="kbd-grid">
           <kbd>Space</kbd><span>运行 / 暂停仿真（RC 遥控模式禁用以防误触）</span>
-          <kbd>.</kbd><span>暂停态下单步推进 (500 Hz 周期切片)</span>
+          <kbd>.</kbd><span>暂停态下单步推进 (500 Hz 物理切片)</span>
+          <kbd>L</kbd><span>展开 / 收起底部系统日志抽屉</span>
           <kbd>W A S D</kbd><span>RC 遥控：前后俯仰 / 左右滚转</span>
           <kbd>Q / E</kbd><span>RC 遥控：左偏航 / 右偏航</span>
           <kbd>R / F</kbd><span>RC 遥控：上升(加油门) / 下降(减油门)</span>
-          <kbd>Shift + 点击地面</kbd><span>在 3D 场地直接指派目标航点</span>
-          <kbd>点击右上角雷达</kbd><span>顶视雷达快速指派 3D 航点（Shift 追加队列）</span>
+          <kbd>Shift + 点击地面</kbd><span>在 3D 场地直接指派或追加目标航点</span>
           <kbd>1 - 7</kbd><span>切换镜头视角（尾随 / FPV / 等轴 / 前 / 侧 / 顶 / 尾迹）</span>
           <kbd>H</kbd><span>切换专注全屏视图（收起左右侧栏）</span>
           <kbd>?</kbd><span>打开 / 关闭本帮助窗口</span>
@@ -65,10 +69,19 @@ function bootstrap(): void {
     viewportEl,
   );
   scene3d.getWaypointAltM = () => store.waypointAltM;
+  scene3d.showVectors = store.layers.vectors;
+  scene3d.showWind = store.layers.wind;
+  scene3d.showVortex = store.layers.vortex;
+  scene3d.showCpMap = store.layers.cpMap;
+  scene3d.showTrails = store.layers.trails;
+  scene3d.showRefPath = store.layers.refPath;
 
   const rcCockpit = new RCCockpit(
     (payload) => client.send(payload as unknown as Record<string, unknown>),
-    (gpName) => store.setUi({ gamepadName: gpName }),
+    (gpName) => {
+      store.setUi({ gamepadName: gpName });
+      if (gpName) store.addLog('ok', 'SYS', `检测到外接手柄: ${gpName.slice(0, 28)}`);
+    },
   );
 
   let lastAutonomousCtrl: 'residual_rl' | 'classical' = 'residual_rl';
@@ -90,6 +103,7 @@ function bootstrap(): void {
   const toggleRun = () => {
     const cur = store.activeFrame?.running ?? true;
     client.setRunning(!cur);
+    store.addLog('info', 'SYS', cur ? '仿真已暂停' : '仿真恢复运行');
     sound.click(true);
   };
 
@@ -133,6 +147,7 @@ function bootstrap(): void {
       store.resetLiveMetrics();
     },
     onResetComplete: () => {
+      store.alertEngine.reset();
       if (store.isReplaying) store.setReplayMode(false);
     },
   });
@@ -158,12 +173,15 @@ function bootstrap(): void {
     },
   });
 
+  const logDrawer = new LogDrawer(document.getElementById('log-drawer')!, store, sound);
+
   const vpHud = new ViewportHud(viewportEl, store, sound, rcCockpit, {
     onSelectCamera: selectCamera,
     onToggleLayer: (key) => {
       const next = !store.layers[key];
       store.setLayers({ [key]: next });
       scene3d.showVectors = store.layers.vectors;
+      scene3d.showWind = store.layers.wind;
       scene3d.showVortex = store.layers.vortex;
       scene3d.showCpMap = store.layers.cpMap;
       scene3d.showTrails = store.layers.trails;
@@ -179,18 +197,39 @@ function bootstrap(): void {
     },
   });
 
-  // Click-to-Fly 3D Waypoints (Shift+Click floor OR click radar)
-  const handleWaypointPick = (pos: [number, number, number], append = false) => {
+  // Click-to-Fly 3D Waypoints (honors user's Direct vs Append click mode!)
+  const handleWaypointPick = (pos: [number, number, number], forceAppend = false) => {
+    const append = forceAppend || store.waypointClickMode === 'append';
     sound.click(true);
     client.setWaypoint(pos, append);
+    store.addLog('info', 'CTRL', `${append ? '追加巡航点' : '单点直飞'} (${pos[0].toFixed(1)}, ${pos[1].toFixed(1)}, ${pos[2].toFixed(1)}) m`);
   };
   scene3d.onGroundWaypointClick = (pos) => handleWaypointPick(pos, false);
   vpHud.overlay.onRadarWaypointClick = handleWaypointPick;
 
-  // Store subscription: single deterministic render pipeline
+  // Replay auto-play timer (40 Hz base rate scaled by store.replaySpeed)
+  let replayAccum = 0;
+  const replayTimer = window.setInterval(() => {
+    if (!store.isReplaying || !store.replayPlaying) {
+      replayAccum = 0;
+      return;
+    }
+    replayAccum += store.replaySpeed;
+    const steps = Math.floor(replayAccum);
+    if (steps >= 1) {
+      replayAccum -= steps;
+      store.advanceReplayFrame(steps);
+    }
+  }, 25);
+
+  // Single deterministic store subscription
   store.subscribe((ev) => {
     if (ev === 'link') {
       topBar.sync();
+      return;
+    }
+    if (ev === 'logs') {
+      logDrawer.sync();
       return;
     }
     if (ev === 'experiments') {
@@ -214,6 +253,7 @@ function bootstrap(): void {
       leftDock.sync();
       rightDock.syncUiTabs();
       vpHud.syncUi();
+      logDrawer.sync();
       return;
     }
     if (ev === 'frame') {
@@ -235,7 +275,6 @@ function bootstrap(): void {
     }
   });
 
-  // Help modal dismissal
   document.getElementById('help-close')!.addEventListener('click', () => store.setUi({ helpOpen: false }));
   helpModalEl.addEventListener('click', (e) => {
     if (e.target === helpModalEl) store.setUi({ helpOpen: false });
@@ -255,11 +294,14 @@ function bootstrap(): void {
       return;
     }
     if (e.code === 'Space') {
-      if (store.activeFrame?.control_mode === 'rc') return; // Avoid accidental pause while piloting RC
+      if (store.activeFrame?.control_mode === 'rc') return;
       e.preventDefault();
       toggleRun();
     } else if (e.key === '.') {
       client.stepOnce();
+      sound.click();
+    } else if (e.key.toLowerCase() === 'l') {
+      store.setUi({ logDrawerOpen: !store.logDrawerOpen });
       sound.click();
     } else if (e.key.toLowerCase() === 'h') {
       store.setUi({ zenMode: !store.zenMode });
@@ -280,6 +322,7 @@ function bootstrap(): void {
   });
 
   window.addEventListener('beforeunload', () => {
+    window.clearInterval(replayTimer);
     client.dispose();
     rcCockpit.dispose();
     scene3d.dispose();
@@ -291,6 +334,9 @@ function bootstrap(): void {
   };
   animate();
 
+  store.addLog('info', 'SYS', 'ODONATA-M200 测控站初始化完成，正在连接仿真后端...');
+  vpHud.syncUi();
+  logDrawer.sync();
   client.fetchExperimentsSummary();
   client.connect();
 }

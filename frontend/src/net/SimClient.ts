@@ -138,6 +138,17 @@ export class SimClient {
     this.send({ type: 'reset_wind' });
   }
 
+  public setPlantScale(massScale?: number, aeroScale?: number): void {
+    const patch: Record<string, unknown> = {};
+    if (massScale !== undefined) patch.mass_scale = massScale;
+    if (aeroScale !== undefined) patch.aero_scale = aeroScale;
+    this.setParams(patch);
+  }
+
+  public resetPlantScale(): void {
+    this.send({ type: 'reset_plant_scale' });
+  }
+
   public setPhysics(patch: Record<string, boolean>): void {
     this.setParams({ physics: patch });
   }
@@ -164,6 +175,14 @@ export class SimClient {
 
   public setWaypoint(pos: [number, number, number], append = false): void {
     this.send({ type: 'set_waypoint', pos, append });
+  }
+
+  public gotoWaypoint(index: number): void {
+    this.send({ type: 'goto_waypoint', index });
+  }
+
+  public deleteWaypoint(index: number): void {
+    this.send({ type: 'delete_waypoint', index });
   }
 
   public setPatrol(enabled: boolean): void {
