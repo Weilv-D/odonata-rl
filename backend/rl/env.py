@@ -18,11 +18,18 @@ Observation space (Asymmetric Actor-Critic + Identifiable RMA Estimator):
 Action space (Dynamic-Gated Residual Policy Learning, 9-DoF):
   - a[0:8] in [-1, 1]^8 : 8-DoF cycle-envelope residual commands (smoothly realized by 500 Hz CPG)
   - a[8]   in [-1, 1]   : dynamic base-mixer attenuation gate g_base in [0.15, 1.0]
-  - eff_gate = 1 - alpha_RL * (1 - g_base)  (strictly 1.0 when alpha_RL = 0.0!)
+  - eff_gate = 1 - alpha_RL * (1 - g_base) (strictly 1.0 when alpha_RL = 0.0!)
   - u_total  = clip(u_base_gated + alpha_RL * (scale_res * a[0:8]))
+  - the gate scales only the feedback part (servo increments) of the classical base; the trim part of
+    the servo commands is never scaled
+
+Sensing: the onboard sample (anti-aliased 12 Hz gyro / accel, noisy velocity, position and attitude
+truth) is drawn once per control step by sense() and read by both the network frame and the classical
+base controller.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 from typing import Dict, Optional, Tuple
 import torch
@@ -47,6 +54,22 @@ TASK_NAMES = {
     TASK_AGILE_TRAJ: "AgileTraj",
     TASK_STALL_FAULT: "Stall+Fault",
 }
+
+# Onboard readout noise (standard deviation) added to the filtered signals
+GYRO_NOISE_STD = 0.08    # rad/s
+ACCEL_NOISE_STD = 0.30   # m/s^2
+VEL_NOISE_STD = 0.096    # m/s
+
+
+@dataclass
+class SensedState:
+    """One onboard sensor sample, shared by the network front-end and the classical base."""
+    pos: torch.Tensor     # (B, 3) truth
+    vel: torch.Tensor     # (B, 3) truth + white noise, world frame
+    quat: torch.Tensor    # (B, 4) truth
+    omega: torch.Tensor   # (B, 3) anti-aliased gyro + white noise, body frame
+    accel: torch.Tensor   # (B, 3) anti-aliased specific force + white noise, body frame
+    f_act: torch.Tensor   # (B,) flap-rate envelope of the CPG drive [Hz]
 
 
 class OdonataResidualEnv:
@@ -79,7 +102,7 @@ class OdonataResidualEnv:
         self.sensor_noise = sensor_noise
 
         self.sim = VectorizedDragonflySim(cfg, num_envs=num_envs, dt=physics_dt, device=self.device)
-        self.base_ctrl = ClassicalDragonflyController(cfg, device=self.device)
+        self.base_ctrl = ClassicalDragonflyController(cfg, device=self.device, num_envs=num_envs)
 
         # Residual physical action bounds (8-DoF cycle-envelope modulation)
         self.res_scale = torch.tensor(
@@ -113,7 +136,14 @@ class OdonataResidualEnv:
         self.prev_res_action = torch.zeros((num_envs, 8), dtype=torch.float32, device=self.device)
         self.prev_base_gate = torch.ones((num_envs,), dtype=torch.float32, device=self.device)
         self.last_base_cmd = torch.zeros((num_envs, 8), dtype=torch.float32, device=self.device)
+        self.last_base_trim = torch.zeros((num_envs, 8), dtype=torch.float32, device=self.device)
         self.obs_history = torch.zeros((num_envs, history_len, self.frame_dim), dtype=torch.float32, device=self.device)
+
+        # Onboard sensor sample of the current control step (written by sense())
+        self._all_ids = torch.arange(num_envs, device=self.device)
+        self._sens_omega = torch.zeros((num_envs, 3), dtype=torch.float32, device=self.device)
+        self._sens_accel = torch.zeros((num_envs, 3), dtype=torch.float32, device=self.device)
+        self._sens_vel = torch.zeros((num_envs, 3), dtype=torch.float32, device=self.device)
 
         # Gust scheduling per env
         self.gust_start_t = torch.full((num_envs,), 999.0, dtype=torch.float32, device=self.device)
@@ -388,33 +418,62 @@ class OdonataResidualEnv:
 
         # Initialize observation history buffer with initial frame repeated
         goal = self._compute_goal()
+        self.sense(env_ids)
+        sensed = self.sensed
         self.last_base_cmd[env_ids] = self.base_ctrl.compute_action(
-            self.sim.pos[env_ids], self.sim.vel[env_ids], self.sim.quat[env_ids], self.sim.omega[env_ids],
+            sensed.pos[env_ids], sensed.vel[env_ids], sensed.quat[env_ids], sensed.omega[env_ids],
             FlightGoal(
                 goal.target_pos[env_ids], goal.target_vel[env_ids], goal.target_yaw[env_ids],
                 goal.target_speed[env_ids], goal.glide_flag[env_ids], goal.use_pos_ctrl[env_ids],
+                lookahead_pos=goal.lookahead_pos[env_ids] if goal.lookahead_pos is not None else None,
             ),
             update_latch=False,
+            state_ids=env_ids,
+            flap_freq=sensed.f_act[env_ids],
         )
+        self.last_base_trim[env_ids] = self.base_ctrl.last_trim
         frame = self._build_sensor_frame(goal)
         self.obs_history[env_ids] = frame[env_ids].unsqueeze(1).expand(-1, self.history_len, -1).clone()
         return self._get_obs(goal)
 
+    @property
+    def sensed(self) -> SensedState:
+        """Latest onboard sensor sample: position / attitude truth, noisy filtered velocity and gyro."""
+        return SensedState(
+            pos=self.sim.pos, vel=self._sens_vel, quat=self.sim.quat, omega=self._sens_omega, accel=self._sens_accel,
+            f_act=self.sim.f_act,
+        )
+
+    def sense(self, env_ids: Optional[torch.Tensor] = None) -> SensedState:
+        """Sample the onboard sensors at the current simulator state.
+
+        Called once per control step; the network frame and the classical base read the same
+        gyro and accelerometer carry white readout noise when sensor_noise is on. The flap-rate
+        envelope is the same CPG state the network frame reads.
+        """
+        idx = self._all_ids if env_ids is None else env_ids
+        omega = self.sim.imu_omega_filt[idx]
+        vel = self.sim.vel[idx]
+        accel = self.sim.imu_accel_filt[idx]
+        if self.sensor_noise:
+            omega = omega + torch.randn_like(omega) * GYRO_NOISE_STD
+            vel = vel + torch.randn_like(vel) * VEL_NOISE_STD
+            accel = accel + torch.randn_like(accel) * ACCEL_NOISE_STD
+        self._sens_omega[idx] = omega
+        self._sens_vel[idx] = vel
+        self._sens_accel[idx] = accel
+        return self.sensed
+
     def _build_sensor_frame(self, goal: FlightGoal) -> torch.Tensor:
-        """Build 42-dim anti-aliased onboard sensor + envelope + causal action frame."""
+        """Build 42-dim anti-aliased onboard sensor + envelope + causal action frame from the last sample."""
         R = quat_to_rotmat(self.sim.quat)
         Rt = R.transpose(-1, -2)
 
         # Gravity direction in body frame + 500 Hz anti-aliased IMU gyro/accel (fc=12 Hz Butterworth)
         g_body = -R[:, 1, :]
-        omega_obs = self.sim.imu_omega_filt / 10.0
-        accel_obs = torch.clamp(self.sim.imu_accel_filt / 20.0, -2.0, 2.0)
-        vel_body = torch.bmm(Rt, self.sim.vel.unsqueeze(-1)).squeeze(-1) / 8.0
-
-        if self.sensor_noise:
-            omega_obs = omega_obs + torch.randn_like(omega_obs) * 0.008
-            accel_obs = accel_obs + torch.randn_like(accel_obs) * 0.015
-            vel_body = vel_body + torch.randn_like(vel_body) * 0.012
+        omega_obs = self._sens_omega / 10.0
+        accel_obs = torch.clamp(self._sens_accel / 20.0, -2.0, 2.0)
+        vel_body = torch.bmm(Rt, self._sens_vel.unsqueeze(-1)).squeeze(-1) / 8.0
 
         # Goal position, lookahead & velocity error expressed in yaw-aligned heading frame
         _, _, yaw = quat_to_euler_yxz(self.sim.quat)
@@ -453,7 +512,7 @@ class OdonataResidualEnv:
         )
         look_obs = torch.tanh(le_h / 4.0)
 
-        ve = goal.target_vel - self.sim.vel
+        ve = goal.target_vel - self._sens_vel
         ve_h = torch.stack(
             [
                 ve[:, 0] * cy - ve[:, 2] * sy,
@@ -586,16 +645,20 @@ class OdonataResidualEnv:
         u_base: torch.Tensor,
         action: torch.Tensor,
         alpha_env: Optional[torch.Tensor] = None,
+        u_trim: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Blend classical safety backbone with dynamic base-mixer gate and 8-DoF residual.
+        """Blend classical base with dynamic base-mixer gate and 8-DoF residual.
 
-        Guarantees exact u_total == u_base whenever alpha_env == 0.0.
+        Guarantees exact u_total == u_base whenever alpha_env == 0.0. The gate scales only the
+        feedback part (servo increments) of the base; the trim part is kept, so a gate below 1
+        attenuates the base's reaction without removing the identified trim.
         """
         res_8, g_base = self.decode_base_gate(action)
         a_vec = self.alpha_rl_env if alpha_env is None else alpha_env
         eff_gate = 1.0 - a_vec * (1.0 - g_base)
+        trim = self.last_base_trim if u_trim is None else u_trim
         u_base_gated = u_base.clone()
-        u_base_gated[:, 2:8] = u_base[:, 2:8] * eff_gate.unsqueeze(-1)
+        u_base_gated[:, 2:8] = trim[:, 2:8] + eff_gate.unsqueeze(-1) * (u_base[:, 2:8] - trim[:, 2:8])
         u_total = self.clamp_command(u_base_gated + a_vec.unsqueeze(-1) * (res_8 * self.res_scale.unsqueeze(0)))
         return u_total, res_8, eff_gate
 
@@ -604,7 +667,10 @@ class OdonataResidualEnv:
         self,
         res_action: torch.Tensor,
     ) -> Tuple[FlightGoal, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Prepare one 50 Hz RL step: goal, scheduled gust/fault, base action, and gated command."""
+        """Prepare one 50 Hz RL step: goal, scheduled gust/fault, base action, and gated command.
+
+        Reads the onboard sample of sense(); call sense() once per control step beforehand.
+        """
         goal = self._compute_goal()
 
         # 1) Update scheduled 1-cos discrete gust pulse
@@ -623,9 +689,14 @@ class OdonataResidualEnv:
             self.sim.servo_stuck_val[idx_f, w_idx] = self.fault_stuck_rad[idx_f]
             self.fault_applied[idx_f] = True
 
-        # 3) Compute classical baseline action & combine with dynamically gated Residual RL action
-        u_base = self.base_ctrl.compute_action(self.sim.pos, self.sim.vel, self.sim.quat, self.sim.omega, goal)
+        # 3) Classical base on the same onboard sample as the network; its integrators run at (1 - alpha)
+        sensed = self.sensed
+        u_base = self.base_ctrl.compute_action(
+            sensed.pos, sensed.vel, sensed.quat, sensed.omega, goal,
+            integ_scale=1.0 - self.alpha_rl_env, flap_freq=sensed.f_act,
+        )
         self.last_base_cmd = u_base
+        self.last_base_trim = self.base_ctrl.last_trim
         u_total, res_8, g_base = self.combine_base_and_residual(u_base, res_action)
         return goal, u_total, u_base, res_8, g_base
 
@@ -706,8 +777,9 @@ class OdonataResidualEnv:
         self.prev_res_action = res_clipped.clone()
         self.prev_base_gate = g_base.clone()
 
-        # Shift history and append new sensor frame
+        # Shift history and append new sensor frame of the post-physics onboard sample
         next_goal = self._compute_goal()
+        self.sense()
         new_frame = self._build_sensor_frame(next_goal)
         self.obs_history = torch.cat([self.obs_history[:, 1:, :], new_frame.unsqueeze(1)], dim=1)
 

@@ -246,8 +246,10 @@ class LiveDigitalTwinSession:
         _, _, y_now = quat_to_euler_yxz(sim.quat)
         self.rc_hold_yaw = float(y_now[0].item())
 
-    def _sync_obs_history_snapshot(self, goal: Optional[FlightGoal] = None) -> None:
+    def _sync_obs_history_snapshot(self, goal: Optional[FlightGoal] = None, resample: bool = True) -> None:
         g = goal if goal is not None else self.env._compute_goal()
+        if resample:
+            self.env.sense()
         frame = self.env._build_sensor_frame(g)
         self.env.obs_history[:] = frame.unsqueeze(1).expand(-1, self.env.history_len, -1).clone()
         self.obs_a = self.env.obs_history.reshape(1, self.env.actor_obs_dim)
@@ -786,11 +788,18 @@ class LiveDigitalTwinSession:
         env = self.env
         sim = env.sim
         env.alpha_rl = eff_alpha
+        # One onboard sample per control step: the network frame and the classical base read the same one
+        env.sense()
         # Refresh latest frame's goal error cleanly before Actor forward pass
         env.obs_history[:, -1, :] = env._build_sensor_frame(goal)
         obs_a = env.obs_history.reshape(1, env.actor_obs_dim)
 
-        u_base = env.base_ctrl.compute_action(sim.pos, sim.vel, sim.quat, sim.omega, goal)
+        sensed = env.sensed
+        u_base = env.base_ctrl.compute_action(
+            sensed.pos, sensed.vel, sensed.quat, sensed.omega, goal,
+            integ_scale=1.0 - env.alpha_rl_env, flap_freq=sensed.f_act,
+        )
+        env.last_base_trim = env.base_ctrl.last_trim
         if eff_alpha > 1e-6 and self.policy is not None:
             raw_act = torch.clamp(self.policy.act_deterministic(obs_a), -1.0, 1.0)
         else:
@@ -887,8 +896,11 @@ class LiveDigitalTwinSession:
                     self._ctrl_sub_idx = 0
                     self._custom_goal = None
                     eff_alpha_report = 0.0
+                    # Same filtered (optionally noisy) gyro and velocity as the network front-end
+                    self.env.sense()
+                    sensed = self.env.sensed
                     cmd = self.env.base_ctrl.compute_stabilize_rc_action(
-                        sim.quat, sim.omega,
+                        sensed.quat, sensed.omega,
                         throttle_unit=self.rc.throttle_unit,
                         pitch_stick=self.rc.pitch,
                         roll_stick=self.rc.roll,
@@ -896,6 +908,7 @@ class LiveDigitalTwinSession:
                         dphi_deg=self.rc.dphi_knob_deg,
                         glide=(self.rc.flight_submode == "glide"),
                         disarmed=(self.rc.arm_state == "kill"),
+                        vel=sensed.vel,
                     )
                     for _ in range(n_sub):
                         sim.step(cmd, free_flight=True)
@@ -924,6 +937,7 @@ class LiveDigitalTwinSession:
                             self._ctrl_sub_idx = 0
                             self.env.ep_time += self.env.control_dt
                             g_ref = self._custom_goal if self._custom_goal is not None else goal_preview
+                            self.env.sense()
                             new_frame = self.env._build_sensor_frame(g_ref)
                             self.env.obs_history = torch.cat([self.env.obs_history[:, 1:, :], new_frame.unsqueeze(1)], dim=1)
                             self.obs_a = self.env.obs_history.reshape(1, self.env.actor_obs_dim)

@@ -26,6 +26,7 @@ import torch.nn as nn
 from torch.distributions import Normal
 
 from backend.aero.config import OdonataConfig
+from backend.control.classical_controller import CONTROLLER_TAG, SENSING_TAG
 from .env import OdonataResidualEnv, TASK_NAMES
 
 
@@ -571,6 +572,10 @@ class ResidualPPOTrainer:
                 "history_len": self.env.history_len,
                 "est_dim": self.env.est_dim,
                 "actor_params": self.policy.count_actor_parameters(),
+                # Residual policies are only valid on the base controller and sensor front-end they were
+                # trained with; load_policy_checkpoint refuses a mismatch.
+                "base_controller": CONTROLLER_TAG,
+                "sensing": SENSING_TAG,
             },
             path,
         )
@@ -578,6 +583,13 @@ class ResidualPPOTrainer:
 
 def load_policy_checkpoint(path: Path, device: str | torch.device = "cpu") -> AsymmetricResidualActorCritic:
     ckpt = torch.load(path, map_location=device, weights_only=True)
+    got_ctrl, got_sens = ckpt.get("base_controller"), ckpt.get("sensing")
+    if got_ctrl != CONTROLLER_TAG or got_sens != SENSING_TAG:
+        raise ValueError(
+            f"Checkpoint {path} was trained on base controller '{got_ctrl}' / sensing '{got_sens}', "
+            f"but this code runs '{CONTROLLER_TAG}' / '{SENSING_TAG}'. Refusing to load: retrain the "
+            f"residual policy on the current classical base."
+        )
     frame_dim = int(ckpt.get("frame_dim", 42))
     actor_obs_dim = int(ckpt["actor_obs_dim"])
     history_len = int(ckpt.get("history_len", max(1, actor_obs_dim // frame_dim)))
