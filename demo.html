@@ -1,0 +1,1784 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ODONATA-X4 // 3D四翼仿生蜻蜓扑翼机空气动力学控制台</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=JetBrains+Mono:wght@400;500;700&family=Noto+Sans+SC:wght@400;500;700&display=swap" rel="stylesheet">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+<style>
+  :root {
+    --panel-top: #31363d; --panel-mid: #252930; --panel-bot: #1b1e23;
+    --amber: #ff9d1c; --orange: #e85d1a; --emerald: #2fe68b;
+    --cyan: #38c9e8; --danger: #ff3b30;
+    --text-main: #d7dde4; --text-label: #8c96a3;
+    --font-mono: 'JetBrains Mono', 'Consolas', monospace;
+    --font-tech: 'Chakra Petch', 'Noto Sans SC', sans-serif;
+    --font-cn: 'Noto Sans SC', sans-serif;
+  }
+  * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+    background: #0d1015; color: var(--text-main); font-family: var(--font-cn);
+  }
+
+  /* 工业拟物通用质感 */
+  .brushed-panel {
+    background:
+      repeating-linear-gradient(90deg, rgba(255,255,255,0.015) 0 1px, transparent 1px 3px),
+      linear-gradient(180deg, var(--panel-top) 0%, var(--panel-mid) 48%, var(--panel-bot) 100%);
+    border: 1px solid #0f1114;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.13), inset 0 -1px 0 rgba(0,0,0,0.7), 0 6px 18px rgba(0,0,0,0.65);
+  }
+  .recessed-well {
+    background: linear-gradient(180deg, #121519 0%, #191d23 100%);
+    border: 1px solid #0b0d10; border-radius: 5px;
+    box-shadow: inset 0 2px 6px rgba(0,0,0,0.9), 0 1px 0 rgba(255,255,255,0.08);
+  }
+  .lcd-screen {
+    position: relative; border: 2px solid #0b0d10; border-radius: 4px; overflow: hidden;
+    background: radial-gradient(ellipse at 30% 15%, rgba(47,230,139,0.06), transparent 65%), linear-gradient(180deg, #070c0a, #0a110e);
+    box-shadow: inset 0 3px 10px rgba(0,0,0,0.95), inset 0 0 0 1px rgba(47,230,139,0.12), 0 1px 0 rgba(255,255,255,0.1);
+  }
+  .lcd-screen::after {
+    content: ""; position: absolute; inset: 0; pointer-events: none;
+    background: repeating-linear-gradient(0deg, rgba(0,0,0,0.22) 0 1px, transparent 1px 3px), linear-gradient(135deg, rgba(255,255,255,0.05) 0%, transparent 38%);
+  }
+  .amber-screen {
+    background: radial-gradient(ellipse at 30% 15%, rgba(255,157,28,0.07), transparent 65%), linear-gradient(180deg, #100c07, #150f09);
+    box-shadow: inset 0 3px 10px rgba(0,0,0,0.95), inset 0 0 0 1px rgba(255,157,28,0.14), 0 1px 0 rgba(255,255,255,0.1);
+  }
+  .bolt {
+    position: absolute; width: 9px; height: 9px; border-radius: 50%; pointer-events: none; z-index: 4;
+    background: radial-gradient(circle at 32% 32%, #7f8994 0%, #3d444d 55%, #1c2026 100%);
+    box-shadow: inset 0 1px 1px rgba(255,255,255,0.35), 0 1px 2px rgba(0,0,0,0.85);
+  }
+  .bolt::after {
+    content: ""; position: absolute; top: 2.5px; left: 2.5px; width: 4px; height: 4px; background: #14171b;
+    clip-path: polygon(50% 0%, 95% 25%, 95% 75%, 50% 100%, 5% 75%, 5% 25%);
+  }
+  .hazard-bar {
+    height: 5px; opacity: 0.85;
+    background: repeating-linear-gradient(-45deg, #d67c16 0 6px, #181b20 6px 12px);
+    border-top: 1px solid rgba(0,0,0,0.7); border-bottom: 1px solid rgba(255,255,255,0.08);
+  }
+  .engraved {
+    font-family: var(--font-tech); font-size: 10px; font-weight: 700; letter-spacing: 0.14em;
+    text-transform: uppercase; color: var(--text-label);
+    text-shadow: 0 -1px 0 rgba(0,0,0,0.85), 0 1px 0 rgba(255,255,255,0.08);
+  }
+  .led {
+    display: inline-block; width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0;
+    background: radial-gradient(circle at 35% 35%, #4a525c 0%, #1c2024 70%);
+    border: 1px solid #0b0d0f; box-shadow: inset 0 1px 2px rgba(0,0,0,0.8), 0 1px 0 rgba(255,255,255,0.12);
+    transition: all 0.12s ease;
+  }
+  .led.on-green { background: radial-gradient(circle at 35% 30%, #c8ffe4, var(--emerald) 55%, #0c6e3d); box-shadow: 0 0 8px rgba(47,230,139,0.85), inset 0 1px 1px rgba(255,255,255,0.7); }
+  .led.on-amber { background: radial-gradient(circle at 35% 30%, #ffe9c2, var(--amber) 55%, #8f4e05); box-shadow: 0 0 8px rgba(255,157,28,0.85), inset 0 1px 1px rgba(255,255,255,0.7); }
+  .led.on-red   { background: radial-gradient(circle at 35% 30%, #ffd0cc, var(--danger) 55%, #85120d); box-shadow: 0 0 8px rgba(255,59,48,0.9), inset 0 1px 1px rgba(255,255,255,0.7); }
+  .led.on-cyan  { background: radial-gradient(circle at 35% 30%, #d4f8ff, var(--cyan) 55%, #0d697d); box-shadow: 0 0 8px rgba(56,201,232,0.85), inset 0 1px 1px rgba(255,255,255,0.7); }
+
+  /* 顶栏 */
+  #app { display: grid; grid-template-rows: 52px 1fr; width: 100vw; height: 100vh; overflow: hidden; }
+  #topbar {
+    position: relative; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 12px; gap: 10px; z-index: 20; border-bottom: 2px solid #0d0f12;
+  }
+  .brand-plate {
+    display: flex; align-items: center; gap: 9px; padding: 5px 10px;
+    background: linear-gradient(180deg, #1b1e23, #121418); border: 1px solid #0a0c0e; border-radius: 4px;
+    box-shadow: inset 0 1px 4px rgba(0,0,0,0.85), 0 1px 0 rgba(255,255,255,0.09);
+  }
+  .brand-badge {
+    width: 32px; height: 28px; border-radius: 3px; display: grid; place-items: center;
+    background: linear-gradient(145deg, #2fe68b, #0e7852); border: 1px solid #073827;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.35), 0 2px 4px rgba(0,0,0,0.6);
+    font-family: var(--font-tech); font-weight: 700; font-size: 12px; color: #041c13; letter-spacing: -0.04em;
+  }
+  .brand-text h1 { margin: 0; font-family: var(--font-tech); font-size: 13.5px; font-weight: 700; letter-spacing: 0.08em; color: #e6ecf2; line-height: 1.1; }
+  .brand-text span { font-family: var(--font-mono); font-size: 9px; color: var(--emerald); letter-spacing: 0.05em; }
+
+  .top-telemetry-strip {
+    display: flex; align-items: center; gap: 10px; padding: 5px 12px;
+    height: 36px; flex: 1; max-width: 620px; justify-content: space-around;
+  }
+  .lcd-metric { display: flex; flex-direction: column; align-items: flex-start; line-height: 1.1; }
+  .lcd-metric .k { font-family: var(--font-mono); font-size: 8px; color: rgba(47,230,139,0.55); letter-spacing: 0.08em; }
+  .lcd-metric .v { font-family: var(--font-mono); font-size: 12px; font-weight: 700; color: var(--emerald); text-shadow: 0 0 8px rgba(47,230,139,0.45); }
+  .lcd-metric .v.amber { color: var(--amber); text-shadow: 0 0 8px rgba(255,157,28,0.45); }
+  .lcd-metric .v.danger { color: var(--danger); text-shadow: 0 0 8px rgba(255,59,48,0.55); }
+  .lcd-divider { width: 1px; height: 22px; background: rgba(47,230,139,0.16); }
+
+  .switch-bank { display: flex; align-items: center; gap: 6px; }
+  .phys-toggle {
+    display: flex; align-items: center; gap: 5px; padding: 5px 8px; border-radius: 4px; cursor: pointer;
+    font-family: var(--font-tech); font-size: 10px; font-weight: 600; letter-spacing: 0.06em; color: #c2cbd5;
+    background: linear-gradient(180deg, #3c424b, #272b32); border: 1px solid #0d0f12;
+    box-shadow: 0 2px 0 #111317, 0 3px 6px rgba(0,0,0,0.55), inset 0 1px 0 rgba(255,255,255,0.18);
+    transition: transform 0.06s ease, box-shadow 0.06s ease;
+  }
+  .phys-toggle:active { transform: translateY(2px); box-shadow: 0 0 0 #111317, inset 0 2px 4px rgba(0,0,0,0.7); }
+  .phys-toggle.active {
+    background: linear-gradient(180deg, #2b3038, #20242a); color: #f0f5fa; transform: translateY(1px);
+    box-shadow: 0 1px 0 #111317, inset 0 2px 5px rgba(0,0,0,0.65), inset 0 0 0 1px rgba(47,230,139,0.28);
+  }
+
+  /* 机柜与主工作区 */
+  #workspace {
+    position: relative; display: grid; grid-template-columns: 314px 1fr 310px;
+    width: 100%; height: 100%; overflow: hidden; transition: grid-template-columns 0.25s ease;
+  }
+  #workspace.zen-mode { grid-template-columns: 0px 1fr 0px; }
+  .rack {
+    position: relative; display: flex; flex-direction: column; gap: 10px; padding: 10px;
+    overflow-y: auto; overflow-x: hidden; z-index: 10; border-right: 2px solid #0c0e11; transition: opacity 0.2s ease;
+  }
+  .rack.right-rack { border-right: none; border-left: 2px solid #0c0e11; }
+  #workspace.zen-mode .rack { opacity: 0; pointer-events: none; padding: 0; }
+  .rack::-webkit-scrollbar { width: 6px; }
+  .rack::-webkit-scrollbar-track { background: #14171b; }
+  .rack::-webkit-scrollbar-thumb { background: linear-gradient(90deg, #434a54, #2d3239); border-radius: 3px; border: 1px solid #0d0f12; }
+
+  .module {
+    position: relative; padding: 10px 11px 11px; border-radius: 6px;
+    background: repeating-linear-gradient(90deg, rgba(255,255,255,0.01) 0 1px, transparent 1px 4px), linear-gradient(180deg, #2c3138, #22262c);
+    border: 1px solid #101216;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.12), inset 0 -1px 0 rgba(0,0,0,0.6), 0 4px 10px rgba(0,0,0,0.45);
+  }
+  .module-header {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 8px; padding-bottom: 5px; border-bottom: 1px solid rgba(0,0,0,0.55); box-shadow: 0 1px 0 rgba(255,255,255,0.06);
+  }
+  .module-title { display: flex; align-items: center; gap: 6px; }
+  .module-title .cn { font-size: 11px; font-weight: 700; color: #d6dde6; letter-spacing: 0.04em; }
+  .module-title .en { font-family: var(--font-mono); font-size: 9px; color: #77818f; letter-spacing: 0.08em; }
+  .hdr-actions { display: flex; gap: 4px; }
+  .mini-btn {
+    padding: 2px 7px; font-family: var(--font-mono); font-size: 9.5px; font-weight: 700; color: #bcc6d1;
+    background: linear-gradient(180deg, #3c424b, #262a31); border: 1px solid #0e1013; border-radius: 3px;
+    box-shadow: 0 1px 0 #0c0e11, inset 0 1px 0 rgba(255,255,255,0.15); cursor: pointer;
+  }
+  .mini-btn:hover { color: var(--amber); }
+  .mini-btn.warn-btn { color: #ffaaa5; border-color: #4d1915; background: linear-gradient(180deg, #5e231e, #3b1411); }
+  .mini-btn.warn-btn:hover { color: #fff; }
+  .mini-btn.ok-btn { color: #a8ffd6; border-color: #114a30; background: linear-gradient(180deg, #1b5c3e, #103825); }
+  .mini-btn.ok-btn:hover { color: #fff; }
+
+  /* 飞行模态按键 */
+  .mode-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+  .keycap-btn {
+    position: relative; display: flex; flex-direction: column; align-items: flex-start;
+    padding: 8px 9px 7px; border-radius: 5px; border: 1px solid #0c0e11; cursor: pointer; text-align: left;
+    background: linear-gradient(180deg, #3d434d 0%, #2c3139 55%, #24282f 100%);
+    box-shadow: 0 4px 0 #121519, 0 5px 8px rgba(0,0,0,0.6), inset 0 1px 0 rgba(255,255,255,0.2), inset 0 -1px 0 rgba(0,0,0,0.4);
+    transition: transform 0.07s ease, box-shadow 0.07s ease;
+  }
+  .keycap-btn:hover { background: linear-gradient(180deg, #454c57, #323740 55%, #282c34); }
+  .keycap-btn:active { transform: translateY(3px); box-shadow: 0 1px 0 #121519, inset 0 2px 5px rgba(0,0,0,0.75); }
+  .keycap-btn.active {
+    transform: translateY(2px); background: linear-gradient(180deg, #2d323a, #23272e);
+    box-shadow: 0 2px 0 #101216, 0 3px 5px rgba(0,0,0,0.5), inset 0 2px 5px rgba(0,0,0,0.7), inset 0 0 0 1px rgba(47,230,139,0.32);
+  }
+  .keycap-led {
+    width: 24px; height: 4px; border-radius: 2px; margin-bottom: 5px;
+    background: #171a1f; border: 1px solid #0b0d0f; box-shadow: inset 0 1px 2px rgba(0,0,0,0.85); transition: all 0.14s;
+  }
+  .keycap-btn.active .keycap-led { background: linear-gradient(90deg, #8ef0ff, var(--cyan), #8ef0ff); box-shadow: 0 0 9px rgba(56,201,232,0.9), 0 0 2px #fff; border-color: #0b5163; }
+  .keycap-btn.active.mode-green .keycap-led { background: linear-gradient(90deg, #98ffd0, var(--emerald), #98ffd0); box-shadow: 0 0 9px rgba(47,230,139,0.9), 0 0 2px #fff; border-color: #0b5932; }
+  .keycap-btn.active.mode-amber .keycap-led { background: linear-gradient(90deg, #ffba52, var(--amber), #ffba52); box-shadow: 0 0 9px rgba(255,157,28,0.9), 0 0 2px #fff; border-color: #6b3b04; }
+  .keycap-code { position: absolute; top: 6px; right: 7px; font-family: var(--font-mono); font-size: 9px; color: #7c8694; }
+  .keycap-btn.active .keycap-code { color: var(--cyan); }
+  .keycap-btn.active.mode-green .keycap-code { color: var(--emerald); }
+  .keycap-btn.active.mode-amber .keycap-code { color: var(--amber); }
+  .keycap-name { font-size: 12px; font-weight: 700; color: #e2e8f0; line-height: 1.2; }
+  .keycap-sub { font-family: var(--font-mono); font-size: 9px; color: #8b95a3; margin-top: 2px; }
+  .spec-box {
+    margin-top: 8px; padding: 6px 8px; font-family: var(--font-mono); font-size: 10px;
+    line-height: 1.45; color: var(--amber); text-shadow: 0 0 6px rgba(255,157,28,0.35);
+  }
+
+  /* CNC 推子 */
+  .fader-list { display: flex; flex-direction: column; gap: 7px; }
+  .fader-row { display: flex; flex-direction: column; gap: 3px; }
+  .fader-meta { display: flex; justify-content: space-between; align-items: baseline; }
+  .fader-meta label { font-size: 10.5px; color: #b4bec9; font-weight: 500; }
+  .fader-meta .tag { font-family: var(--font-mono); font-size: 9px; color: #6f7987; margin-left: 4px; }
+  .fader-meta .val {
+    font-family: var(--font-mono); font-size: 10.5px; font-weight: 700; color: var(--amber); min-width: 64px; text-align: right;
+    background: #101317; padding: 1px 5px; border-radius: 3px; border: 1px solid #090b0d; box-shadow: inset 0 1px 3px rgba(0,0,0,0.9);
+  }
+  .fader-track-wrap { position: relative; height: 20px; display: flex; align-items: center; }
+  .fader-track-wrap::before {
+    content: ""; position: absolute; left: 6px; right: 6px; top: 2px; bottom: 2px; pointer-events: none;
+    background: repeating-linear-gradient(90deg, rgba(255,255,255,0.12) 0 1px, transparent 1px 10%);
+  }
+  input[type="range"].ind-slider {
+    -webkit-appearance: none; appearance: none; width: 100%; height: 20px; background: transparent;
+    margin: 0; position: relative; z-index: 2; cursor: pointer;
+  }
+  input[type="range"].ind-slider::-webkit-slider-runnable-track {
+    height: 7px; border-radius: 3px; background: linear-gradient(180deg, #0b0d10, #171b20);
+    border: 1px solid #08090c; box-shadow: inset 0 2px 4px rgba(0,0,0,0.95), 0 1px 0 rgba(255,255,255,0.1);
+  }
+  input[type="range"].ind-slider::-webkit-slider-thumb {
+    -webkit-appearance: none; appearance: none; width: 16px; height: 20px; margin-top: -7px; border-radius: 3px;
+    background: linear-gradient(90deg, #535b66 0%, #8e98a6 22%, #4c545f 43%, var(--orange) 44%, var(--orange) 56%, #4c545f 57%, #8e98a6 78%, #535b66 100%);
+    border: 1px solid #0d0f12; box-shadow: 0 2px 5px rgba(0,0,0,0.85), inset 0 1px 0 rgba(255,255,255,0.45);
+  }
+  input[type="range"].ind-slider::-moz-range-track {
+    height: 7px; border-radius: 3px; background: #101318; border: 1px solid #08090c; box-shadow: inset 0 2px 4px rgba(0,0,0,0.95);
+  }
+  input[type="range"].ind-slider::-moz-range-thumb {
+    width: 16px; height: 20px; border-radius: 3px; border: 1px solid #0d0f12; box-shadow: 0 2px 5px rgba(0,0,0,0.85);
+    background: linear-gradient(90deg, #535b66 0%, #8e98a6 30%, var(--orange) 50%, #8e98a6 70%, #535b66 100%);
+  }
+
+  /* 3D 视口 */
+  #viewport-wrap {
+    position: relative; width: 100%; height: 100%; overflow: hidden;
+    background: radial-gradient(circle at 50% 42%, #18222c 0%, #0d1218 70%, #070a0e 100%);
+  }
+  #canvas3d { display: block; width: 100%; height: 100%; cursor: grab; }
+  #canvas3d:active { cursor: grabbing; }
+  .viewport-corner { position: absolute; width: 18px; height: 18px; pointer-events: none; border-color: rgba(47,230,139,0.36); border-style: solid; z-index: 5; }
+  .vc-tl { top: 10px; left: 10px; border-width: 2px 0 0 2px; }
+  .vc-tr { top: 10px; right: 10px; border-width: 2px 2px 0 0; }
+  .vc-bl { bottom: 10px; left: 10px; border-width: 0 0 2px 2px; }
+  .vc-br { bottom: 10px; right: 10px; border-width: 0 2px 2px 0; }
+
+  .viewport-hud-tl { position: absolute; top: 16px; left: 18px; pointer-events: none; z-index: 6; display: flex; flex-direction: column; gap: 4px; }
+  .hud-pill {
+    display: inline-flex; align-items: center; gap: 7px; padding: 4px 9px; border-radius: 3px;
+    background: rgba(11,15,20,0.82); border: 1px solid rgba(255,255,255,0.1); backdrop-filter: blur(4px);
+    font-family: var(--font-mono); font-size: 10px; color: #c7d1dc;
+  }
+  .hud-pill strong { color: var(--emerald); }
+  .hud-pill.stall strong { color: var(--danger); }
+
+  .legend-tr {
+    position: absolute; top: 16px; right: 18px; pointer-events: none; z-index: 6;
+    display: flex; flex-direction: column; gap: 4px; padding: 6px 9px; border-radius: 4px;
+    background: rgba(11,15,20,0.78); border: 1px solid rgba(255,255,255,0.1); font-family: var(--font-mono); font-size: 9.5px;
+  }
+  .lg-row { display: flex; align-items: center; gap: 6px; color: #c5cfd9; }
+  .lg-sw { width: 12px; height: 3px; border-radius: 2px; }
+
+  #alert-banner {
+    position: absolute; top: 18px; left: 50%; transform: translateX(-50%); padding: 5px 15px; border-radius: 4px;
+    background: rgba(185,38,24,0.92); border: 1px solid #ff877a; box-shadow: 0 0 22px rgba(255,59,48,0.52);
+    font-family: var(--font-mono); font-size: 11px; font-weight: 700; letter-spacing: 0.1em; color: #fff; z-index: 12; display: none;
+    white-space: nowrap;
+  }
+  #alert-banner.show { display: block; }
+
+  .viewport-bottom-bar {
+    position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%);
+    display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-radius: 6px;
+    background: linear-gradient(180deg, rgba(44,49,56,0.92), rgba(26,29,34,0.95));
+    border: 1px solid #0d0f12; box-shadow: inset 0 1px 0 rgba(255,255,255,0.14), 0 6px 20px rgba(0,0,0,0.75);
+    z-index: 10; max-width: calc(100% - 28px); flex-wrap: wrap; justify-content: center;
+  }
+  .cam-btn-group { display: flex; gap: 4px; }
+  .cam-btn {
+    padding: 4px 8px; font-family: var(--font-mono); font-size: 10px; font-weight: 700; color: #bfc8d3;
+    background: linear-gradient(180deg, #3a4049, #24282f); border: 1px solid #0c0e11; border-radius: 3px;
+    box-shadow: 0 2px 0 #101216, inset 0 1px 0 rgba(255,255,255,0.14); cursor: pointer;
+  }
+  .cam-btn:hover { color: #fff; }
+  .cam-btn.active { color: var(--emerald); background: linear-gradient(180deg, #252930, #1c2026); transform: translateY(1px); box-shadow: 0 1px 0 #101216, inset 0 2px 4px rgba(0,0,0,0.7); }
+  .wind-lcd { display: flex; align-items: center; gap: 10px; padding: 4px 10px; font-family: var(--font-mono); font-size: 10px; color: var(--emerald); }
+  .wind-lcd span b { color: #9bffce; }
+
+  /* 右侧示波器与遥测 */
+  .scope-canvas { display: block; width: 100%; height: 128px; }
+  .span-canvas { display: block; width: 100%; height: 132px; }
+  .telem-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; padding: 7px; font-family: var(--font-mono); }
+  .t-cell {
+    display: flex; flex-direction: column; padding: 4px 6px; border-radius: 3px;
+    background: rgba(47,230,139,0.04); border: 1px solid rgba(47,230,139,0.12);
+  }
+  .t-cell .tk { font-size: 8px; color: rgba(47,230,139,0.58); letter-spacing: 0.05em; }
+  .t-cell .tv { font-size: 11px; font-weight: 700; color: #9df7ca; margin-top: 1px; }
+  .t-cell .tv.amber { color: var(--amber); }
+  .t-cell .tv.danger { color: var(--danger); }
+  .t-cell .tv.cyan { color: var(--cyan); }
+
+  .kbd-hint { margin-top: 6px; padding: 6px 8px; font-family: var(--font-mono); font-size: 9.5px; color: #828d9c; line-height: 1.5; }
+  .kbd-hint kbd {
+    display: inline-block; padding: 0 4px; background: #1d2127; border: 1px solid #0b0d10;
+    border-radius: 2px; color: #d6dfe8; box-shadow: 0 1px 0 #0a0c0e; font-size: 9px;
+  }
+
+  #boot-overlay {
+    position: fixed; inset: 0; background: #0b0f14; z-index: 999; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; font-family: var(--font-mono); transition: opacity 0.45s ease;
+  }
+  #boot-overlay.hidden { opacity: 0; pointer-events: none; }
+  .boot-box { width: 360px; padding: 18px 20px; border-radius: 6px; }
+  .boot-title { color: var(--emerald); font-size: 13px; font-weight: 700; letter-spacing: 0.12em; margin-bottom: 10px; }
+  .boot-log { font-size: 10.5px; color: #8cf5c2; line-height: 1.65; }
+
+  @media (max-width: 1180px) {
+    #workspace { grid-template-columns: 276px 1fr 272px; }
+    .top-telemetry-strip { display: none; }
+  }
+  @media (max-width: 860px) {
+    #workspace { grid-template-columns: 1fr; grid-template-rows: 1fr auto; }
+    .rack.right-rack { display: none; }
+    .rack.left-rack { max-height: 44vh; border-right: none; border-top: 2px solid #0c0e11; }
+  }
+</style>
+</head>
+<body>
+
+<div id="boot-overlay">
+  <div class="boot-box lcd-screen">
+    <div class="boot-title">ODONATA-X4 // 4-WING AERO TUNNEL</div>
+    <div class="boot-log">
+      &gt; INITIALIZING 40-STRIP TANDEM BET SOLVER...<br>
+      &gt; COUPLING FOREWING→HINDWING DOWNWASH WAKE...<br>
+      &gt; SYNTHESIZING DRAGONFLY VENATION &amp; OPTICS...
+    </div>
+  </div>
+</div>
+
+<div id="app">
+  <header id="topbar" class="brushed-panel">
+    <div class="brand-plate">
+      <div class="brand-badge">X4</div>
+      <div class="brand-text">
+        <h1>ODONATA-X4 DRAGONFLY AERO</h1>
+        <span>4-WING TANDEM ORNITHOPTER // 40-STRIP BET SOLVER</span>
+      </div>
+    </div>
+
+    <div class="top-telemetry-strip lcd-screen">
+      <div class="lcd-metric"><span class="k">FLIGHT MODE</span><span class="v amber" id="top-mode">CRUISE</span></div>
+      <div class="lcd-divider"></div>
+      <div class="lcd-metric"><span class="k">PHASE ΔΦ</span><span class="v" id="top-phase">90°</span></div>
+      <div class="lcd-divider"></div>
+      <div class="lcd-metric"><span class="k">AVG LIFT / W</span><span class="v" id="top-lift">4.9 / 4.7 N</span></div>
+      <div class="lcd-divider"></div>
+      <div class="lcd-metric"><span class="k">NET THRUST</span><span class="v" id="top-thrust">+0.26 N</span></div>
+      <div class="lcd-divider"></div>
+      <div class="lcd-metric"><span class="k">STROUHAL St</span><span class="v" id="top-st">0.312</span></div>
+    </div>
+
+    <div class="switch-bank">
+      <button class="phys-toggle active" id="btn-run" title="运行 / 暂停 (Space)"><span class="led on-green" id="led-run"></span>RUN</button>
+      <button class="phys-toggle" id="btn-slow" title="0.25× 慢动作观察四翼错相与扭转 (M)"><span class="led" id="led-slow"></span>0.25×</button>
+      <button class="phys-toggle active" id="btn-vec" title="显示4翼展向升力/推力矢量"><span class="led on-cyan" id="led-vec"></span>VECTORS</button>
+      <button class="phys-toggle active" id="btn-vortex" title="显示4道翼尖涡与风洞流线"><span class="led on-amber" id="led-vortex"></span>VORTEX</button>
+      <button class="phys-toggle" id="btn-cp" title="四翼攻角与失速区热力图"><span class="led" id="led-cp"></span>CP MAP</button>
+      <button class="phys-toggle active" id="btn-sfx" title="机械按键音效"><span class="led on-cyan" id="led-sfx"></span>SFX</button>
+      <button class="phys-toggle" id="btn-zen" title="全屏视口"><span class="led" id="led-zen"></span>HUD</button>
+    </div>
+  </header>
+
+  <div id="workspace">
+    <!-- 左侧控制机柜 -->
+    <aside class="rack left-rack brushed-panel">
+      <section class="module">
+        <span class="bolt" style="top:5px;left:5px;"></span><span class="bolt" style="top:5px;right:5px;"></span>
+        <div class="module-header">
+          <div class="module-title"><span class="led on-green"></span><span class="cn">蜻蜓四翼飞行模态</span><span class="en">4-WING MODES</span></div>
+          <span class="engraved">BET-40</span>
+        </div>
+        <div class="mode-grid" id="mode-buttons">
+          <button class="keycap-btn active mode-green" data-mode="CRUISE">
+            <span class="keycap-led"></span><span class="keycap-code">[1]</span>
+            <span class="keycap-name">高效错相巡航</span><span class="keycap-sub">CRUISE · ΔΦ=90°</span>
+          </button>
+          <button class="keycap-btn" data-mode="COUNTER">
+            <span class="keycap-led"></span><span class="keycap-code">[2]</span>
+            <span class="keycap-name">反相稳态巡飞</span><span class="keycap-sub">COUNTER · ΔΦ=180°</span>
+          </button>
+          <button class="keycap-btn mode-amber" data-mode="POWER">
+            <span class="keycap-led"></span><span class="keycap-code">[3]</span>
+            <span class="keycap-name">同相爆发爬升</span><span class="keycap-sub">IN-PHASE · ΔΦ=0°</span>
+          </button>
+          <button class="keycap-btn mode-green" data-mode="HOVER">
+            <span class="keycap-led"></span><span class="keycap-code">[4]</span>
+            <span class="keycap-name">倾斜扑面悬停</span><span class="keycap-sub">HOVER · γ=40°</span>
+          </button>
+          <button class="keycap-btn" data-mode="GLIDE">
+            <span class="keycap-led"></span><span class="keycap-code">[5]</span>
+            <span class="keycap-name">四翼展翼滑翔</span><span class="keycap-sub">GLIDE · MAX L/D</span>
+          </button>
+          <button class="keycap-btn mode-amber" data-mode="BANK">
+            <span class="keycap-led"></span><span class="keycap-code">[6]</span>
+            <span class="keycap-name">差动盘旋机动</span><span class="keycap-sub">BANK · AGILE TURN</span>
+          </button>
+        </div>
+        <div class="spec-box lcd-screen amber-screen" id="mode-desc">
+          [CRUISE] 仿蜻蜓自然巡航相移 (后翼超前90°)。后翼避开前翼强下洗并利用前翼涡流增升，兼顾高推进效率与低抖动。
+        </div>
+      </section>
+
+      <section class="module">
+        <span class="bolt" style="top:5px;left:5px;"></span><span class="bolt" style="top:5px;right:5px;"></span>
+        <div class="module-header">
+          <div class="module-title"><span class="led on-cyan"></span><span class="cn">四翼协同运动学</span><span class="en">TANDEM KINEMATICS</span></div>
+          <div class="hdr-actions">
+            <button class="mini-btn warn-btn" id="btn-stall-demo" title="模拟失速抖振工况">失速测试</button>
+            <button class="mini-btn ok-btn" id="btn-recover" title="一键恢复附着流安全巡航">改出</button>
+          </div>
+        </div>
+        <div class="fader-list">
+          <div class="fader-row">
+            <div class="fader-meta"><label>前后翼相位差 <span class="tag">PHASE ΔΦ</span></label><span class="val" id="val-dphi">90°</span></div>
+            <div class="fader-track-wrap"><input class="ind-slider" type="range" id="sl-dphi" min="0" max="180" step="5" value="90"></div>
+          </div>
+          <div class="fader-row">
+            <div class="fader-meta"><label>风洞来流空速 <span class="tag">AIRSPEED U∞</span></label><span class="val" id="val-airspeed">6.4 m/s</span></div>
+            <div class="fader-track-wrap"><input class="ind-slider" type="range" id="sl-airspeed" min="0.4" max="13.5" step="0.1" value="6.4"></div>
+          </div>
+          <div class="fader-row">
+            <div class="fader-meta"><label>扑动频率 <span class="tag">FLAP FREQ f</span></label><span class="val" id="val-freq">2.60 Hz</span></div>
+            <div class="fader-track-wrap"><input class="ind-slider" type="range" id="sl-freq" min="0.0" max="5.2" step="0.05" value="2.60"></div>
+          </div>
+          <div class="fader-row">
+            <div class="fader-meta"><label>扑动幅角 <span class="tag">AMPLITUDE A</span></label><span class="val" id="val-amp">29.0°</span></div>
+            <div class="fader-track-wrap"><input class="ind-slider" type="range" id="sl-amp" min="0" max="46" step="1" value="29"></div>
+          </div>
+          <div class="fader-row">
+            <div class="fader-meta"><label>主动顺桨扭转 <span class="tag">TORSION θ</span></label><span class="val" id="val-torsion">18.5°</span></div>
+            <div class="fader-track-wrap"><input class="ind-slider" type="range" id="sl-torsion" min="0" max="42" step="0.5" value="18.5"></div>
+          </div>
+          <div class="fader-row">
+            <div class="fader-meta"><label>扑动平面倾角 <span class="tag">STROKE TILT γ</span></label><span class="val" id="val-tilt">12.0°</span></div>
+            <div class="fader-track-wrap"><input class="ind-slider" type="range" id="sl-tilt" min="0" max="44" step="1" value="12"></div>
+          </div>
+        </div>
+      </section>
+
+      <div class="hazard-bar"></div>
+
+      <section class="module">
+        <span class="bolt" style="top:5px;left:5px;"></span><span class="bolt" style="top:5px;right:5px;"></span>
+        <div class="module-header">
+          <div class="module-title"><span class="led on-amber"></span><span class="cn">机身姿态与多节尾腹配平</span><span class="en">ATTITUDE &amp; ABDOMEN</span></div>
+          <button class="mini-btn" id="btn-reset-trim">RESET [R]</button>
+        </div>
+        <div class="fader-list">
+          <div class="fader-row">
+            <div class="fader-meta"><label>机身迎角 <span class="tag">BODY PITCH α</span></label><span class="val" id="val-pitch">+4.0°</span></div>
+            <div class="fader-track-wrap"><input class="ind-slider" type="range" id="sl-pitch" min="-10" max="24" step="0.5" value="4.0"></div>
+          </div>
+          <div class="fader-row">
+            <div class="fader-meta"><label>滚转倾角 <span class="tag">BANK ROLL φ</span></label><span class="val" id="val-roll">0.0°</span></div>
+            <div class="fader-track-wrap"><input class="ind-slider" type="range" id="sl-roll" min="-30" max="30" step="1" value="0"></div>
+          </div>
+          <div class="fader-row">
+            <div class="fader-meta"><label>尾腹俯仰配平 <span class="tag">ABDOMEN TRIM</span></label><span class="val" id="val-abdpitch">0.0°</span></div>
+            <div class="fader-track-wrap"><input class="ind-slider" type="range" id="sl-abdpitch" min="-20" max="20" step="1" value="0"></div>
+          </div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- 中央 3D 风洞视口 -->
+    <main id="viewport-wrap">
+      <canvas id="canvas3d"></canvas>
+      <div class="viewport-corner vc-tl"></div><div class="viewport-corner vc-tr"></div>
+      <div class="viewport-corner vc-bl"></div><div class="viewport-corner vc-br"></div>
+
+      <div class="viewport-hud-tl">
+        <div class="hud-pill" id="hud-aero-pill"><span class="led on-green" id="hud-aero-led"></span>FLOW: <strong id="hud-aero-status">ATTACHED · 4-WING COUPLED</strong></div>
+        <div class="hud-pill">SPEC: <strong>4-WING 1.56m · S=0.49m² · W=4.71N (480g)</strong></div>
+      </div>
+
+      <div class="legend-tr">
+        <div class="lg-row"><span class="lg-sw" style="background:#2fe68b"></span>升力矢量 dL / 后翼涡迹</div>
+        <div class="lg-row"><span class="lg-sw" style="background:#38c9e8"></span>前翼翼尖涡 (Fore Vortex)</div>
+        <div class="lg-row"><span class="lg-sw" style="background:#ff9d1c"></span>前向推力 dT (Thrust)</div>
+        <div class="lg-row"><span class="lg-sw" style="background:#ff3b30"></span>失速分离 / 阻力 (Stall/Drag)</div>
+      </div>
+
+      <div id="alert-banner">▲ STALL BUFFET WARNING · AIRFLOW SEPARATED (CLICK 改出 TO RECOVER) ▲</div>
+
+      <div class="viewport-bottom-bar">
+        <div class="cam-btn-group" id="cam-buttons">
+          <button class="cam-btn active" data-cam="iso">ISO</button>
+          <button class="cam-btn" data-cam="front">FRONT</button>
+          <button class="cam-btn" data-cam="side">SIDE</button>
+          <button class="cam-btn" data-cam="top">TOP</button>
+          <button class="cam-btn" data-cam="rear">WAKE</button>
+        </div>
+        <div class="wind-lcd lcd-screen">
+          <span>q:<b id="btm-q">25.1</b>Pa</span>
+          <span>Re:<b id="btm-re">0.72e5</b></span>
+          <span>F/H:<b id="btm-fh">48/52%</b></span>
+          <span>L/D:<b id="btm-ld">8.8</b></span>
+        </div>
+      </div>
+    </main>
+
+    <!-- 右侧示波器与四翼气动总线 -->
+    <aside class="rack right-rack brushed-panel">
+      <section class="module">
+        <span class="bolt" style="top:5px;left:5px;"></span><span class="bolt" style="top:5px;right:5px;"></span>
+        <div class="module-header">
+          <div class="module-title"><span class="led on-green"></span><span class="cn">前后翼合成升力示波器</span><span class="en">4-WING SCOPE</span></div>
+          <span class="engraved" id="scope-inst-val">L:4.8N</span>
+        </div>
+        <div class="lcd-screen"><canvas id="force-canvas" class="scope-canvas"></canvas></div>
+      </section>
+
+      <section class="module">
+        <span class="bolt" style="top:5px;left:5px;"></span><span class="bolt" style="top:5px;right:5px;"></span>
+        <div class="module-header">
+          <div class="module-title"><span class="led on-cyan"></span><span class="cn">前后翼展向载荷与攻角</span><span class="en">TANDEM BET</span></div>
+          <span class="engraved" id="span-aoa-tag">MAX α 12°</span>
+        </div>
+        <div class="lcd-screen"><canvas id="span-canvas" class="span-canvas"></canvas></div>
+      </section>
+
+      <section class="module">
+        <span class="bolt" style="top:5px;left:5px;"></span><span class="bolt" style="top:5px;right:5px;"></span>
+        <div class="module-header">
+          <div class="module-title"><span class="led on-amber"></span><span class="cn">四翼气动耦合遥测总线</span><span class="en">AERO BUS</span></div>
+          <span class="engraved">SI UNIT</span>
+        </div>
+        <div class="lcd-screen">
+          <div class="telem-grid">
+            <div class="t-cell"><span class="tk">STROUHAL St (0.2-0.4)</span><span class="tv" id="tm-st">0.312</span></div>
+            <div class="t-cell"><span class="tk">WAKE DELAY τ (F→H)</span><span class="tv cyan" id="tm-tau">38 ms</span></div>
+            <div class="t-cell"><span class="tk">AVG LIFT / WEIGHT</span><span class="tv" id="tm-lw">1.03 g</span></div>
+            <div class="t-cell"><span class="tk">CYCLE NET THRUST</span><span class="tv amber" id="tm-tavg">+0.24 N</span></div>
+            <div class="t-cell"><span class="tk">FORE / HIND LIFT</span><span class="tv cyan" id="tm-split">2.3 / 2.5N</span></div>
+            <div class="t-cell"><span class="tk">PEAK EFF AoA α</span><span class="tv" id="tm-aoa">+11.8°</span></div>
+            <div class="t-cell"><span class="tk">AERO DRIVE POWER</span><span class="tv" id="tm-pwr">7.8 W</span></div>
+            <div class="t-cell"><span class="tk">DOWNWASH Δα_wake</span><span class="tv amber" id="tm-wake">-1.9°</span></div>
+          </div>
+        </div>
+        <div class="kbd-hint recessed-well">
+          快捷键: <kbd>1</kbd>-<kbd>6</kbd> 飞行模态 · <kbd>Space</kbd> 启停 · <kbd>M</kbd> 0.25×慢动作 · <kbd>R</kbd> 重置当前模态 · 拖动 <kbd>ΔΦ</kbd> 观察反相减振与同相爆发
+        </div>
+      </section>
+    </aside>
+  </div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+/* 1. 工业开关音效合成器 */
+class IndustrialAudio {
+  constructor() { this.enabled = true; this.ctx = null; }
+  _ensure() {
+    if (!this.ctx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) this.ctx = new AC();
+    }
+    if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+  }
+  click(heavy = false) {
+    if (!this.enabled) return;
+    this._ensure(); if (!this.ctx) return;
+    const now = this.ctx.currentTime, len = Math.floor(this.ctx.sampleRate * (heavy ? 0.025 : 0.015));
+    const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate), ch = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) ch[i] = (Math.random() * 2 - 1) * Math.exp(-i / (len * 0.22));
+    const src = this.ctx.createBufferSource(); src.buffer = buf;
+    const flt = this.ctx.createBiquadFilter(); flt.type = 'bandpass';
+    flt.frequency.setValueAtTime(heavy ? 1320 : 2200, now); flt.Q.setValueAtTime(2.6, now);
+    const gn = this.ctx.createGain();
+    gn.gain.setValueAtTime(heavy ? 0.19 : 0.11, now);
+    gn.gain.exponentialRampToValueAtTime(0.001, now + (heavy ? 0.028 : 0.017));
+    src.connect(flt); flt.connect(gn); gn.connect(this.ctx.destination); src.start(now);
+  }
+}
+const audio = new IndustrialAudio();
+
+/* 2. 四翼蜻蜓物理参数与 6 种气动飞行模态 (SI 单位: 1u = 1.0 m) */
+const DEG2RAD = Math.PI / 180, RAD2DEG = 180 / Math.PI;
+const safeNum = (v, fb = 0) => (Number.isFinite(v) ? v : fb);
+
+const AERO = {
+  rho: 1.225, mu: 1.81e-5,
+  mass: 0.48, weight: 0.48 * 9.81, // 4.709 N
+  nStrips: 10,     // 每片翼10微元 -> 4翼共40片叶素
+  rootX: 0.056,    // 胸腔铰链侧向偏距
+  bodyCdA: 0.0078, // 流线蜻蜓机身寄生阻力面积
+  alphaZeroLift: -2.2 * DEG2RAD,
+  // 前翼 (Fore) & 后翼 (Hind) 真实蜻蜓差异化尺寸
+  fore: { halfSpan: 0.78, zMount:  0.145, baseDihedral: 4.5 * DEG2RAD, rootChord: 0.145, maxChord: 0.192 },
+  hind: { halfSpan: 0.74, zMount: -0.095, baseDihedral: 2.0 * DEG2RAD, rootChord: 0.215, maxChord: 0.218 },
+};
+const TANDEM_GAP = AERO.fore.zMount - AERO.hind.zMount; // 0.24 m
+
+// 蜻蜓翼平面弦长 c(s) 与前缘坐标 zLE(s), isHind=true 具备真实后翼宽大臀叶 (Anal Lobe)
+function getDragonflyChord(s, isHind) {
+  const tipTaper = Math.pow(Math.max(0.002, 1 - Math.pow(s, 3.6)), 0.44);
+  if (!isHind) {
+    // 前翼：根部收窄、中段优雅外扩、翼尖圆润细长
+    const belly = 0.145 + 0.058 * Math.sin(Math.PI * Math.pow(s, 0.78));
+    return Math.max(0.048, belly * tipTaper);
+  } else {
+    // 后翼：根部宽阔圆弧臀叶，面积略大于前翼
+    const analLobe = 0.072 * Math.exp(-Math.pow((s - 0.16) / 0.28, 2));
+    const base = 0.148 + 0.045 * Math.sin(Math.PI * Math.pow(s, 0.85)) + analLobe;
+    return Math.max(0.050, base * tipTaper);
+  }
+}
+function getDragonflyLE(s, isHind) {
+  // 前缘在约 52% 展长处呈现蜻蜓特征“翅结 (Nodus)”微折后掠
+  const nodus = s > 0.52 ? -0.032 * (s - 0.52) : 0.015 * Math.sin(Math.PI * (s / 0.52));
+  const sweep = isHind ? -0.055 * Math.pow(s, 1.8) : -0.025 * Math.pow(s, 2.0);
+  return 0.045 + nodus + sweep;
+}
+
+// 预计算四翼总参考面积与平均弦长
+let WING_AREA = 0, WING_MAC = 0;
+{
+  const N = 80; let sumA = 0, sumC2 = 0;
+  for (const isH of [false, true]) {
+    const R = isH ? AERO.hind.halfSpan : AERO.fore.halfSpan, dr = R / N;
+    for (let i = 0; i < N; i++) {
+      const c = getDragonflyChord((i + 0.5) / N, isH);
+      sumA += 2 * c * dr; sumC2 += 2 * c * c * dr;
+    }
+  }
+  WING_AREA = sumA; WING_MAC = sumC2 / sumA;
+}
+const ASPECT_RATIO = (2 * AERO.fore.halfSpan) ** 2 / (WING_AREA * 0.5);
+const FINITE_SLOPE = ASPECT_RATIO / (ASPECT_RATIO + 2.0);
+
+const FLIGHT_MODES = {
+  CRUISE: {
+    code: 'CRUISE', dPhi: 90, airspeed: 6.4, freq: 2.60, amp: 29, torsion: 18.5, tilt: 12,
+    pitch: 4.0, roll: 0, abdPitch: 0, autoBank: false,
+    desc: '[CRUISE] 仿蜻蜓自然巡航相移 (后翼超前90°)。后翼避开前翼强下洗并捕获涡流增升，兼顾高效率与机身平稳性。'
+  },
+  COUNTER: {
+    code: 'COUNTER', dPhi: 180, airspeed: 5.8, freq: 2.85, amp: 31, torsion: 20.0, tilt: 14,
+    pitch: 4.5, roll: 0, abdPitch: 2, autoBank: false,
+    desc: '[COUNTER] 前后翼180°反相扑动。观察右侧示波器：前翼(青)与后翼(绿)升力峰谷精确互补，合升力脉动大幅平抑！'
+  },
+  POWER: {
+    code: 'POWER', dPhi: 0, airspeed: 4.8, freq: 3.15, amp: 39, torsion: 25.0, tilt: 16,
+    pitch: 9.0, roll: 0, abdPitch: -8, autoBank: false,
+    desc: '[POWER] 四翼0°同相爆发爬升。四翼同步下拍叠加出最大瞬时升力与推力脉冲，用于紧急起飞与大爬升率机动。'
+  },
+  HOVER: {
+    code: 'HOVER', dPhi: 180, airspeed: 0.5, freq: 4.60, amp: 42, torsion: 35.0, tilt: 40,
+    pitch: 16.0, roll: 0, abdPitch: -12, autoBank: false,
+    desc: '[HOVER] 蜻蜓标志性倾斜扑面定悬 (γ=40°)。下拍前下方高速扫掠，即使接近零风速亦能借助高相对风速与LEV悬停！'
+  },
+  GLIDE: {
+    code: 'GLIDE', dPhi: 90, airspeed: 8.6, freq: 0.0, amp: 0, torsion: 0.0, tilt: 0,
+    pitch: 5.0, roll: 0, abdPitch: 3, autoBank: false,
+    desc: '[GLIDE] 四翼零功耗滑翔 (f=0Hz)。蜻蜓跨海迁徙的节能模态，四翼锁止为高效串列双翼布局，升阻比 L/D 最高。'
+  },
+  BANK: {
+    code: 'BANK', dPhi: 90, airspeed: 6.8, freq: 2.70, amp: 31, torsion: 19.5, tilt: 12,
+    pitch: 5.0, roll: 0, abdPitch: 0, autoBank: true,
+    desc: '[BANK] 敏捷差动盘旋机动。左右翼独立差动扭转产生滚转力矩，7节仿生尾腹同步向弯道内侧弯曲协助偏航配平。'
+  }
+};
+
+/* 3. 全局仿真状态 */
+const state = {
+  running: true, slowMo: false, showVectors: true, showVortex: true, showCpMap: false,
+  mode: 'CRUISE', phase: 0.0, simTime: 0.0, bankPhase: 0.0, scrollZ: 0.0,
+
+  // 控制台输入参数
+  dPhiDeg: 90, airspeed: 6.4, freq: 2.60, ampDeg: 29, torsionDeg: 18.5, tiltDeg: 12,
+  pitchDeg: 4.0, rollDeg: 0.0, abdPitchDeg: 0.0,
+
+  // 实时解算结果
+  instLift: 4.7, instLiftFore: 2.3, instLiftHind: 2.4,
+  instThrust: 0.3, instDragBody: 0.2, instNetThrust: 0.1, instPower: 7.5,
+  avgLift: 4.7, avgLiftFore: 2.3, avgLiftHind: 2.4, avgThrust: 0.3, avgNetThrust: 0.1, avgPower: 7.5,
+  strouhal: 0.31, reynolds: 0.72e5, maxEffAoADeg: 11.5, stallRatio: 0.0, wakeDeltaAoADeg: -1.8, wakeDelayMs: 38,
+
+  // 机身动态响应 (带安全限幅，失速抖振与下沉绝不消失!)
+  heaveY: 0.0, heaveVel: 0.0, stallSink: 0.0, buffetP: 0.0, buffetR: 0.0,
+
+  // 40叶素数据 + 前翼下洗延时缓冲 + 时域示波历史
+  stripData: [],
+  wakeRing: Array.from({ length: 64 }, () => ({ t: -1, wL: new Float32Array(10), wR: new Float32Array(10) })),
+  wakeHead: 0,
+  histTotal: new Float32Array(180),
+  histFore: new Float32Array(180),
+  histHind: new Float32Array(180),
+  histThrust: new Float32Array(180),
+  histPtr: 0,
+};
+state.histTotal.fill(AERO.weight);
+state.histFore.fill(AERO.weight * 0.48);
+state.histHind.fill(AERO.weight * 0.52);
+
+/* 4. 蜻蜓四翼运动学 (含前后翼相移 ΔΦ + 倾斜扑动平面 γ + 90°相位差主动扭转) */
+function evalDragonflyKin(isHind, side, phaseBase, diffRollBias = 0) {
+  // 真实蜻蜓巡航时后翼超前于前翼 ΔΦ (phaseHind = phaseFore + ΔΦ/360)
+  const phase = isHind ? (phaseBase + state.dPhiDeg / 360.0) : phaseBase;
+  const psi = ((phase % 1) + 1) % 1 * Math.PI * 2;
+  const active = state.freq >= 0.02;
+  const ampRad = active ? state.ampDeg * DEG2RAD : 0;
+  const torRad = active ? state.torsionDeg * DEG2RAD : 0;
+  const tiltRad = active ? state.tiltDeg * DEG2RAD : 0;
+  const baseDih = isHind ? AERO.hind.baseDihedral : AERO.fore.baseDihedral;
+
+  const wavePos = Math.cos(psi);     // +1(上止点) -> -1(下止点)
+  const waveVel = -Math.sin(psi);    // 下拍 < 0, 上拍 > 0
+
+  // 协调盘旋时施加左右差动上反与差动扭转
+  const diffDih = side * diffRollBias * 4.5 * DEG2RAD;
+  const diffTw = side * diffRollBias * 3.8 * DEG2RAD;
+
+  const beta = baseDih + diffDih + ampRad * wavePos;
+  // 下拍 waveVel < 0 -> 前缘低头扭转 (负值); 上拍 waveVel > 0 -> 顺桨抬头 (正值)
+  const twistTip = torRad * waveVel + diffTw;
+
+  return { beta, twistTip, tiltRad, psi, waveVel, isHind };
+}
+
+function evalWingStation(isHind, side, s, kin) {
+  const spec = isHind ? AERO.hind : AERO.fore;
+  const r = s * spec.halfSpan;
+  const cosB = Math.cos(kin.beta), sinB = Math.sin(kin.beta);
+  const cosG = Math.cos(kin.tiltRad), sinG = Math.sin(kin.tiltRad);
+
+  // 倾斜扑动平面 γ：上止点(sinB>0)向后上方(-Z,+Y)，下止点(sinB<0)向前下方(+Z,-Y)
+  const px = side * (AERO.rootX + r * cosB);
+  const py = 0.036 + r * sinB * cosG;
+  const zStroke = -r * sinB * sinG;
+  const pz = spec.zMount + zStroke;
+
+  // 展向柔顺扭转分布 + 翼根微正安装角 (+2.2°)
+  const twistLocal = (2.2 * DEG2RAD) * (1 - 0.5 * s) + kin.twistTip * (0.18 + 0.82 * Math.pow(s, 1.05));
+  return { px, py, pz, zStroke, dihedral: kin.beta, twistLocal };
+}
+
+/* 5. 40片叶素非线性失速/LEV + 前后翼延时下洗耦合求解器 */
+function airfoilPolar(alphaRad) {
+  const aEff = alphaRad - AERO.alphaZeroLift;
+  const clAtt = 2 * Math.PI * FINITE_SLOPE * Math.sin(aEff);
+  const cdAtt = 0.020 + (clAtt * clAtt) / (Math.PI * ASPECT_RATIO * 0.84);
+  // 昆虫/蜻蜓高迎角前缘涡(LEV)与失速分离模型 (支持悬停大迎角及完整 ±180° 区间)
+  const clPost = 1.78 * Math.sin(2 * alphaRad);
+  const cdPost = 0.045 + 1.92 * Math.sin(alphaRad) * Math.sin(alphaRad);
+
+  const stallAng = 16.5 * DEG2RAD;
+  const wStall = 1 / (1 + Math.exp(-(Math.abs(alphaRad) - stallAng) / (3.2 * DEG2RAD)));
+  return {
+    CL: (1 - wStall) * clAtt + wStall * clPost,
+    CD: (1 - wStall) * cdAtt + wStall * cdPost,
+    // 仅在巡航/高速迎角失控且缺乏有效前向速度时标记失速报警；悬停靠高LEV正常工作
+    stalled: Math.abs(alphaRad) > 17.5 * DEG2RAD && state.airspeed > 2.2
+  };
+}
+
+function sampleDelayedForeDownwash(targetTime) {
+  let best = state.wakeRing[0], bestDiff = Infinity;
+  for (let i = 0; i < state.wakeRing.length; i++) {
+    const slot = state.wakeRing[i];
+    if (slot.t < 0) continue;
+    const d = Math.abs(slot.t - targetTime);
+    if (d < bestDiff) { bestDiff = d; best = slot; }
+  }
+  return best;
+}
+
+function solveAerodynamics(dt, bodyPitchRad, diffRollBias) {
+  const U = Math.max(0.25, state.airspeed);
+  const qInf = 0.5 * AERO.rho * U * U;
+  const epsT = 1e-4, dPhaseEps = state.freq * epsT;
+
+  // 计算前翼→后翼尾涡对流延迟 τ = ΔZ / U
+  const tauConv = TANDEM_GAP / Math.max(1.2, U);
+  state.wakeDelayMs = Math.round(tauConv * 1000);
+  const delayedWake = sampleDelayedForeDownwash(state.simTime - tauConv);
+
+  const newWakeSlot = state.wakeRing[state.wakeHead];
+  newWakeSlot.t = state.simTime;
+
+  let liftFore = 0, liftHind = 0, totalThrust = 0, totalPower = 0;
+  let maxAbsAoA = 0, stalledCount = 0, wakeAoASum = 0, wakeAoACnt = 0;
+  state.stripData.length = 0;
+
+  // 先解算前翼 (isHind=false) 记录下洗，再解算后翼 (isHind=true) 叠加前翼延时下洗
+  for (const isHind of [false, true]) {
+    const spec = isHind ? AERO.hind : AERO.fore;
+    const dr = spec.halfSpan / AERO.nStrips;
+
+    for (const side of [-1, 1]) {
+      const kin = evalDragonflyKin(isHind, side, state.phase, diffRollBias);
+      const kinP = evalDragonflyKin(isHind, side, state.phase + dPhaseEps, diffRollBias);
+      const kinM = evalDragonflyKin(isHind, side, state.phase - dPhaseEps, diffRollBias);
+
+      for (let j = 0; j < AERO.nStrips; j++) {
+        const s = (j + 0.5) / AERO.nStrips;
+        const chord = getDragonflyChord(s, isHind);
+        const zLE = getDragonflyLE(s, isHind);
+        const zQC = zLE - 0.25 * chord;
+        const dArea = chord * dr;
+
+        const st = evalWingStation(isHind, side, s, kin);
+        const stP = evalWingStation(isHind, side, s, kinP);
+        const stM = evalWingStation(isHind, side, s, kinM);
+
+        // 严格中心差分获取微元3D扑动速度 (包含倾斜扑动平面引起的 vy 和 vz!)
+        const vyWing = safeNum((stP.py - stM.py) / (2 * epsT), 0);
+        const vzWing = safeNum((stP.pz - stM.pz) / (2 * epsT), 0);
+        const vyTotal = vyWing + state.heaveVel;
+
+        // 前翼对后翼的延时下洗诱导速度 w_wake (>0 向下吹)
+        let wWake = 0;
+        if (isHind && delayedWake.t >= 0) {
+          const rawW = side > 0 ? delayedWake.wL[j] : delayedWake.wR[j];
+          wWake = THREE.MathUtils.clamp(safeNum(rawW, 0) * 0.42, -2.5, 2.5);
+        }
+
+        // 相对来流合成速度：U_in = U∞ + vzWing (前扫增加迎面风速!), W_up = -vyTotal - wWake
+        const Uin = U + vzWing;
+        const Wup = -vyTotal - wWake;
+        const Vrel = Math.max(0.05, Math.hypot(Uin, Wup));
+        const phiInflow = Math.atan2(Wup, Uin);
+        const phiNoWake = Math.atan2(-vyTotal, Uin);
+        if (isHind) { wakeAoASum += (phiInflow - phiNoWake) * RAD2DEG; wakeAoACnt++; }
+
+        const thetaWorld = bodyPitchRad + st.twistLocal;
+        let alphaEff = thetaWorld + phiInflow;
+        alphaEff = Math.atan2(Math.sin(alphaEff), Math.cos(alphaEff));
+
+        const tipLoss = Math.pow(Math.max(0.08, 1 - Math.pow(s, 6.2)), 0.45);
+        const polar = airfoilPolar(alphaEff);
+        const qLoc = 0.5 * AERO.rho * Vrel * Vrel;
+        const dL = safeNum(qLoc * dArea * polar.CL * tipLoss, 0);
+        const dD = safeNum(qLoc * dArea * polar.CD, 0);
+
+        // 严格矢量投影 (已修正: 阻力沿相对风方向, 下拍时 dD*sin(phi) 向上支撑升力!)
+        const cosDih = Math.max(0.25, Math.cos(st.dihedral));
+        const dFy = safeNum((dL * Math.cos(phiInflow) + dD * Math.sin(phiInflow)) * cosDih, 0);
+        const dFz = safeNum(dL * Math.sin(phiInflow) - dD * Math.cos(phiInflow), 0);
+        const dP = Math.max(0, -(dFy * vyWing + dFz * vzWing));
+
+        if (!isHind) {
+          liftFore += dFy;
+          // 动量理论估算前翼局部下洗速度写入延时环缓冲
+          const wInd = THREE.MathUtils.clamp(dFy / (2 * AERO.rho * Math.max(0.005, dArea) * Math.max(2.0, Vrel)), -3.0, 3.0);
+          if (side > 0) newWakeSlot.wL[j] = wInd; else newWakeSlot.wR[j] = wInd;
+        } else {
+          liftHind += dFy;
+        }
+
+        totalThrust += dFz;
+        totalPower += dP;
+        const absAoA = Math.abs(alphaEff * RAD2DEG);
+        if (absAoA > maxAbsAoA) maxAbsAoA = absAoA;
+        if (polar.stalled) stalledCount++;
+
+        state.stripData.push({
+          isHind, side, j, s,
+          x: st.px, y: st.py, z: st.pz + zQC,
+          alphaDeg: alphaEff * RAD2DEG, dFy, dFz, stalled: polar.stalled
+        });
+      }
+    }
+  }
+  state.wakeHead = (state.wakeHead + 1) % state.wakeRing.length;
+
+  // 机身与尾腹寄生阻力 + 尾腹微弱配平升力
+  const bodyDrag = qInf * AERO.bodyCdA;
+  const totalLift = safeNum(liftFore + liftHind, AERO.weight);
+  const netThrust = safeNum(totalThrust - bodyDrag, 0);
+
+  state.instLift = totalLift;
+  state.instLiftFore = safeNum(liftFore, 0);
+  state.instLiftHind = safeNum(liftHind, 0);
+  state.instThrust = safeNum(totalThrust, 0);
+  state.instDragBody = bodyDrag;
+  state.instNetThrust = netThrust;
+  state.instPower = safeNum(totalPower, 0);
+  state.maxEffAoADeg = safeNum(maxAbsAoA, 0);
+  state.stallRatio = stalledCount / (4 * AERO.nStrips);
+  state.wakeDeltaAoADeg = wakeAoACnt > 0 ? wakeAoASum / wakeAoACnt : 0;
+
+  const avgK = dt > 0 ? 1 - Math.exp(-2.4 * dt) : 0.08;
+  state.avgLift = safeNum(state.avgLift + (totalLift - state.avgLift) * avgK, AERO.weight);
+  state.avgLiftFore = safeNum(state.avgLiftFore + (liftFore - state.avgLiftFore) * avgK, AERO.weight * 0.5);
+  state.avgLiftHind = safeNum(state.avgLiftHind + (liftHind - state.avgLiftHind) * avgK, AERO.weight * 0.5);
+  state.avgThrust = safeNum(state.avgThrust + (totalThrust - state.avgThrust) * avgK, 0);
+  state.avgNetThrust = safeNum(state.avgNetThrust + (netThrust - state.avgNetThrust) * avgK, 0);
+  state.avgPower = safeNum(state.avgPower + (totalPower - state.avgPower) * avgK, 0);
+
+  const tipStroke = 2 * AERO.fore.halfSpan * Math.sin(state.ampDeg * DEG2RAD);
+  state.strouhal = state.freq < 0.02 ? 0 : (state.freq * tipStroke) / Math.max(0.5, U);
+  state.reynolds = (AERO.rho * U * WING_MAC) / AERO.mu;
+
+  // 安全的机身弹性浮沉 + 失速下沉与分离抖振物理 (严禁越界消失!)
+  if (dt > 0) {
+    const accelY = THREE.MathUtils.clamp((totalLift - state.avgLift) / AERO.mass, -18, 18);
+    state.heaveVel = THREE.MathUtils.clamp(state.heaveVel + (accelY - 26.0 * state.heaveY - 7.5 * state.heaveVel) * dt, -1.8, 1.8);
+    state.heaveY = THREE.MathUtils.clamp(safeNum(state.heaveY + state.heaveVel * dt, 0), -0.075, 0.075);
+
+    // 失速或严重升力不足时在风洞试验段内平稳下沉，并产生高频气动抖振
+    const liftDeficit = Math.max(0, (AERO.weight - state.avgLift) / AERO.weight);
+    const targetSink = -(state.stallRatio * 0.14 + liftDeficit * 0.10);
+    state.stallSink = THREE.MathUtils.clamp(state.stallSink + (targetSink - state.stallSink) * (1 - Math.exp(-3.5 * dt)), -0.19, 0.02);
+
+    const bIntensity = state.stallRatio > 0.18 ? (state.stallRatio - 0.15) * 1.3 : 0;
+    const t = state.simTime;
+    state.buffetP = bIntensity * (Math.sin(t * 47) * 0.028 + Math.cos(t * 73) * 0.018);
+    state.buffetR = bIntensity * (Math.sin(t * 59) * 0.045 + Math.cos(t * 89) * 0.025);
+  }
+}
+
+/* 6. 程序化高清纹理：蜻蜓仿生翅脉纹理 + 复眼六边形微晶纹理 + Studio 环境贴图 */
+function createStudioEnvMap(renderer) {
+  const pmrem = new THREE.PMREMGenerator(renderer), envScene = new THREE.Scene();
+  envScene.background = new THREE.Color(0x0e141c);
+  const addP = (w, h, col, pos, rot) => {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ color: col, side: THREE.DoubleSide }));
+    m.position.set(...pos); m.rotation.set(...rot); envScene.add(m);
+  };
+  addP(14, 14, 0xdff0ff, [0, 10, 0], [Math.PI / 2, 0, 0]);
+  addP(12, 5, 0x4ad1c8, [10, 4, 2], [0, -Math.PI / 2, 0]);
+  addP(12, 4, 0xf29f4b, [-10, 3, -2], [0, Math.PI / 2, 0]);
+  addP(10, 3, 0x627c99, [0, 3, 11], [0, Math.PI, 0]);
+  const rt = pmrem.fromScene(envScene, 0.04); pmrem.dispose(); return rt.texture;
+}
+
+function createDragonflyVenationTexture() {
+  const w = 512, h = 256;
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const ctx = c.getContext('2d');
+
+  // 半透明虹彩翼膜渐变基底 (u: 0根->1尖, v: 0前缘->1后缘)
+  const bg = ctx.createLinearGradient(0, 0, w, h);
+  bg.addColorStop(0.0, 'rgba(215, 245, 248, 0.72)');
+  bg.addColorStop(0.5, 'rgba(195, 232, 245, 0.56)');
+  bg.addColorStop(1.0, 'rgba(175, 218, 242, 0.68)');
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, w, h);
+
+  // 细密仿生网状交叉脉 (Reticulum)
+  ctx.strokeStyle = 'rgba(24, 38, 48, 0.34)'; ctx.lineWidth = 1.0;
+  for (let x = 10; x < w; x += 14) {
+    ctx.beginPath(); ctx.moveTo(x, 4);
+    ctx.quadraticCurveTo(x - 8, h * 0.5, x - 20, h - 4); ctx.stroke();
+  }
+  for (let y = 16; y < h; y += 22) {
+    ctx.beginPath(); ctx.moveTo(0, y);
+    ctx.bezierCurveTo(w * 0.35, y - 6, w * 0.7, y + 8, w, y * 0.85); ctx.stroke();
+  }
+
+  // 主纵脉 (碳纤加强纵筋: Costal / Subcostal / Radial / Median)
+  ctx.strokeStyle = 'rgba(18, 24, 30, 0.88)';
+  const drawMainVein = (lw, y0, yMid, y1) => {
+    ctx.lineWidth = lw; ctx.beginPath();
+    ctx.moveTo(0, y0); ctx.quadraticCurveTo(w * 0.52, yMid, w, y1); ctx.stroke();
+  };
+  drawMainVein(6.5, 4, 4, 8);
+  drawMainVein(3.2, 22, 26, 36);
+  drawMainVein(2.6, 52, 68, 92);
+  drawMainVein(2.2, 95, 130, 175);
+  drawMainVein(1.8, 150, 195, 238);
+
+  // 翅结 (Nodus) 强化结构点 (约52%展长前缘)
+  ctx.fillStyle = 'rgba(225, 110, 28, 0.85)';
+  ctx.fillRect(w * 0.50, 0, 12, 18);
+
+  // 真实蜻蜓“翅痣 (Pterostigma)”——外端前缘抗颤振惯性配重块!
+  ctx.fillStyle = 'rgba(22, 26, 32, 0.94)';
+  ctx.fillRect(w * 0.77, 2, w * 0.125, 26);
+  ctx.strokeStyle = '#ff9d1c'; ctx.lineWidth = 2.5;
+  ctx.strokeRect(w * 0.77, 2, w * 0.125, 26);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.anisotropy = 4;
+  return tex;
+}
+
+function createCompoundEyeTexture() {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#092a30'; ctx.fillRect(0, 0, 128, 128);
+  ctx.strokeStyle = 'rgba(56, 235, 210, 0.42)'; ctx.lineWidth = 1;
+  const r = 6, dx = r * 1.5, dy = r * Math.sqrt(3);
+  for (let row = -1; row < 16; row++) {
+    for (let col = -1; col < 16; col++) {
+      const cx = col * dx, cy = row * dy + (col % 2 ? dy * 0.5 : 0);
+      ctx.beginPath();
+      for (let k = 0; k < 6; k++) {
+        const a = (k * Math.PI) / 3;
+        const px = cx + r * 0.9 * Math.cos(a), py = cy + r * 0.9 * Math.sin(a);
+        if (k === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.closePath(); ctx.stroke();
+    }
+  }
+  const tex = new THREE.CanvasTexture(c); tex.wrapS = tex.wrapT = THREE.RepeatWrapping; tex.repeat.set(3, 3);
+  return tex;
+}
+
+/* 7. 3D 工业仿生四翼蜻蜓建模 (复眼头 / 双曲柄胸甲 / 4片翅脉翼 / 7节尾腹 / 收起起落架) */
+function buildDragonfly(scene) {
+  const mk = (p, geo, m, pos = [0,0,0], cast = false, rot = null) => {
+    const mesh = new THREE.Mesh(geo, m); mesh.position.set(...pos);
+    if (rot) mesh.rotation.set(...rot);
+    if (cast) { mesh.castShadow = true; mesh.receiveShadow = true; }
+    p.add(mesh); return mesh;
+  };
+
+  const mat = {
+    titanium: new THREE.MeshStandardMaterial({ color: 0x2d353f, metalness: 0.80, roughness: 0.28 }),
+    carbon: new THREE.MeshStandardMaterial({ color: 0x161a20, metalness: 0.45, roughness: 0.46 }),
+    alloy: new THREE.MeshStandardMaterial({ color: 0x9aa6b4, metalness: 0.90, roughness: 0.20 }),
+    chrome: new THREE.MeshStandardMaterial({ color: 0xe6edf4, metalness: 0.96, roughness: 0.12 }),
+    amberMetal: new THREE.MeshStandardMaterial({ color: 0xe06d1a, metalness: 0.42, roughness: 0.30 }),
+    copper: new THREE.MeshStandardMaterial({ color: 0xb86b35, metalness: 0.82, roughness: 0.26 }),
+    // 安全可靠的仿生复眼材质 (无 transmission 离屏通道，杜绝 GPU 闪烁/消失!)
+    eye: new THREE.MeshPhysicalMaterial({
+      color: 0x0c4a52, map: createCompoundEyeTexture(), metalness: 0.65, roughness: 0.12,
+      clearcoat: 1.0, clearcoatRoughness: 0.06, emissive: 0x06262b, emissiveIntensity: 0.65
+    }),
+    ledCyan: new THREE.MeshStandardMaterial({ color: 0x38c9e8, emissive: 0x38c9e8, emissiveIntensity: 2.2 }),
+    ledGreen: new THREE.MeshStandardMaterial({ color: 0x2fe68b, emissive: 0x2fe68b, emissiveIntensity: 2.0 }),
+    ledRed: new THREE.MeshStandardMaterial({ color: 0xff3b30, emissive: 0xff3b30, emissiveIntensity: 2.2 }),
+    ledAmber: new THREE.MeshStandardMaterial({ color: 0xff9d1c, emissive: 0xff9d1c, emissiveIntensity: 2.0 }),
+  };
+
+  // 四翼共用高精度翅脉透明膜材质 (vertexColors 用于 CP MAP 失速/压差着色)
+  const wingMat = new THREE.MeshPhysicalMaterial({
+    color: 0xffffff, map: createDragonflyVenationTexture(), vertexColors: true,
+    roughness: 0.24, metalness: 0.12, clearcoat: 0.65, clearcoatRoughness: 0.18,
+    side: THREE.DoubleSide, transparent: true, opacity: 0.82, depthWrite: false
+  });
+
+  const craftRoot = new THREE.Group();
+  craftRoot.position.y = 0.94;
+  scene.add(craftRoot);
+
+  // --- 1) 强壮流线胸腔 (Thorax: 碳纤骨架 + 钛合金装甲侧板 + 散热格栅) ---
+  const thoraxPts = [
+    new THREE.Vector2(0.015,  0.30),
+    new THREE.Vector2(0.056,  0.23),
+    new THREE.Vector2(0.072,  0.12),
+    new THREE.Vector2(0.070, -0.02),
+    new THREE.Vector2(0.056, -0.16),
+    new THREE.Vector2(0.032, -0.25),
+  ];
+  const thoraxGeo = new THREE.LatheGeometry(thoraxPts, 16);
+  thoraxGeo.rotateX(Math.PI / 2);
+  thoraxGeo.scale(0.86, 1.04, 1.0);
+  mk(craftRoot, thoraxGeo, mat.titanium, [0, 0.0, 0], true);
+
+  // 胸腔侧翼CNC装甲条与铜色散热片
+  for (const sx of [-1, 1]) {
+    mk(craftRoot, new THREE.BoxGeometry(0.016, 0.038, 0.30), mat.amberMetal, [sx * 0.060, -0.012, 0.03], true);
+    mk(craftRoot, new THREE.BoxGeometry(0.012, 0.016, 0.22), mat.alloy, [sx * 0.064, 0.025, 0.02]);
+  }
+  // 底部碳纤维电池龙骨舱
+  mk(craftRoot, new THREE.BoxGeometry(0.055, 0.042, 0.34), mat.carbon, [0, -0.058, 0.03], true);
+
+  // --- 2) 仿生复眼光学传感头 (Head at +Z = 0.34) ---
+  const headGrp = new THREE.Group(); headGrp.position.set(0, 0.015, 0.335); craftRoot.add(headGrp);
+  mk(headGrp, new THREE.CylinderGeometry(0.026, 0.032, 0.06, 12), mat.alloy, [0, -0.008, -0.035], false, [Math.PI / 2, 0, 0]);
+  mk(headGrp, new THREE.BoxGeometry(0.078, 0.068, 0.088), mat.titanium, [0, 0, 0], true);
+  mk(headGrp, new THREE.BoxGeometry(0.046, 0.016, 0.095), mat.amberMetal, [0, 0.036, -0.005]);
+  // 标志性一对大型仿生复眼球罩 + 内部青色激光测距光环
+  for (const sx of [-1, 1]) {
+    const eyeMesh = mk(headGrp, new THREE.SphereGeometry(0.046, 20, 16), mat.eye, [sx * 0.038, 0.004, 0.012], true);
+    eyeMesh.scale.set(0.88, 1.05, 1.08);
+    mk(headGrp, new THREE.TorusGeometry(0.024, 0.0035, 8, 18), mat.ledCyan, [sx * 0.044, 0.004, 0.048], false, [0, sx * 0.42, 0]);
+  }
+  // 前端微空速管 (Pitot) + 下颚微雷达
+  mk(headGrp, new THREE.CylinderGeometry(0.0028, 0.0045, 0.095, 8), mat.chrome, [0, -0.018, 0.085], false, [Math.PI / 2, 0, 0]);
+  mk(headGrp, new THREE.SphereGeometry(0.012, 10, 10), mat.ledCyan, [0, -0.025, 0.042]);
+
+  // --- 3) 胸下收起的 6 条仿生折叠起落架 (极具蜻蜓轮廓辨识度!) ---
+  const legGeoA = new THREE.CylinderGeometry(0.0035, 0.003, 0.09, 6);
+  const legGeoB = new THREE.CylinderGeometry(0.003, 0.002, 0.11, 6);
+  for (const sx of [-1, 1]) {
+    for (let li = 0; li < 3; li++) {
+      const zOff = 0.16 - li * 0.085;
+      mk(craftRoot, legGeoA, mat.carbon, [sx * 0.042, -0.088, zOff], false, [0.45, 0, sx * -0.45]);
+      mk(craftRoot, legGeoB, mat.alloy, [sx * 0.056, -0.115, zOff + 0.048], false, [-1.15, 0, sx * -0.15]);
+    }
+  }
+
+  // --- 4) 胸腔背部双组独立曲柄摇杆驱动舱 (前翼驱动 + 后翼驱动，实时展现相位差 ΔΦ!) ---
+  mk(craftRoot, new THREE.BoxGeometry(0.105, 0.026, 0.34), mat.carbon, [0, 0.068, 0.025], true);
+  const crankFore = new THREE.Group(); crankFore.position.set(0, 0.072, AERO.fore.zMount); craftRoot.add(crankFore);
+  mk(crankFore, new THREE.CylinderGeometry(0.026, 0.026, 0.014, 16), mat.alloy, [0,0,0], false, [Math.PI / 2, 0, 0]);
+  mk(crankFore, new THREE.CylinderGeometry(0.006, 0.006, 0.022, 8), mat.ledCyan, [0, 0.018, 0], false, [Math.PI / 2, 0, 0]);
+
+  const crankHind = new THREE.Group(); crankHind.position.set(0, 0.072, AERO.hind.zMount); craftRoot.add(crankHind);
+  mk(crankHind, new THREE.CylinderGeometry(0.026, 0.026, 0.014, 16), mat.alloy, [0,0,0], false, [Math.PI / 2, 0, 0]);
+  mk(crankHind, new THREE.CylinderGeometry(0.006, 0.006, 0.022, 8), mat.ledAmber, [0, 0.018, 0], false, [Math.PI / 2, 0, 0]);
+
+  const rodGeo = new THREE.CylinderGeometry(0.0032, 0.0032, 1.0, 6);
+  const pushrods = { FL: mk(craftRoot, rodGeo, mat.chrome), FR: mk(craftRoot, rodGeo, mat.chrome), HL: mk(craftRoot, rodGeo, mat.chrome), HR: mk(craftRoot, rodGeo, mat.chrome) };
+
+  // --- 5) 7 节碳纤维铰接仿生蜻蜓尾腹 (可随配平与盘旋柔和弯曲!) ---
+  const abdSegments = [];
+  let parentNode = craftRoot;
+  const segCount = 7;
+  for (let i = 0; i < segCount; i++) {
+    const segLen = i === 0 ? 0.095 : 0.102;
+    const r0 = 0.028 * Math.pow(0.87, i), r1 = 0.028 * Math.pow(0.87, i + 1);
+    const piv = new THREE.Group();
+    piv.position.set(0, i === 0 ? 0.004 : 0, i === 0 ? -0.24 : -0.102);
+    parentNode.add(piv);
+
+    // 碳纤维尾节筒 + 钛合金连接环 + 背部安全琥珀航标纹
+    const cylGeo = new THREE.CylinderGeometry(r1, r0, segLen, 10);
+    cylGeo.rotateX(Math.PI / 2); cylGeo.translate(0, 0, -segLen * 0.5);
+    mk(piv, cylGeo, i % 2 === 0 ? mat.titanium : mat.carbon, [0, 0, 0], true);
+
+    const ringGeo = new THREE.TorusGeometry(r0 * 1.03, 0.0032, 6, 12);
+    mk(piv, ringGeo, i === 2 || i === 5 ? mat.amberMetal : mat.alloy, [0, 0, -0.004]);
+    if (i < segCount - 1) {
+      mk(piv, new THREE.BoxGeometry(r0 * 0.42, 0.004, segLen * 0.52), mat.amberMetal, [0, r0 * 0.96, -segLen * 0.5]);
+    }
+    // 末端双尾须稳定微翼 (Cerci) + 红色频闪尾灯
+    if (i === segCount - 1) {
+      for (const sx of [-1, 1]) {
+        const fin = mk(piv, new THREE.BoxGeometry(0.012, 0.003, 0.095), mat.amberMetal, [sx * 0.018, 0.002, -segLen - 0.038], true, [0, sx * -0.22, sx * 0.15]);
+      }
+      mk(piv, new THREE.SphereGeometry(0.009, 8, 8), mat.ledRed, [0, 0.005, -segLen - 0.005]);
+    }
+    abdSegments.push(piv);
+    parentNode = piv;
+  }
+
+  // --- 6) 四片高清翅脉柔性蜻蜓翼 (FL, FR, HL, HR) ---
+  const NS = 14, NC = 5;
+  const wings = [];
+  const sparGeo = new THREE.CylinderGeometry(0.0062, 0.0028, 1.0, 8);
+  const subSparGeo = new THREE.CylinderGeometry(0.0034, 0.0018, 1.0, 6);
+
+  const wingConfigs = [
+    { key: 'FR', isHind: false, side: -1 },
+    { key: 'FL', isHind: false, side:  1 },
+    { key: 'HR', isHind: true,  side: -1 },
+    { key: 'HL', isHind: true,  side:  1 },
+  ];
+  for (const cfg of wingConfigs) {
+    const vCnt = (NS + 1) * (NC + 1);
+    const pos = new Float32Array(vCnt * 3), col = new Float32Array(vCnt * 3), uvs = new Float32Array(vCnt * 2), idx = [];
+    for (let i = 0; i <= NS; i++) for (let j = 0; j <= NC; j++) {
+      const k = i * (NC + 1) + j;
+      uvs[k * 2] = i / NS; uvs[k * 2 + 1] = j / NC;
+      col[k * 3] = 0.90; col[k * 3 + 1] = 0.96; col[k * 3 + 2] = 1.0;
+    }
+    for (let i = 0; i < NS; i++) for (let j = 0; j < NC; j++) {
+      const a = i * (NC + 1) + j, b = (i + 1) * (NC + 1) + j, c = (i + 1) * (NC + 1) + j + 1, d = i * (NC + 1) + j + 1;
+      idx.push(a, b, d, b, c, d);
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    geo.setIndex(idx);
+    const mesh = new THREE.Mesh(geo, wingMat);
+    mesh.castShadow = true;
+    craftRoot.add(mesh);
+
+    const spec = cfg.isHind ? AERO.hind : AERO.fore;
+    const leadSpar = mk(craftRoot, sparGeo, mat.carbon, [0, 0, 0], true);
+    const midSpar = mk(craftRoot, subSparGeo, mat.titanium);
+    const rootActuator = mk(craftRoot, new THREE.CylinderGeometry(0.013, 0.013, 0.036, 12), cfg.isHind ? mat.amberMetal : mat.alloy, [cfg.side * AERO.rootX, 0.036, spec.zMount], true, [Math.PI / 2, 0, 0]);
+
+    wings.push({ ...cfg, geo, mesh, leadSpar, midSpar, rootActuator, tipWorld: new THREE.Vector3() });
+  }
+
+  // --- 7) 40组 3D 展向气动力矢量 (隔站显示20组更整洁高辨识度，每翼5组!) ---
+  const vectorGroup = new THREE.Group(); scene.add(vectorGroup);
+  const liftArrows = [], thrustArrows = [];
+  for (let i = 0; i < 20; i++) {
+    const la = new THREE.ArrowHelper(new THREE.Vector3(0, 1, 0), new THREE.Vector3(), 0.18, 0x2fe68b, 0.045, 0.022);
+    const ta = new THREE.ArrowHelper(new THREE.Vector3(0, 0, 1), new THREE.Vector3(), 0.14, 0xff9d1c, 0.040, 0.020);
+    vectorGroup.add(la); vectorGroup.add(ta);
+    liftArrows.push(la); thrustArrows.push(ta);
+  }
+
+  // --- 8) 四道独立颜色螺旋翼尖涡尾迹 (前翼青色 + 后翼翠绿; 失速时变红紊流!) ---
+  const vortexGroup = new THREE.Group(); scene.add(vortexGroup);
+  const TRAIL_LEN = 88;
+  const trails = wingConfigs.map((cfg) => {
+    const pos = new Float32Array(TRAIL_LEN * 3), col = new Float32Array(TRAIL_LEN * 3);
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.90 }));
+    vortexGroup.add(line);
+    const pts = Array.from({ length: TRAIL_LEN }, () => ({ x: 0, y: 0.94, z: 0, s: 0, stall: false }));
+    return { isHind: cfg.isHind, line, geo, pts };
+  });
+
+  // 风洞流线烟迹
+  const STREAM_N = 40;
+  const streamGeo = new THREE.BufferGeometry();
+  streamGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(STREAM_N * 6), 3));
+  vortexGroup.add(new THREE.LineSegments(streamGeo, new THREE.LineBasicMaterial({ color: 0x60d8ec, transparent: true, opacity: 0.22 })));
+  const streams = Array.from({ length: STREAM_N }, () => ({
+    x: (Math.random() - 0.5) * 2.3, y: 0.35 + Math.random() * 1.3, z: -2.4 + Math.random() * 4.8, len: 0.22 + Math.random() * 0.22
+  }));
+
+  return { craftRoot, crankFore, crankHind, pushrods, abdSegments, wings, NS, NC, vectorGroup, liftArrows, thrustArrows, vortexGroup, trails, streams, streamGeo };
+}
+
+/* 8. 风洞无限测试地面 Shader + 阴影承接层 */
+function createWindTunnelFloor(scene) {
+  const uniforms = { uScrollZ: { value: 0.0 } };
+  const mat = new THREE.ShaderMaterial({
+    uniforms,
+    vertexShader: `varying vec3 vW; void main(){ vec4 w = modelMatrix * vec4(position,1.0); vW = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }`,
+    fragmentShader: `
+      uniform float uScrollZ; varying vec3 vW;
+      float gLine(vec2 p, float s, float lw) {
+        vec2 q = p / s; vec2 g = abs(fract(q - 0.5) - 0.5) / (fwidth(q) + 1e-5);
+        return 1.0 - min(min(g.x, g.y) / lw, 1.0);
+      }
+      void main() {
+        vec2 wz = vec2(vW.x, vW.z + uScrollZ);
+        float d = length(vW.xz);
+        float g1 = gLine(wz, 1.0, 1.35);
+        float g2 = gLine(wz, 0.25, 0.85) * smoothstep(5.2, 1.0, d);
+        float cLine = smoothstep(0.015, 0.0, abs(vW.x)) * 0.42;
+        vec3 col = vec3(0.068, 0.084, 0.100);
+        col = mix(col, vec3(0.11, 0.16, 0.19), g2 * 0.48);
+        col = mix(col, vec3(0.16, 0.36, 0.38), g1 * 0.72);
+        col = mix(col, vec3(0.85, 0.54, 0.15), cLine);
+        col = mix(col, vec3(0.048, 0.062, 0.078), smoothstep(4.0, 15.0, d));
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `
+  });
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(40, 40), mat); m.rotation.x = -Math.PI / 2; scene.add(m);
+  const sh = new THREE.Mesh(new THREE.PlaneGeometry(14, 14), new THREE.ShadowMaterial({ opacity: 0.42 }));
+  sh.rotation.x = -Math.PI / 2; sh.position.y = 0.002; sh.receiveShadow = true; scene.add(sh);
+  return { uniforms };
+}
+
+/* 9. 场景初始化 */
+const canvas3d = document.getElementById('canvas3d'), viewportWrap = document.getElementById('viewport-wrap');
+const renderer = new THREE.WebGLRenderer({ canvas: canvas3d, antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.18;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0c1117);
+scene.environment = createStudioEnvMap(renderer);
+
+const camera = new THREE.PerspectiveCamera(40, 1, 0.05, 80);
+camera.position.set(1.78, 1.48, 1.88);
+const controls = new OrbitControls(camera, canvas3d);
+controls.enableDamping = true; controls.dampingFactor = 0.07;
+controls.maxPolarAngle = Math.PI * 0.485; controls.minDistance = 0.75; controls.maxDistance = 6.0;
+controls.target.set(0, 0.92, -0.14);
+
+scene.add(new THREE.HemisphereLight(0xcbe2f5, 0x1a222b, 0.88));
+const keyLight = new THREE.DirectionalLight(0xfff6eb, 2.35);
+keyLight.position.set(2.8, 5.2, 3.2); keyLight.castShadow = true; keyLight.shadow.mapSize.set(2048, 2048);
+keyLight.shadow.camera.near = 0.5; keyLight.shadow.camera.far = 14;
+Object.assign(keyLight.shadow.camera, { left: -2.2, right: 2.2, top: 2.2, bottom: -2.2 });
+keyLight.shadow.bias = -0.0004; scene.add(keyLight);
+const rimLight = new THREE.DirectionalLight(0x2fe6c8, 1.25); rimLight.position.set(-3.2, 2.4, -2.6); scene.add(rimLight);
+const warmFill = new THREE.DirectionalLight(0xff9642, 0.75); warmFill.position.set(-2.4, 1.5, 2.8); scene.add(warmFill);
+
+const tunnelFloor = createWindTunnelFloor(scene);
+const df = buildDragonfly(scene);
+
+const CAM_PRESETS = {
+  iso:   { pos: new THREE.Vector3(1.78, 1.48, 1.88), target: new THREE.Vector3(0, 0.92, -0.14) },
+  front: { pos: new THREE.Vector3(0.00, 1.05, 2.35), target: new THREE.Vector3(0, 0.92, -0.05) },
+  side:  { pos: new THREE.Vector3(2.35, 1.02, -0.12), target: new THREE.Vector3(0, 0.92, -0.15) },
+  top:   { pos: new THREE.Vector3(0.00, 3.25, -0.05), target: new THREE.Vector3(0, 0.90, -0.18) },
+  rear:  { pos: new THREE.Vector3(-1.25, 1.34, -2.45), target: new THREE.Vector3(0, 0.92, -0.22) },
+};
+let camTransition = null;
+function flyToCamera(key) {
+  const p = CAM_PRESETS[key]; if (!p) return;
+  camTransition = { sp: camera.position.clone(), st: controls.target.clone(), ep: p.pos.clone(), et: p.target.clone(), t: 0 };
+  document.querySelectorAll('#cam-buttons .cam-btn').forEach(b => b.classList.toggle('active', b.dataset.cam === key));
+}
+controls.addEventListener('start', () => { camTransition = null; });
+
+/* 10. 更新 3D 蜻蜓四翼变形、双曲柄、7节尾腹、矢量箭组与4道翼尖涡 */
+const _vA = new THREE.Vector3(), _vB = new THREE.Vector3(), _upY = new THREE.Vector3(0, 1, 0), _dir = new THREE.Vector3();
+function alignRod(mesh, p1, p2) {
+  _dir.subVectors(p2, p1);
+  const len = _dir.length();
+  if (!Number.isFinite(len) || len < 1e-5) return;
+  mesh.position.addVectors(p1, p2).multiplyScalar(0.5);
+  mesh.scale.set(1, len, 1);
+  mesh.quaternion.setFromUnitVectors(_upY, _dir.divideScalar(len));
+}
+
+function getCpColor(alphaDeg, stalled) {
+  if (stalled) return [1.0, 0.22, 0.16];
+  const n = THREE.MathUtils.clamp((alphaDeg + 6) / 22, 0, 1);
+  if (n < 0.55) { const t = n / 0.55; return [0.16 + 0.10 * t, 0.55 + 0.40 * t, 0.96 - 0.34 * t]; }
+  const t = (n - 0.55) / 0.45; return [0.26 + 0.74 * t, 0.95 - 0.30 * t, 0.62 - 0.52 * t];
+}
+
+function updateDragonflyVisuals(dt, bodyPitchRad, bodyRollRad, diffRollBias) {
+  // 1) 机身位置与姿态 (叠加真实浮沉 + 失速下沉 + 失速高频抖振，100%受限幅保护绝不消失)
+  const yPos = THREE.MathUtils.clamp(0.94 + safeNum(state.heaveY) + safeNum(state.stallSink), 0.62, 1.25);
+  df.craftRoot.position.set(0, yPos, 0);
+  df.craftRoot.rotation.order = 'YXZ';
+  df.craftRoot.rotation.set(
+    safeNum(-(bodyPitchRad + state.buffetP), 0),
+    0,
+    safeNum(bodyRollRad + state.buffetR, 0)
+  );
+  df.craftRoot.updateMatrixWorld(true);
+
+  // 2) 7 节碳纤尾腹柔性弧线弯曲 (响应配平角 + 盘旋侧弯 + 轻微失速尾颤)
+  const bendP = (state.abdPitchDeg * DEG2RAD) / df.abdSegments.length;
+  const bendY = (diffRollBias * 18 * DEG2RAD) / df.abdSegments.length;
+  for (let i = 0; i < df.abdSegments.length; i++) {
+    const w = 0.6 + 0.7 * (i / df.abdSegments.length);
+    df.abdSegments[i].rotation.set(bendP * w + state.buffetP * 0.4, bendY * w, 0);
+  }
+
+  // 3) 胸腔双曲柄摇杆机构同步 (前翼/后翼两套曲柄严格错开 ΔΦ!)
+  const kinFL = evalDragonflyKin(false, 1, state.phase, diffRollBias);
+  const kinHL = evalDragonflyKin(true,  1, state.phase, diffRollBias);
+  df.crankFore.rotation.z = kinFL.psi;
+  df.crankHind.rotation.z = kinHL.psi;
+  const pinF = new THREE.Vector3(-Math.sin(kinFL.psi) * 0.018, 0.072 + Math.cos(kinFL.psi) * 0.018, AERO.fore.zMount);
+  const pinH = new THREE.Vector3(-Math.sin(kinHL.psi) * 0.018, 0.072 + Math.cos(kinHL.psi) * 0.018, AERO.hind.zMount);
+
+  // 4) 更新 4 片柔性翅脉翼面与碳纤主梁
+  for (let wi = 0; wi < df.wings.length; wi++) {
+    const wing = df.wings[wi];
+    const kin = evalDragonflyKin(wing.isHind, wing.side, state.phase, diffRollBias);
+    const posArr = wing.geo.attributes.position.array;
+    const colArr = wing.geo.attributes.color.array;
+
+    // 曲柄连杆连接至翼根摇臂点
+    const stHorn = evalWingStation(wing.isHind, wing.side, 0.14, kin);
+    const rodKey = (wing.isHind ? 'H' : 'F') + (wing.side > 0 ? 'L' : 'R');
+    alignRod(df.pushrods[rodKey], wing.isHind ? pinH : pinF, new THREE.Vector3(stHorn.px, stHorn.py + 0.008, stHorn.pz));
+
+    // 主前缘梁与次纵梁对齐
+    const st0 = evalWingStation(wing.isHind, wing.side, 0.0, kin);
+    const st1 = evalWingStation(wing.isHind, wing.side, 1.0, kin);
+    const le0 = getDragonflyLE(0.0, wing.isHind), le1 = getDragonflyLE(1.0, wing.isHind);
+    const pRoot = new THREE.Vector3(st0.px, st0.py, st0.pz + le0 - 0.006);
+    const pTip = new THREE.Vector3(st1.px, st1.py, st1.pz + le1 - 0.006);
+    alignRod(wing.leadSpar, pRoot, pTip);
+    const stM = evalWingStation(wing.isHind, wing.side, 0.72, kin);
+    const cM = getDragonflyChord(0.72, wing.isHind);
+    alignRod(wing.midSpar, new THREE.Vector3(st0.px, st0.py, st0.pz + le0 - 0.045), new THREE.Vector3(stM.px, stM.py, stM.pz + getDragonflyLE(0.72, wing.isHind) - cM * 0.55));
+    wing.rootActuator.rotation.x = Math.PI / 2 - kin.twistTip * 0.5;
+
+    // 对应叶素数组切片 (用于热力着色与翼面微鼓包)
+    const stripOff = (wing.isHind ? 20 : 0) + (wing.side > 0 ? 10 : 0);
+
+    for (let i = 0; i <= df.NS; i++) {
+      const s = i / df.NS;
+      const st = evalWingStation(wing.isHind, wing.side, s, kin);
+      const chord = getDragonflyChord(s, wing.isHind);
+      const zLE = getDragonflyLE(s, wing.isHind), zQC = zLE - 0.25 * chord;
+      const sd = state.stripData[stripOff + Math.min(9, Math.floor(s * 10))] || { alphaDeg: 6, dFy: 0.1, stalled: false };
+
+      // 失速颤振微幅外翼波动
+      const tipFlutter = sd.stalled ? Math.sin(state.simTime * 68 + i * 0.9) * 0.012 * s : 0;
+      const rgb = state.showCpMap
+        ? getCpColor(sd.alphaDeg, sd.stalled)
+        : (wing.isHind ? [0.84, 0.96, 0.93] : [0.84, 0.94, 1.00]);
+
+      for (let j = 0; j <= df.NC; j++) {
+        const u = j / df.NC;
+        const dz0 = (0.25 - u) * chord;
+        const camber = 0.052 * chord * 4 * u * (1 - u);
+        const billow = 0.026 * chord * u * u * Math.tanh(safeNum(sd.dFy, 0) * 3.0) + tipFlutter * u;
+        const hS = camber + billow;
+
+        const locZ = st.pz + zQC + dz0 * Math.cos(st.twistLocal) - hS * Math.sin(st.twistLocal);
+        const locN = dz0 * Math.sin(st.twistLocal) + hS * Math.cos(st.twistLocal);
+        const vx = safeNum(st.px - wing.side * locN * Math.sin(st.dihedral), 0);
+        const vy = safeNum(st.py + locN * Math.cos(st.dihedral), 0);
+
+        const idx = i * (df.NC + 1) + j;
+        posArr[idx * 3] = vx; posArr[idx * 3 + 1] = vy; posArr[idx * 3 + 2] = safeNum(locZ, 0);
+        colArr[idx * 3] = rgb[0]; colArr[idx * 3 + 1] = rgb[1]; colArr[idx * 3 + 2] = rgb[2];
+      }
+    }
+    wing.geo.attributes.position.needsUpdate = true;
+    wing.geo.attributes.color.needsUpdate = true;
+    wing.geo.computeVertexNormals();
+    wing.tipWorld.copy(pTip).applyMatrix4(df.craftRoot.matrixWorld);
+  }
+
+  // 5) 3D 展向气动力矢量 (每翼抽样5站共20对矢量，视觉清爽且准确)
+  df.vectorGroup.visible = state.showVectors;
+  if (state.showVectors && state.stripData.length === 40) {
+    for (let k = 0; k < 20; k++) {
+      const sd = state.stripData[k * 2 + 1];
+      const la = df.liftArrows[k], ta = df.thrustArrows[k];
+      _vA.set(sd.x, sd.y, sd.z).applyMatrix4(df.craftRoot.matrixWorld);
+
+      const lLen = Math.min(0.55, Math.abs(sd.dFy) * 0.65);
+      if (lLen > 0.025) {
+        la.visible = true; la.position.copy(_vA);
+        la.setDirection(_vB.set(0, sd.dFy >= 0 ? 1 : -1, 0));
+        la.setLength(lLen, Math.min(0.05, lLen * 0.34), 0.020);
+        la.setColor(sd.stalled ? 0xff3b30 : (sd.dFy >= 0 ? 0x2fe68b : 0x3895d4));
+      } else la.visible = false;
+
+      const tLen = Math.min(0.48, Math.abs(sd.dFz) * 0.95);
+      if (tLen > 0.020) {
+        ta.visible = true; ta.position.copy(_vA);
+        ta.setDirection(_vB.set(0, 0, sd.dFz >= 0 ? 1 : -1));
+        ta.setLength(tLen, Math.min(0.045, tLen * 0.34), 0.018);
+        ta.setColor(sd.dFz >= 0 ? 0xff9d1c : 0xff3b30);
+      } else ta.visible = false;
+    }
+  }
+
+  // 6) 4 道螺旋翼尖涡尾迹 + 风洞流线烟迹 (失速时变红紊流摆动)
+  df.vortexGroup.visible = state.showVortex;
+  if (state.showVortex && dt > 0) {
+    const effFlowV = Math.max(1.6, state.airspeed); // 悬停时仍有诱导出流向后下方漂移
+    const dzAdv = effFlowV * dt * 0.45;
+    const downwash = THREE.MathUtils.clamp(state.instLift / (AERO.rho * Math.PI * 0.62 * effFlowV), 0.05, 1.8) * 0.28;
+    const isStall = state.stallRatio > 0.20;
+    const circ = THREE.MathUtils.clamp(Math.abs(state.instLift) / 6.5, 0.22, 1.0);
+
+    for (let wi = 0; wi < 4; wi++) {
+      const tr = df.trails[wi], tip = df.wings[wi].tipWorld;
+      for (let k = tr.pts.length - 1; k > 0; k--) {
+        const pr = tr.pts[k - 1];
+        const turb = pr.stall ? Math.sin(state.simTime * 35 + k * 0.7) * 0.008 : 0;
+        tr.pts[k].x = pr.x + turb;
+        tr.pts[k].y = Math.max(0.03, pr.y - downwash * dt + turb * 0.8);
+        tr.pts[k].z = pr.z - dzAdv;
+        tr.pts[k].s = pr.s * 0.985;
+        tr.pts[k].stall = pr.stall;
+      }
+      tr.pts[0] = { x: tip.x, y: tip.y, z: tip.z, s: circ, stall: isStall };
+
+      const pa = tr.geo.attributes.position.array, ca = tr.geo.attributes.color.array;
+      for (let k = 0; k < tr.pts.length; k++) {
+        const pt = tr.pts[k], f = (1 - k / tr.pts.length) * pt.s;
+        pa[k * 3] = pt.x; pa[k * 3 + 1] = pt.y; pa[k * 3 + 2] = pt.z;
+        if (pt.stall) { ca[k*3] = 1.0 * f; ca[k*3+1] = 0.28 * f; ca[k*3+2] = 0.18 * f; }
+        else if (!tr.isHind) { ca[k*3] = 0.22 * f; ca[k*3+1] = 0.82 * f; ca[k*3+2] = 0.96 * f; }
+        else { ca[k*3] = 0.20 * f; ca[k*3+1] = 0.92 * f; ca[k*3+2] = 0.56 * f; }
+      }
+      tr.geo.attributes.position.needsUpdate = true;
+      tr.geo.attributes.color.needsUpdate = true;
+    }
+
+    const sa = df.streamGeo.attributes.position.array;
+    for (let i = 0; i < df.streams.length; i++) {
+      const st = df.streams[i];
+      st.z -= Math.max(0.8, state.airspeed) * dt * 0.62;
+      if (st.z < 0.2 && st.z > -1.2 && Math.abs(st.x) < 0.95 && Math.abs(st.y - 0.92) < 0.45) st.y -= downwash * dt * 0.8;
+      if (st.z < -2.4 || st.y < 0.08) {
+        st.z = 2.2 + Math.random() * 0.7; st.x = (Math.random() - 0.5) * 2.3; st.y = 0.35 + Math.random() * 1.3;
+      }
+      sa[i*6] = st.x; sa[i*6+1] = st.y; sa[i*6+2] = st.z;
+      sa[i*6+3] = st.x; sa[i*6+4] = st.y; sa[i*6+5] = st.z + st.len;
+    }
+    df.streamGeo.attributes.position.needsUpdate = true;
+  }
+}
+
+/* 11. 双通道四翼示波器 & 展向载荷分布图 */
+const forceCanvas = document.getElementById('force-canvas'), forceCtx = forceCanvas.getContext('2d');
+const spanCanvas = document.getElementById('span-canvas'), spanCtx = spanCanvas.getContext('2d');
+function resizeScopes() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  for (const cv of [forceCanvas, spanCanvas]) {
+    const r = cv.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) { cv.width = Math.round(r.width * dpr); cv.height = Math.round(r.height * dpr); }
+  }
+}
+
+function drawForceScope() {
+  const ctx = forceCtx, w = forceCanvas.width, h = forceCanvas.height; if (!w || !h) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2); ctx.clearRect(0, 0, w, h);
+  const padL = 26 * dpr, padR = 8 * dpr, padT = 8 * dpr, padB = 16 * dpr;
+  const pw = w - padL - padR, ph = h - padT - padB;
+  const yMin = -2.5, yMax = 11.5;
+  const mapY = (v) => padT + ph * (1 - (THREE.MathUtils.clamp(v, yMin, yMax) - yMin) / (yMax - yMin));
+
+  ctx.strokeStyle = 'rgba(47,230,139,0.12)'; ctx.lineWidth = 1;
+  for (const v of [0, 3, 6, 9]) {
+    const yy = mapY(v); ctx.beginPath(); ctx.moveTo(padL, yy); ctx.lineTo(w - padR, yy); ctx.stroke();
+    ctx.fillStyle = 'rgba(47,230,139,0.5)'; ctx.font = `${8 * dpr}px "JetBrains Mono"`; ctx.textAlign = 'right';
+    ctx.fillText(`${v}N`, padL - 3 * dpr, yy + 3 * dpr);
+  }
+  // 机重 W (4.71N) 参考虚线
+  ctx.save(); ctx.setLineDash([4 * dpr, 3 * dpr]); ctx.strokeStyle = 'rgba(255,255,255,0.42)';
+  const yW = mapY(AERO.weight); ctx.beginPath(); ctx.moveTo(padL, yW); ctx.lineTo(w - padR, yW); ctx.stroke(); ctx.restore();
+
+  const N = state.histTotal.length;
+  const plot = (buf, col, lw, dash = []) => {
+    ctx.save(); ctx.strokeStyle = col; ctx.lineWidth = lw * dpr; ctx.setLineDash(dash); ctx.beginPath();
+    for (let i = 0; i < N; i++) {
+      const idx = (state.histPtr + i) % N;
+      const x = padL + (i / (N - 1)) * pw, y = mapY(buf[idx]);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke(); ctx.restore();
+  };
+  plot(state.histFore, 'rgba(56,201,232,0.72)', 1.1, [3 * dpr, 2 * dpr]);
+  plot(state.histHind, 'rgba(130,255,180,0.62)', 1.1, [2 * dpr, 2 * dpr]);
+  plot(state.histTotal, '#2fe68b', 1.75);
+  plot(state.histThrust, '#ff9d1c', 1.35);
+
+  ctx.font = `${7.8 * dpr}px "JetBrains Mono"`; ctx.textAlign = 'left';
+  ctx.fillStyle = '#2fe68b'; ctx.fillText('━ ΣL', padL, h - 5 * dpr);
+  ctx.fillStyle = '#38c9e8'; ctx.fillText('-- FORE', padL + 34 * dpr, h - 5 * dpr);
+  ctx.fillStyle = '#82ffb4'; ctx.fillText('-- HIND', padL + 84 * dpr, h - 5 * dpr);
+  ctx.fillStyle = '#ff9d1c'; ctx.fillText('━ THRUST', padL + 134 * dpr, h - 5 * dpr);
+}
+
+function drawSpanScope() {
+  const ctx = spanCtx, w = spanCanvas.width, h = spanCanvas.height; if (!w || !h) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2); ctx.clearRect(0, 0, w, h);
+  const padL = 22 * dpr, padR = 8 * dpr, padT = 12 * dpr, padB = 17 * dpr;
+  const pw = w - padL - padR, ph = h - padT - padB, y0 = padT + ph * 0.66;
+
+  ctx.strokeStyle = 'rgba(47,230,139,0.18)'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(padL, y0); ctx.lineTo(w - padR, y0);
+  ctx.moveTo(padL + pw * 0.5, padT); ctx.lineTo(padL + pw * 0.5, padT + ph); ctx.stroke();
+
+  const mapA = (deg) => y0 - (THREE.MathUtils.clamp(deg, -28, 34) / 34) * (ph * 0.62);
+  ctx.save(); ctx.setLineDash([3 * dpr, 3 * dpr]); ctx.strokeStyle = 'rgba(255,59,48,0.6)';
+  const ySt = mapA(16.5); ctx.beginPath(); ctx.moveTo(padL, ySt); ctx.lineTo(w - padR, ySt); ctx.stroke(); ctx.restore();
+
+  const fore = state.stripData.filter(d => !d.isHind).sort((a, b) => a.x - b.x);
+  const hind = state.stripData.filter(d =>  d.isHind).sort((a, b) => a.x - b.x);
+  const n = fore.length;
+  if (n > 0) {
+    const bw = Math.max(2 * dpr, (pw / n) * 0.38);
+    for (let i = 0; i < n; i++) {
+      const cx = padL + ((i + 0.5) / n) * pw;
+      const hF = THREE.MathUtils.clamp(fore[i].dFy * 0.95, -0.45, 1.1) * (ph * 0.55);
+      const hH = THREE.MathUtils.clamp(hind[i].dFy * 0.95, -0.45, 1.1) * (ph * 0.55);
+      ctx.fillStyle = fore[i].stalled ? 'rgba(255,59,48,0.8)' : 'rgba(56,201,232,0.58)';
+      ctx.fillRect(cx - bw, hF >= 0 ? y0 - hF : y0, bw, Math.abs(hF));
+      ctx.fillStyle = hind[i].stalled ? 'rgba(255,95,48,0.8)' : 'rgba(47,230,139,0.58)';
+      ctx.fillRect(cx, hH >= 0 ? y0 - hH : y0, bw, Math.abs(hH));
+    }
+    const drawAoA = (arr, col) => {
+      ctx.strokeStyle = col; ctx.lineWidth = 1.45 * dpr; ctx.beginPath();
+      for (let i = 0; i < arr.length; i++) {
+        const cx = padL + ((i + 0.5) / arr.length) * pw, cy = mapA(arr[i].alphaDeg);
+        if (i === 0) ctx.moveTo(cx, cy); else ctx.lineTo(cx, cy);
+      }
+      ctx.stroke();
+    };
+    drawAoA(fore, '#38c9e8');
+    drawAoA(hind, '#ffbe55');
+  }
+  ctx.font = `${7.8 * dpr}px "JetBrains Mono"`; ctx.textAlign = 'left';
+  ctx.fillStyle = '#38c9e8'; ctx.fillText('▮ FORE dL/α', padL, h - 5 * dpr);
+  ctx.fillStyle = '#2fe68b'; ctx.fillText('▮ HIND dL/α', padL + 72 * dpr, h - 5 * dpr);
+  ctx.fillStyle = '#ff6b63'; ctx.fillText('-- 16.5°', padL + 144 * dpr, h - 5 * dpr);
+}
+
+/* 12. 遥测总控更新与交互绑定 */
+const $ = (id) => document.getElementById(id);
+function updateTelemetryDOM() {
+  const m = FLIGHT_MODES[state.mode];
+  $('top-mode').textContent = m.code;
+  $('top-phase').textContent = `${Math.round(state.dPhiDeg)}°`;
+  $('top-lift').textContent = `${state.avgLift.toFixed(1)} / ${AERO.weight.toFixed(1)} N`;
+  $('top-lift').className = 'v' + (state.avgLift < AERO.weight * 0.82 ? ' danger' : '');
+  $('top-thrust').textContent = `${state.avgNetThrust >= 0 ? '+' : ''}${state.avgNetThrust.toFixed(2)} N`;
+  $('top-thrust').className = 'v' + (state.avgNetThrust < -0.15 ? ' danger' : (state.avgNetThrust < 0 ? ' amber' : ''));
+
+  const stOk = state.freq < 0.02 || state.mode === 'HOVER' || (state.strouhal >= 0.20 && state.strouhal <= 0.40);
+  $('top-st').textContent = state.freq < 0.02 ? 'GLIDE' : state.strouhal.toFixed(3);
+  $('top-st').className = 'v' + (stOk ? '' : ' amber');
+
+  const isStall = state.stallRatio > 0.20;
+  $('alert-banner').classList.toggle('show', isStall);
+  $('hud-aero-pill').classList.toggle('stall', isStall);
+  $('hud-aero-led').className = isStall ? 'led on-red' : (stOk ? 'led on-green' : 'led on-amber');
+  $('hud-aero-status').textContent = isStall
+    ? `STALL BUFFET · ${Math.round(state.stallRatio * 100)}% SPAN SEPARATED`
+    : (state.mode === 'HOVER' ? 'INCLINED STROKE HOVER · LEV ACTIVE' : (state.freq < 0.02 ? '4-WING LAMINAR GLIDE' : `ATTACHED · ΔΦ=${Math.round(state.dPhiDeg)}° COUPLED`));
+
+  const qPa = 0.5 * AERO.rho * state.airspeed * state.airspeed;
+  const fPct = Math.round((Math.max(0, state.avgLiftFore) / Math.max(0.1, Math.max(0, state.avgLiftFore) + Math.max(0, state.avgLiftHind))) * 100);
+  const totD = Math.max(0.06, state.instDragBody + Math.max(0, -state.avgThrust));
+  $('btm-q').textContent = qPa.toFixed(1);
+  $('btm-re').textContent = `${(state.reynolds / 1e5).toFixed(2)}e5`;
+  $('btm-fh').textContent = `${fPct}/${100 - fPct}%`;
+  $('btm-ld').textContent = Math.min(24, Math.max(0, state.avgLift / totD)).toFixed(1);
+
+  $('scope-inst-val').textContent = `L:${state.instLift.toFixed(1)}N`;
+  $('span-aoa-tag').textContent = `MAX α ${state.maxEffAoADeg.toFixed(1)}°`;
+  $('span-aoa-tag').style.color = isStall ? '#ff3b30' : '#38c9e8';
+
+  $('tm-st').textContent = state.freq < 0.02 ? '0.000 (GLD)' : `${state.strouhal.toFixed(3)} ${stOk ? 'OPT' : 'OFF'}`;
+  $('tm-st').className = 'tv' + (stOk ? '' : ' amber');
+  $('tm-tau').textContent = `${state.wakeDelayMs} ms`;
+  $('tm-lw').textContent = `${(state.avgLift / AERO.weight).toFixed(2)} g`;
+  $('tm-tavg').textContent = `${state.avgNetThrust >= 0 ? '+' : ''}${state.avgNetThrust.toFixed(2)} N`;
+  $('tm-tavg').className = 'tv ' + (state.avgNetThrust < -0.1 ? 'danger' : 'amber');
+  $('tm-split').textContent = `${state.avgLiftFore.toFixed(1)} / ${state.avgLiftHind.toFixed(1)}N`;
+  $('tm-aoa').textContent = `${state.maxEffAoADeg.toFixed(1)}°`;
+  $('tm-aoa').className = 'tv' + (isStall ? ' danger' : '');
+  $('tm-pwr').textContent = `${state.avgPower.toFixed(1)} W`;
+  $('tm-wake').textContent = `${state.wakeDeltaAoADeg >= 0 ? '+' : ''}${state.wakeDeltaAoADeg.toFixed(1)}°`;
+}
+
+function bindSlider(slId, vlId, onChange, fmt) {
+  const sl = $(slId), vl = $(vlId);
+  const apply = (v) => { sl.value = v; vl.textContent = fmt(v); onChange(v); };
+  sl.addEventListener('input', () => { const v = parseFloat(sl.value); vl.textContent = fmt(v); onChange(v); });
+  return { apply };
+}
+const cDPhi = bindSlider('sl-dphi', 'val-dphi', v => (state.dPhiDeg = v), v => `${Math.round(v)}°`);
+const cAir = bindSlider('sl-airspeed', 'val-airspeed', v => (state.airspeed = v), v => `${v.toFixed(1)} m/s`);
+const cFreq = bindSlider('sl-freq', 'val-freq', v => (state.freq = v), v => `${v.toFixed(2)} Hz`);
+const cAmp = bindSlider('sl-amp', 'val-amp', v => (state.ampDeg = v), v => `${v.toFixed(1)}°`);
+const cTor = bindSlider('sl-torsion', 'val-torsion', v => (state.torsionDeg = v), v => `${v.toFixed(1)}°`);
+const cTilt = bindSlider('sl-tilt', 'val-tilt', v => (state.tiltDeg = v), v => `${v.toFixed(1)}°`);
+const cPitch = bindSlider('sl-pitch', 'val-pitch', v => (state.pitchDeg = v), v => `${v >= 0 ? '+' : ''}${v.toFixed(1)}°`);
+const cRoll = bindSlider('sl-roll', 'val-roll', v => (state.rollDeg = v), v => `${v >= 0 ? '+' : ''}${v.toFixed(1)}°`);
+const cAbd = bindSlider('sl-abdpitch', 'val-abdpitch', v => (state.abdPitchDeg = v), v => `${v >= 0 ? '+' : ''}${v.toFixed(1)}°`);
+
+function setFlightMode(key) {
+  const m = FLIGHT_MODES[key]; if (!m) return;
+  state.mode = key;
+  $('mode-desc').textContent = m.desc;
+  document.querySelectorAll('#mode-buttons .keycap-btn').forEach(b => b.classList.toggle('active', b.dataset.mode === key));
+  cDPhi.apply(m.dPhi); cAir.apply(m.airspeed); cFreq.apply(m.freq); cAmp.apply(m.amp);
+  cTor.apply(m.torsion); cTilt.apply(m.tilt); cPitch.apply(m.pitch); cRoll.apply(m.roll); cAbd.apply(m.abdPitch);
+  audio.click(true);
+}
+document.querySelectorAll('#mode-buttons .keycap-btn').forEach(b => b.addEventListener('click', () => setFlightMode(b.dataset.mode)));
+
+// 失速测试 (安全抖振下沉，绝不消失) & 一键改出
+$('btn-stall-demo').addEventListener('click', () => {
+  cAir.apply(4.2); cFreq.apply(3.0); cAmp.apply(38); cTor.apply(0.0); cTilt.apply(4); cPitch.apply(20.5);
+  if (!state.showCpMap) $('btn-cp').click();
+  $('mode-desc').textContent = '[STALL TEST] 主动扭转归零且迎角拉高至20.5°：四翼外段气流分离失速，触发高频抖振与升力下沉，点击“改出”可平滑恢复！';
+  audio.click(true);
+});
+$('btn-recover').addEventListener('click', () => {
+  setFlightMode('CRUISE');
+  if (state.showCpMap) $('btn-cp').click();
+});
+$('btn-reset-trim').addEventListener('click', () => setFlightMode(state.mode));
+
+function toggleRun() {
+  state.running = !state.running;
+  $('btn-run').classList.toggle('active', state.running);
+  $('led-run').className = state.running ? 'led on-green' : 'led on-red';
+  audio.click(true);
+}
+function toggleSlow() {
+  state.slowMo = !state.slowMo;
+  $('btn-slow').classList.toggle('active', state.slowMo);
+  $('led-slow').className = state.slowMo ? 'led on-amber' : 'led';
+  audio.click();
+}
+$('btn-run').addEventListener('click', toggleRun);
+$('btn-slow').addEventListener('click', toggleSlow);
+$('btn-vec').addEventListener('click', () => { state.showVectors = !state.showVectors; $('btn-vec').classList.toggle('active', state.showVectors); $('led-vec').className = state.showVectors ? 'led on-cyan' : 'led'; audio.click(); });
+$('btn-vortex').addEventListener('click', () => { state.showVortex = !state.showVortex; $('btn-vortex').classList.toggle('active', state.showVortex); $('led-vortex').className = state.showVortex ? 'led on-amber' : 'led'; audio.click(); });
+$('btn-cp').addEventListener('click', () => { state.showCpMap = !state.showCpMap; $('btn-cp').classList.toggle('active', state.showCpMap); $('led-cp').className = state.showCpMap ? 'led on-red' : 'led'; audio.click(); });
+$('btn-sfx').addEventListener('click', () => { audio.enabled = !audio.enabled; $('btn-sfx').classList.toggle('active', audio.enabled); $('led-sfx').className = audio.enabled ? 'led on-cyan' : 'led'; if (audio.enabled) audio.click(); });
+$('btn-zen').addEventListener('click', () => { const z = $('workspace').classList.toggle('zen-mode'); $('btn-zen').classList.toggle('active', z); $('led-zen').className = z ? 'led on-amber' : 'led'; audio.click(); setTimeout(onResize, 270); });
+document.querySelectorAll('#cam-buttons .cam-btn').forEach(b => b.addEventListener('click', () => { flyToCamera(b.dataset.cam); audio.click(); }));
+
+const MODE_LIST = ['CRUISE', 'COUNTER', 'POWER', 'HOVER', 'GLIDE', 'BANK'];
+window.addEventListener('keydown', (e) => {
+  if (e.target.tagName === 'INPUT' && e.code !== 'Space') return;
+  const k = e.key.toLowerCase();
+  if (k >= '1' && k <= '6') setFlightMode(MODE_LIST[parseInt(k, 10) - 1]);
+  else if (e.code === 'Space') { e.preventDefault(); toggleRun(); }
+  else if (k === 'm') toggleSlow();
+  else if (k === 'r') setFlightMode(state.mode);
+});
+
+/* 13. 自适应与主渲染循环 */
+function onResize() {
+  const r = viewportWrap.getBoundingClientRect();
+  const w = Math.max(1, Math.floor(r.width)), h = Math.max(1, Math.floor(r.height));
+  camera.aspect = w / h; camera.updateProjectionMatrix(); renderer.setSize(w, h, false);
+  resizeScopes();
+}
+window.addEventListener('resize', onResize);
+if (typeof ResizeObserver !== 'undefined') new ResizeObserver(onResize).observe(viewportWrap);
+onResize();
+
+let lastTime = performance.now(), domAccum = 0;
+function animate(now) {
+  requestAnimationFrame(animate);
+  const rawDt = Math.min((now - lastTime) * 0.001, 0.05); lastTime = now;
+  const simDt = state.running ? (state.slowMo ? rawDt * 0.25 : rawDt) : 0;
+
+  if (simDt > 0) {
+    state.simTime += simDt;
+    if (state.freq > 0.01) state.phase = (state.phase + simDt * state.freq) % 1.0;
+    else state.phase = 0.25;
+    state.scrollZ = (state.scrollZ + state.airspeed * simDt * 0.45) % 1000;
+    tunnelFloor.uniforms.uScrollZ.value = state.scrollZ;
+  }
+
+  let rollEff = state.rollDeg, diffBias = state.rollDeg / 25.0;
+  if (FLIGHT_MODES[state.mode].autoBank) {
+    state.bankPhase += simDt * 0.90;
+    const bw = Math.sin(state.bankPhase);
+    rollEff = state.rollDeg + bw * 22.0;
+    diffBias = bw;
+  }
+
+  const bodyPitchRad = state.pitchDeg * DEG2RAD;
+  const bodyRollRad = rollEff * DEG2RAD;
+
+  solveAerodynamics(simDt, bodyPitchRad, diffBias);
+  updateDragonflyVisuals(simDt, bodyPitchRad, bodyRollRad, diffBias);
+
+  if (simDt > 0) {
+    state.histTotal[state.histPtr] = state.instLift;
+    state.histFore[state.histPtr] = state.instLiftFore;
+    state.histHind[state.histPtr] = state.instLiftHind;
+    state.histThrust[state.histPtr] = state.instNetThrust;
+    state.histPtr = (state.histPtr + 1) % state.histTotal.length;
+  }
+
+  if (camTransition) {
+    camTransition.t = Math.min(1.0, camTransition.t + rawDt * 2.8);
+    const ease = 1 - Math.pow(1 - camTransition.t, 3);
+    camera.position.lerpVectors(camTransition.sp, camTransition.ep, ease);
+    controls.target.lerpVectors(camTransition.st, camTransition.et, ease);
+    if (camTransition.t >= 1.0) camTransition = null;
+  }
+
+  controls.update();
+  renderer.render(scene, camera);
+  drawForceScope();
+  drawSpanScope();
+
+  domAccum += rawDt;
+  if (domAccum >= 0.05) { domAccum = 0; updateTelemetryDOM(); }
+}
+
+solveAerodynamics(0.016, state.pitchDeg * DEG2RAD, 0);
+updateDragonflyVisuals(0.016, state.pitchDeg * DEG2RAD, 0, 0);
+updateTelemetryDOM();
+requestAnimationFrame(animate);
+
+const boot = $('boot-overlay');
+setTimeout(() => { boot.classList.add('hidden'); setTimeout(() => boot.remove(), 500); }, 420);
+</script>
+</body>
+</html>
