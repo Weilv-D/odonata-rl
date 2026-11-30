@@ -101,12 +101,19 @@ def test_classical_controller_hover_stability() -> None:
 
 
 def test_asymmetric_actor_param_budget_and_zero_init() -> None:
-    net = AsymmetricResidualActorCritic(actor_obs_dim=156, critic_obs_dim=187, action_dim=8)
-    assert net.count_actor_parameters() < 50_000
-    x = torch.randn(16, 156)
-    a = net.act_deterministic(x)
-    assert a.shape == (16, 8)
-    assert float(a.abs().max().item()) < 0.15  # Near-zero residual initialization!
+    for enc, h_len in [("tcn", 20), ("gru", 20), ("tcn", 8)]:
+        obs_dim = 42 * h_len
+        net = AsymmetricResidualActorCritic(
+            actor_obs_dim=obs_dim, critic_obs_dim=obs_dim + 31, action_dim=9,
+            frame_dim=42, history_len=h_len, est_dim=8, encoder_type=enc,
+        )
+        assert net.count_actor_parameters() < 50_000
+        x = torch.randn(16, obs_dim)
+        a = net.act_deterministic(x)
+        est = net.estimate_privileged(x)
+        assert a.shape == (16, 9)
+        assert est.shape == (16, 8)
+        assert float(a[:, :8].abs().max().item()) < 0.15  # Near-zero residual initialization!
 
 
 def test_servo_fopdt_sysid_recovery() -> None:
@@ -118,3 +125,33 @@ def test_servo_fopdt_sysid_recovery() -> None:
     assert abs(res.tau_s - 0.024) < 0.003
     assert abs(res.delay_s - 0.010) <= 0.002
     assert res.r2_score > 0.99
+
+
+def test_glide_schmitt_hysteresis_prevents_boundary_chatter() -> None:
+    cfg = OdonataConfig()
+    ctrl = ClassicalDragonflyController(cfg, device="cpu")
+    q = euler_to_quat_yxz(torch.tensor([0.10]), torch.tensor([0.0]), torch.tensor([0.0]))
+    om = torch.zeros((1, 3))
+    goal = FlightGoal(
+        target_pos=torch.tensor([[0.0, 1.8, 0.0]]),
+        target_vel=torch.tensor([[0.0, -0.3, 6.0]]),
+        target_yaw=torch.tensor([0.0]),
+        target_speed=torch.tensor([6.0]),
+        glide_flag=torch.tensor([1.0]),
+        use_pos_ctrl=torch.tensor([0.0]),
+    )
+    # 1) High altitude & fast airspeed -> enters 0 Hz glide
+    cmd_in = ctrl.compute_action(torch.tensor([[0.0, 2.0, 0.0]]), torch.tensor([[0.0, -0.2, 5.8]]), q, om, goal)
+    assert float(cmd_in[0, 0].item()) == 0.0
+
+    # 2) Inside hysteresis band (y_pred = 1.35 m, u = 5.0 m/s) -> stays smoothly in glide
+    cmd_mid = ctrl.compute_action(torch.tensor([[0.0, 1.45, 0.0]]), torch.tensor([[0.0, -0.2, 5.0]]), q, om, goal)
+    assert float(cmd_mid[0, 0].item()) == 0.0
+
+    # 3) Fast sink lookahead drops y_pred < 1.15 m -> exits glide & resumes flapping
+    cmd_out = ctrl.compute_action(torch.tensor([[0.0, 1.35, 0.0]]), torch.tensor([[0.0, -1.2, 5.0]]), q, om, goal)
+    assert float(cmd_out[0, 0].item()) > 2.0
+
+    # 4) Returning to y_pred = 1.35 m (below y_enter = 1.55 m) must NOT re-enter glide (no chatter!)
+    cmd_no_chatter = ctrl.compute_action(torch.tensor([[0.0, 1.45, 0.0]]), torch.tensor([[0.0, -0.2, 5.0]]), q, om, goal)
+    assert float(cmd_no_chatter[0, 0].item()) > 2.0

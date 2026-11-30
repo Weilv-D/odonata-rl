@@ -232,6 +232,18 @@ class VectorizedDragonflySim:
         self._b_idx = torch.arange(self.num_envs, dtype=torch.long, device=dev)
         self._zero_b3 = torch.zeros((self.num_envs, 3), dtype=torch.float32, device=dev)
 
+        # Onboard 500 Hz -> 50 Hz IMU anti-aliasing 2nd-order Butterworth LPF (fc = 12.0 Hz)
+        # Attenuates 14-16.5 Hz flapping fundamental and 28-33 Hz 2nd harmonic well below 25 Hz Nyquist
+        fs_imu = 1.0 / max(self.dt, 1e-5)
+        fc_imu = min(12.0, 0.42 * fs_imu)
+        k_bt = math.tan(math.pi * fc_imu / fs_imu)
+        norm_bt = 1.0 / (1.0 + math.sqrt(2.0) * k_bt + k_bt * k_bt)
+        self._lpf_b0 = k_bt * k_bt * norm_bt
+        self._lpf_b1 = 2.0 * self._lpf_b0
+        self._lpf_b2 = self._lpf_b0
+        self._lpf_a1 = 2.0 * (k_bt * k_bt - 1.0) * norm_bt
+        self._lpf_a2 = (1.0 - math.sqrt(2.0) * k_bt + k_bt * k_bt) * norm_bt
+
         # Coupled aerodynamics & environmental physics toggles
         self.enable_inertial_recoil: bool = True
         self.enable_ground_effect: bool = True
@@ -290,6 +302,17 @@ class VectorizedDragonflySim:
         self.last_stall_ratio = torch.zeros((b,), dtype=torch.float32, device=dev)
         self.last_wake_dw = torch.zeros((b,), dtype=torch.float32, device=dev)
         self.last_body_accel = torch.zeros((b, 3), dtype=torch.float32, device=dev)
+        # 500 Hz anti-aliasing biquad LPF state for IMU gyro & accelerometer
+        self.imu_omega_filt = torch.zeros((b, 3), dtype=torch.float32, device=dev)
+        self.imu_accel_filt = torch.zeros((b, 3), dtype=torch.float32, device=dev)
+        self._imu_w_x1 = torch.zeros((b, 3), dtype=torch.float32, device=dev)
+        self._imu_w_x2 = torch.zeros((b, 3), dtype=torch.float32, device=dev)
+        self._imu_w_y1 = torch.zeros((b, 3), dtype=torch.float32, device=dev)
+        self._imu_w_y2 = torch.zeros((b, 3), dtype=torch.float32, device=dev)
+        self._imu_a_x1 = torch.zeros((b, 3), dtype=torch.float32, device=dev)
+        self._imu_a_x2 = torch.zeros((b, 3), dtype=torch.float32, device=dev)
+        self._imu_a_y1 = torch.zeros((b, 3), dtype=torch.float32, device=dev)
+        self._imu_a_y2 = torch.zeros((b, 3), dtype=torch.float32, device=dev)
         self.last_strip_forces = torch.zeros((b, 4, self.n_strips, 3), dtype=torch.float32, device=dev)
         self.last_strip_aoa_deg = torch.zeros((b, 4, self.n_strips), dtype=torch.float32, device=dev)
         self.last_strip_stalled = torch.zeros((b, 4, self.n_strips), dtype=torch.bool, device=dev)
@@ -392,6 +415,19 @@ class VectorizedDragonflySim:
         self.last_stall_ratio[env_ids] = 0.0
         self.last_wake_dw[env_ids] = 0.0
         self.last_body_accel[env_ids] = 0.0
+        self.imu_omega_filt[env_ids] = 0.0
+        self._imu_w_x1[env_ids] = 0.0
+        self._imu_w_x2[env_ids] = 0.0
+        self._imu_w_y1[env_ids] = 0.0
+        self._imu_w_y2[env_ids] = 0.0
+        # Initialize accelerometer filter to steady gravity specific force in initial body frame
+        R0 = quat_to_rotmat(self.quat[env_ids])
+        g0_body = R0[:, 1, :] * self.cfg.gravity
+        self.imu_accel_filt[env_ids] = g0_body
+        self._imu_a_x1[env_ids] = g0_body
+        self._imu_a_x2[env_ids] = g0_body
+        self._imu_a_y1[env_ids] = g0_body
+        self._imu_a_y2[env_ids] = g0_body
         self.last_strip_forces[env_ids] = 0.0
         self.last_strip_aoa_deg[env_ids] = 0.0
         self.last_strip_stalled[env_ids] = False
@@ -551,10 +587,14 @@ class VectorizedDragonflySim:
         wdot_w = torch.stack([omega_f, omega_f, omega_h, omega_h], dim=-1).unsqueeze(-1)
 
         # Smooth amplitude ramp when transitioning to/from 0 Hz glide
-        # Coupled wing-root servo pitch+amplitude linkage (BionicOpter mechanism):
-        # ensures strong monotonic 3-axis roll/pitch/yaw authority even at the flat high-AoA hover peak!
+        # Coupled wing-root servo amplitude + pitch linkage (BionicOpter mechanism):
+        # hover relies primarily on stroke-amplitude modulation (clean world-vertical force
+        # without post-60 deg drag inversion); cruise transitions to full chordwise pitch trim.
+        u_fwd_for_feath = torch.clamp(-v_air_body[:, 2], min=0.0)
+        cruise_w = 1.0 - torch.exp(-u_fwd_for_feath / 2.2)
         amp_scale = torch.clamp(self.f_act / 2.2, 0.0, 1.0).view(b, 1, 1)
-        amp_mod = torch.clamp(1.0 + 0.72 * self.theta_act, 0.55, 1.45).unsqueeze(-1)
+        amp_gain = (1.10 - 0.45 * cruise_w).view(b, 1)
+        amp_mod = torch.clamp(1.0 + amp_gain * self.theta_act, 0.48, 1.55).unsqueeze(-1)
         amp_eff = self.t_amp_nom * amp_scale * amp_mod  # (B, 4, 1)
 
         cos_psi = torch.cos(psi_w)
@@ -588,8 +628,6 @@ class VectorizedDragonflySim:
         #   - Hover (U_fwd -> 0): downstroke stays nearly horizontal (high AoA ~65 deg so upward-aft drag
         #     balances forward LEV lift, Wang 2004 JEB), while upstroke rotates the root spar ~112 deg
         #     so the wing slices edgewise (alpha ~ -8 deg) along the inclined stroke plane (phi_up ~ -122 deg).
-        u_fwd_for_feath = torch.clamp(-v_air_body[:, 2], min=0.0)
-        cruise_w = 1.0 - torch.exp(-u_fwd_for_feath / 2.2)
         freq_ratio = torch.clamp(self.f_act / cfg.feather_freq_ref, 0.0, 1.15)
         hover_act = torch.clamp(self.f_act / 8.0, 0.0, 1.0)
         pron_amp = (cfg.feather_amp_nom * freq_ratio * cruise_w).view(b, 1, 1)
@@ -603,9 +641,11 @@ class VectorizedDragonflySim:
         up_deriv = torch.where(sin_psi < 0.0, -cos_psi, torch.zeros_like(cos_psi))
 
         # Rigid root-servo rotation (0.88) + mild passive aeroelastic spanwise twist (0.12*s)
+        # In hover, attenuate direct chord bias so stroke-amplitude modulation avoids post-60 deg drag inversion
+        theta_pitch_eff = self.theta_act * (0.22 + 0.78 * cruise_w).view(b, 1)
         rigid_tw = 0.88 + 0.12 * self.t_s.unsqueeze(0)
         theta_loc = (
-            self.theta_act.unsqueeze(-1)
+            theta_pitch_eff.unsqueeze(-1)
             + self.t_builtin_tw.unsqueeze(0)
             + (-pron_amp * down_mask + sup_amp * up_mask) * rigid_tw
         )
@@ -773,9 +813,10 @@ class VectorizedDragonflySim:
         # Anisotropic fuselage drag (streamlined in Z, bluffer in X/Y)
         F_body_drag = 0.5 * cfg.rho * v_air_mag * v_air_body * self._drag_area
 
-        # Abdomen effective airflow includes fuselage airspeed, wing downwash, and v_rel_rot = -omega x r_tail
+        # Abdomen effective airflow includes fuselage airspeed, flapping downwash slipstream, and -omega x r_tail
         mean_dw = torch.clamp(w_ind_fore.mean(dim=(1, 2)), -2.0, 4.0)
-        v_tail_z = -v_air_body[:, 2]  # forward airspeed
+        v_slip = 1.35 * v_hover_ind * hover_act
+        v_tail_z = -v_air_body[:, 2] + v_slip  # forward airspeed + wing-wake slipstream across abdomen
         v_tail_y = v_air_body[:, 1] - 0.35 * mean_dw - self.omega[:, 0] * cfg.abdomen_arm
         v_tail_x = v_air_body[:, 0] + self.omega[:, 1] * cfg.abdomen_arm
         v_tail_eff = torch.sqrt(v_tail_z * v_tail_z + v_tail_y * v_tail_y + v_tail_x * v_tail_x + 0.6)
@@ -785,7 +826,7 @@ class VectorizedDragonflySim:
         alpha_tail_p = torch.clamp(torch.atan2(v_tail_y, torch.clamp(v_tail_z, min=0.5)) - self.abd_act[:, 0], -0.7, 0.7)
         alpha_tail_y = torch.clamp(torch.atan2(v_tail_x, torch.clamp(v_tail_z, min=0.5)) - self.abd_act[:, 1], -0.7, 0.7)
         F_tail_y = q_tail * 2.4 * alpha_tail_p
-        F_tail_x = q_tail * 2.2 * alpha_tail_y
+        F_tail_x = q_tail * 2.8 * alpha_tail_y
         F_tail_b = torch.stack([F_tail_x, F_tail_y, torch.zeros_like(F_tail_y)], dim=-1)
 
         # Tail moment at z = -abdomen_arm: tau_x = -(-arm)*F_y = +arm*F_y; tau_y = (-arm)*F_x
@@ -863,9 +904,34 @@ class VectorizedDragonflySim:
             dq = torch.cat([dq_w, dq_xyz], dim=-1)
             self.quat = quat_normalize(quat_mul(self.quat, dq))
 
-        # 8) Store telemetry
+        # 8) Store telemetry & update 500 Hz onboard IMU anti-aliasing LPF
+        w_y0 = (
+            self._lpf_b0 * self.omega
+            + self._lpf_b1 * self._imu_w_x1
+            + self._lpf_b2 * self._imu_w_x2
+            - self._lpf_a1 * self._imu_w_y1
+            - self._lpf_a2 * self._imu_w_y2
+        )
+        self._imu_w_x2, self._imu_w_x1 = self._imu_w_x1, self.omega
+        self._imu_w_y2, self._imu_w_y1 = self._imu_w_y1, w_y0
+        self.imu_omega_filt = w_y0
+
+        a_y0 = (
+            self._lpf_b0 * self.last_body_accel
+            + self._lpf_b1 * self._imu_a_x1
+            + self._lpf_b2 * self._imu_a_x2
+            - self._lpf_a1 * self._imu_a_y1
+            - self._lpf_a2 * self._imu_a_y2
+        )
+        self._imu_a_x2, self._imu_a_x1 = self._imu_a_x1, self.last_body_accel
+        self._imu_a_y2, self._imu_a_y1 = self._imu_a_y1, a_y0
+        self.imu_accel_filt = a_y0
+
         aoa_deg = alpha_eff * RAD2DEG
-        stalled = (torch.abs(aoa_deg) > 19.0) & (u_fwd.view(b, 1, 1) > 2.2)
+        # Regime-aware stall criterion: static airfoil stall (~18 deg) in glide/low-freq,
+        # transitioning to high-AoA LEV detachment (~42 deg) during active flapping.
+        stall_aoa_thresh = (18.0 + 24.0 * hover_act).view(b, 1, 1)
+        stalled = (torch.abs(aoa_deg) > stall_aoa_thresh) & (u_fwd.view(b, 1, 1) > 2.4)
 
         # World-frame lift (vertical +Y force) & body-frame forward thrust
         lift_fore_b = dF_y[:, 0:2, :].sum(dim=(1, 2))

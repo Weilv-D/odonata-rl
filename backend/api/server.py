@@ -150,7 +150,7 @@ class LiveDigitalTwinSession:
         self._ctrl_sub_idx: int = 0
         self._power_acc: float = 0.0
         self._stall_acc: float = 0.0
-        self._auto_step_ctx: Optional[Tuple[FlightGoal, torch.Tensor, torch.Tensor, torch.Tensor]] = None
+        self._auto_step_ctx: Optional[Tuple[FlightGoal, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None
         self._custom_goal: Optional[FlightGoal] = None
         self._custom_eff_alpha: float = 0.0
         self._last_eff_alpha: float = self.alpha_rl if self.policy_loaded else 0.0
@@ -162,7 +162,16 @@ class LiveDigitalTwinSession:
     def _try_load_policy(self) -> None:
         if CKPT_PATH.exists():
             try:
-                self.policy = load_policy_checkpoint(CKPT_PATH, device=self.device)
+                pol = load_policy_checkpoint(CKPT_PATH, device=self.device)
+                if pol.actor_obs_dim != self.env.actor_obs_dim or pol.action_dim != self.env.action_dim:
+                    logger.warning(
+                        "Checkpoint %s obs/act dims (%d/%d) do not match env (%d/%d); falling back to classical.",
+                        CKPT_PATH, pol.actor_obs_dim, pol.action_dim, self.env.actor_obs_dim, self.env.action_dim,
+                    )
+                    self.policy = None
+                    self.policy_loaded = False
+                    return
+                self.policy = pol
                 self.policy_loaded = True
             except Exception as exc:
                 logger.warning("Failed to load policy checkpoint %s: %s", CKPT_PATH, exc)
@@ -491,6 +500,11 @@ class LiveDigitalTwinSession:
             vx = (dx / max(horiz, 1e-4)) * des_spd if horiz > 0.35 else 0.0
             vz = (dz / max(horiz, 1e-4)) * des_spd if horiz > 0.35 else 0.0
 
+            next_wp = (
+                self.waypoints[(self.waypoint_idx + 1) % len(self.waypoints)]
+                if (self.waypoint_patrol and len(self.waypoints) >= 2 and horiz < 1.5)
+                else wp
+            )
             goal = FlightGoal(
                 target_pos=torch.tensor([wp], dtype=torch.float32, device=dev),
                 target_vel=torch.tensor([[vx, 0.0, vz]], dtype=torch.float32, device=dev),
@@ -498,6 +512,7 @@ class LiveDigitalTwinSession:
                 target_speed=torch.tensor([des_spd], dtype=torch.float32, device=dev),
                 glide_flag=torch.tensor([0.0], dtype=torch.float32, device=dev),
                 use_pos_ctrl=torch.tensor([1.0], dtype=torch.float32, device=dev),
+                lookahead_pos=torch.tensor([next_wp], dtype=torch.float32, device=dev),
             )
             eff_alpha = self.alpha_rl if self.policy is not None else 0.0
             return goal, eff_alpha, False
@@ -621,26 +636,28 @@ class LiveDigitalTwinSession:
         return goal, eff_alpha, False
 
     def _begin_custom_goal_control(self, goal: FlightGoal, eff_alpha: float) -> None:
-        """Compute 50 Hz base + Residual RL command for a custom RC/Waypoint FlightGoal."""
+        """Compute 50 Hz dynamically gated base + Residual RL command for a custom RC/Waypoint FlightGoal."""
         env = self.env
         sim = env.sim
+        env.alpha_rl = eff_alpha
         # Refresh latest frame's goal error cleanly before Actor forward pass
         env.obs_history[:, -1, :] = env._build_sensor_frame(goal)
         obs_a = env.obs_history.reshape(1, env.actor_obs_dim)
 
         u_base = env.base_ctrl.compute_action(sim.pos, sim.vel, sim.quat, sim.omega, goal)
         if eff_alpha > 1e-6 and self.policy is not None:
-            res_act = torch.clamp(self.policy.act_deterministic(obs_a), -1.0, 1.0)
+            raw_act = torch.clamp(self.policy.act_deterministic(obs_a), -1.0, 1.0)
         else:
-            res_act = torch.zeros((1, 8), device=self.device)
+            raw_act = torch.zeros((1, env.action_dim), device=self.device)
 
-        u_total = env.clamp_command(u_base + eff_alpha * (res_act * env.res_scale.unsqueeze(0)))
+        u_total, res_8, g_base = env.combine_base_and_residual(u_base, raw_act)
 
         env.last_base_cmd = u_base
-        env.prev_res_action = res_act
+        env.prev_res_action = res_8
+        env.prev_base_gate = g_base
         self.last_cmd = u_total
         self.last_base_cmd = u_base
-        self.last_res_action = res_act
+        self.last_res_action = res_8
         self.last_goal_pos = [round(float(x), 4) for x in goal.target_pos[0].tolist()]
         self.last_goal_speed = round(float(goal.target_speed[0].item()), 2)
         self.last_glide_flag = bool(goal.glide_flag[0].item() > 0.5)
@@ -777,7 +794,7 @@ class LiveDigitalTwinSession:
                         res_act = (
                             self.policy.act_deterministic(self.obs_a)
                             if (eff_alpha > 1e-6 and self.policy is not None)
-                            else torch.zeros((1, 8))
+                            else torch.zeros((1, self.env.action_dim))
                         )
                         self._auto_step_ctx = self.env.begin_control_step(res_act)
                         self._sched_gust = sim.wind_gust.clone()
@@ -785,7 +802,7 @@ class LiveDigitalTwinSession:
                         self._stall_acc = 0.0
                         self.last_cmd = self._auto_step_ctx[1]
                         self.last_base_cmd = self._auto_step_ctx[2]
-                        self.last_res_action = res_act
+                        self.last_res_action = self._auto_step_ctx[3]
                         goal = self._auto_step_ctx[0]
                         self.last_goal_pos = [round(float(x), 4) for x in goal.target_pos[0].tolist()]
                         self.last_goal_speed = round(float(goal.target_speed[0].item()), 2)
@@ -803,12 +820,12 @@ class LiveDigitalTwinSession:
 
                     if self._ctrl_sub_idx >= self.env.substeps:
                         self._ctrl_sub_idx = 0
-                        goal_c, u_tot_c, u_base_c, res_clip_c = self._auto_step_ctx
+                        goal_c, u_tot_c, u_base_c, res_clip_c, g_base_c = self._auto_step_ctx
                         mean_p = torch.tensor([self._power_acc / self.env.substeps], dtype=torch.float32, device=self.device)
                         mean_s = torch.tensor([self._stall_acc / self.env.substeps], dtype=torch.float32, device=self.device)
                         self.obs_a, _, _, done, _ = self.env.finish_control_step(
                             goal_c, u_tot_c, u_base_c, res_clip_c, mean_p, mean_s,
-                            auto_reset=True, forced_task_on_reset=self.task_id,
+                            base_gate=g_base_c, auto_reset=True, forced_task_on_reset=self.task_id,
                         )
                         self._auto_step_ctx = None
                         if bool(done[0].item()) and 0 <= self.fault_wing <= 3:

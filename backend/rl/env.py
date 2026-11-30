@@ -6,15 +6,20 @@ Covers all 4 benchmark flight tasks in one unified goal-conditioned POMDP:
   2 (AGILE_TRAJ)    : 3D Figure-8 agile trajectory tracking & coordinated banked turns
   3 (STALL_FAULT)   : High-AoA stall upset recovery & mid-flight single-servo degradation
 
-Observation space (Asymmetric Actor-Critic):
-  - Actor obs  : H=6 stacked frames of realistic noisy onboard sensors ONLY (6 * 26 = 156 dims)
-                 (zero wind/wake/fault leakage -> strictly real-hardware deployable!)
-  - Critic obs : Current actor frame + privileged simulator ground truth (wind, wake downwash,
+Observation space (Asymmetric Actor-Critic + Identifiable RMA Estimator):
+  - Actor obs  : H stacked frames (default H=20 -> 0.40 s @ 50 Hz) of 500 Hz anti-aliased
+                 onboard IMU/VIO sensors + slow CPG envelope state + alpha_RL + causal prev action
+                 (H * 42 dims; strictly hardware deployable, zero high-freq psi_f aliasing)
+  - Critic obs : Actor history + 31-dim privileged simulator ground truth (wind, wake downwash,
                  servo health/stuck state, DR physics params, task one-hot, base action)
+  - Est target : 8-dim physically identifiable latent target (3D wind, effective lift-to-weight
+                 ratio aero_scale/mass_scale, 4-wing servo health)
 
-Action space (Residual Policy Learning):
-  - Normalized residual a_res in [-1, 1]^8
-  - u_total = clip(u_base(s) + alpha_RL * (scale_res * a_res))
+Action space (Dynamic-Gated Residual Policy Learning, 9-DoF):
+  - a[0:8] in [-1, 1]^8 : 8-DoF cycle-envelope residual commands (smoothly realized by 500 Hz CPG)
+  - a[8]   in [-1, 1]   : dynamic base-mixer attenuation gate g_base in [0.15, 1.0]
+  - eff_gate = 1 - alpha_RL * (1 - g_base)  (strictly 1.0 when alpha_RL = 0.0!)
+  - u_total  = clip(u_base_gated + alpha_RL * (scale_res * a[0:8]))
 """
 from __future__ import annotations
 
@@ -52,12 +57,13 @@ class OdonataResidualEnv:
         cfg: OdonataConfig,
         num_envs: int = 512,
         device: str | torch.device = "cpu",
-        control_dt: float = 0.02,      # 50 Hz RL control loop
-        physics_dt: float = 0.002,     # 500 Hz unsteady physics (10 substeps / RL step)
-        history_len: int = 6,
+        control_dt: float = 0.02,      # 50 Hz cycle-envelope RL control loop
+        physics_dt: float = 0.002,     # 500 Hz continuous CPG & unsteady physics (10 substeps / RL step)
+        history_len: int = 20,         # 0.40 s @ 50 Hz (~5-6 flapping cycles)
         episode_length_s: float = 10.0,
         alpha_rl: float = 1.0,
         sensor_noise: bool = True,
+        randomize_alpha: bool = False,
     ) -> None:
         self.cfg = cfg
         self.num_envs = num_envs
@@ -67,34 +73,37 @@ class OdonataResidualEnv:
         self.substeps = max(1, int(round(control_dt / physics_dt)))
         self.history_len = history_len
         self.max_steps = int(round(episode_length_s / control_dt))
-        self.alpha_rl = alpha_rl
+        self._alpha_rl = float(alpha_rl)
+        self.alpha_rl_env = torch.full((num_envs,), float(alpha_rl), dtype=torch.float32, device=self.device)
+        self.randomize_alpha = randomize_alpha
         self.sensor_noise = sensor_noise
 
         self.sim = VectorizedDragonflySim(cfg, num_envs=num_envs, dt=physics_dt, device=self.device)
         self.base_ctrl = ClassicalDragonflyController(cfg, device=self.device)
 
-        # Residual physical action bounds (8-DoF)
+        # Residual physical action bounds (8-DoF cycle-envelope modulation)
         self.res_scale = torch.tensor(
             [
-                3.5,               # df_cmd [Hz]
+                4.8,               # df_cmd [Hz]
                 90.0,              # ddphi_cmd [deg]
-                16.0 * DEG2RAD,    # dtheta_FL [rad]
-                16.0 * DEG2RAD,    # dtheta_FR [rad]
-                16.0 * DEG2RAD,    # dtheta_HL [rad]
-                16.0 * DEG2RAD,    # dtheta_HR [rad]
-                15.0 * DEG2RAD,    # dabd_pitch [rad]
-                15.0 * DEG2RAD,    # dabd_yaw [rad]
+                22.0 * DEG2RAD,    # dtheta_FL [rad]
+                22.0 * DEG2RAD,    # dtheta_FR [rad]
+                22.0 * DEG2RAD,    # dtheta_HL [rad]
+                22.0 * DEG2RAD,    # dtheta_HR [rad]
+                18.0 * DEG2RAD,    # dabd_pitch [rad]
+                18.0 * DEG2RAD,    # dabd_yaw [rad]
             ],
             dtype=torch.float32,
             device=self.device,
         )
 
-        # Observation dimensions
-        self.frame_dim = 26
-        self.actor_obs_dim = self.frame_dim * self.history_len  # 156
+        # Observation & action dimensions
+        self.frame_dim = 42
+        self.actor_obs_dim = self.frame_dim * self.history_len
         self.priv_dim = 31
-        self.critic_obs_dim = self.actor_obs_dim + self.priv_dim  # 187
-        self.action_dim = 8
+        self.est_dim = 8  # [wind_x, wind_y, wind_z, lift_to_weight_ratio, h_FL, h_FR, h_HL, h_HR]
+        self.critic_obs_dim = self.actor_obs_dim + self.priv_dim
+        self.action_dim = 9  # 8-DoF envelope residuals + 1 dynamic base-mixer attenuation gate
 
         # Per-env task & episode buffers
         self.curriculum_level = 1.0
@@ -102,6 +111,7 @@ class OdonataResidualEnv:
         self.step_count = torch.zeros((num_envs,), dtype=torch.long, device=self.device)
         self.ep_time = torch.zeros((num_envs,), dtype=torch.float32, device=self.device)
         self.prev_res_action = torch.zeros((num_envs, 8), dtype=torch.float32, device=self.device)
+        self.prev_base_gate = torch.ones((num_envs,), dtype=torch.float32, device=self.device)
         self.last_base_cmd = torch.zeros((num_envs, 8), dtype=torch.float32, device=self.device)
         self.obs_history = torch.zeros((num_envs, history_len, self.frame_dim), dtype=torch.float32, device=self.device)
 
@@ -121,6 +131,15 @@ class OdonataResidualEnv:
         self.anchor_pos = torch.zeros((num_envs, 3), dtype=torch.float32, device=self.device)
         self.traj_phase = torch.zeros((num_envs,), dtype=torch.float32, device=self.device)
 
+    @property
+    def alpha_rl(self) -> float:
+        return self._alpha_rl
+
+    @alpha_rl.setter
+    def alpha_rl(self, value: float) -> None:
+        self._alpha_rl = float(max(0.0, min(1.0, value)))
+        self.alpha_rl_env.fill_(self._alpha_rl)
+
     def set_curriculum(self, level: float) -> None:
         self.curriculum_level = float(max(0.0, min(1.0, level)))
 
@@ -131,6 +150,7 @@ class OdonataResidualEnv:
         t = self.ep_time
 
         t_pos = self.anchor_pos.clone()
+        t_look = self.anchor_pos.clone()
         t_vel = torch.zeros((b, 3), dtype=torch.float32, device=dev)
         t_yaw = torch.zeros((b,), dtype=torch.float32, device=dev)
         t_spd = torch.zeros((b,), dtype=torch.float32, device=dev)
@@ -140,7 +160,7 @@ class OdonataResidualEnv:
         # Task 0: Hover + Gust -> stay at anchor_pos [0, 2.0, 0], zero vel
         # (already default!)
 
-        # Task 1: Full-Envelope Transition (Hover 0 -> Cruise 5.5 -> Glide 7.2 -> Cruise 5.0 -> Hover 0)
+        # Task 1: Full-Envelope Transition (Hover 0 -> Cruise 5.5 -> Glide 6.8 -> Cruise 5.0 -> Hover 0)
         m1 = self.task_id == TASK_ENVELOPE_TRANS
         if torch.any(m1):
             t1 = t[m1]
@@ -160,26 +180,30 @@ class OdonataResidualEnv:
                 ),
             )
             glide1 = ((t1 >= 5.0) & (t1 < 7.2)).float()
-            # Keep altitude gently gliding down -0.35 m/s in glide, level otherwise
+            # Keep altitude gently gliding down -0.30 m/s in glide, level otherwise
             vy1 = torch.where(glide1 > 0.5, torch.full_like(t1, -0.30), torch.zeros_like(t1))
             t_spd[m1] = spd1
             g_flg[m1] = glide1
             u_pos[m1] = 0.0  # direct velocity & altitude tracking
-            # Track altitude via target_vel y = 0.8*(y_ref - y) + vy1
             y_ref = torch.clamp(2.5 - 0.30 * torch.clamp(t1 - 5.0, 0.0, 2.2), min=1.4)
-            t_vel[m1, 0] = -0.6 * self.sim.pos[m1, 0]  # keep centerline X=0
-            t_vel[m1, 1] = torch.clamp(1.2 * (y_ref - self.sim.pos[m1, 1]) + vy1, -2.0, 2.0)
+            t_vel[m1, 0] = -0.8 * self.sim.pos[m1, 0]  # keep centerline X=0
+            t_vel[m1, 1] = torch.clamp(1.3 * (y_ref - self.sim.pos[m1, 1]) + vy1, -2.0, 2.0)
             t_vel[m1, 2] = spd1
+            # True cross-track + altitude target (zero artificial longitudinal offset)
             t_pos[m1, 0] = 0.0
             t_pos[m1, 1] = y_ref
-            t_pos[m1, 2] = self.sim.pos[m1, 2] + spd1 * 0.5
+            t_pos[m1, 2] = self.sim.pos[m1, 2]
+            t_look[m1, 0] = 0.0
+            t_look[m1, 1] = torch.clamp(y_ref + vy1 * 0.35, min=1.4)
+            t_look[m1, 2] = self.sim.pos[m1, 2] + spd1 * 0.35
 
-        # Task 2: 3D Agile Figure-8 Trajectory & Banked Turns
+        # Task 2: 3D Agile Figure-8 Trajectory & Banked Turns (with 0.35s turn lookahead)
         m2 = self.task_id == TASK_AGILE_TRAJ
         if torch.any(m2):
             c = max(0.35, self.curriculum_level)
             w = 0.45 * c
             ang = w * t[m2] + self.traj_phase[m2]
+            ang_f = ang + w * 0.35
             rx = 2.4 * c
             rz = 3.6 * c
             ry = 0.40 * c
@@ -188,21 +212,26 @@ class OdonataResidualEnv:
             py = 2.0 + ry * torch.sin(ang)
             pz = rz * torch.sin(ang)
 
+            lx = rx * torch.sin(2.0 * ang_f)
+            ly = 2.0 + ry * torch.sin(ang_f)
+            lz = rz * torch.sin(ang_f)
+
             vx = 2.0 * rx * w * torch.cos(2.0 * ang)
             vy = ry * w * torch.cos(ang)
             vz = rz * w * torch.cos(ang)
 
             t_pos[m2] = torch.stack([px, py, pz], dim=-1)
+            t_look[m2] = torch.stack([lx, ly, lz], dim=-1)
             t_vel[m2] = torch.stack([vx, vy, vz], dim=-1)
             t_yaw[m2] = torch.atan2(vx, vz)
             t_spd[m2] = torch.sqrt(vx * vx + vz * vz + 1e-6)
             u_pos[m2] = 1.0
 
         # Task 3: Stall Recovery & Single-Servo Fault Tolerance
-        # Hold steady cruise/hover trajectory while surviving stall upset or servo degradation
         m3 = self.task_id == TASK_STALL_FAULT
         if torch.any(m3):
             t_pos[m3] = self.anchor_pos[m3]
+            t_look[m3] = self.anchor_pos[m3]
             t_vel[m3] = 0.0
             t_spd[m3] = 0.0
             u_pos[m3] = 1.0
@@ -214,6 +243,7 @@ class OdonataResidualEnv:
             target_speed=t_spd,
             glide_flag=g_flg,
             use_pos_ctrl=u_pos,
+            lookahead_pos=t_look,
         )
 
     def reset(
@@ -267,7 +297,17 @@ class OdonataResidualEnv:
         self.step_count[env_ids] = 0
         self.ep_time[env_ids] = 0.0
         self.prev_res_action[env_ids] = 0.0
+        self.prev_base_gate[env_ids] = 1.0
         self.fault_applied[env_ids] = False
+        self.base_ctrl.reset(env_ids)
+
+        # Optional alpha_RL safety-fade domain randomization during training
+        if self.randomize_alpha and (not eval_mode):
+            u_a = torch.rand(n, device=dev)
+            rand_alpha = 0.25 + 0.75 * torch.rand(n, device=dev)
+            self.alpha_rl_env[env_ids] = torch.where(u_a < 0.60, torch.ones(n, device=dev), rand_alpha)
+        else:
+            self.alpha_rl_env[env_ids] = self._alpha_rl
 
         # Configure per-task initial conditions, gusts, turbulence & faults
         tids = self.task_id[env_ids]
@@ -354,30 +394,29 @@ class OdonataResidualEnv:
                 goal.target_pos[env_ids], goal.target_vel[env_ids], goal.target_yaw[env_ids],
                 goal.target_speed[env_ids], goal.glide_flag[env_ids], goal.use_pos_ctrl[env_ids],
             ),
+            update_latch=False,
         )
         frame = self._build_sensor_frame(goal)
         self.obs_history[env_ids] = frame[env_ids].unsqueeze(1).expand(-1, self.history_len, -1).clone()
         return self._get_obs(goal)
 
     def _build_sensor_frame(self, goal: FlightGoal) -> torch.Tensor:
-        """Build 26-dim realistic onboard sensor frame (strictly NO privileged info!)."""
-        b = self.num_envs
-        dev = self.device
+        """Build 42-dim anti-aliased onboard sensor + envelope + causal action frame."""
         R = quat_to_rotmat(self.sim.quat)
         Rt = R.transpose(-1, -2)
 
-        # Gravity direction in body frame: R^T [0, -1, 0]
-        g_body = -R[:, 1, :]  # exact 2nd row of R transposed = -R[:, 1, :]
-        omega_obs = self.sim.omega / 10.0
-        accel_obs = torch.clamp(self.sim.last_body_accel / 20.0, -2.0, 2.0)
-        vel_body = torch.bmm(Rt, self.sim.vel.unsqueeze(-1)).squeeze(-1) / 10.0
+        # Gravity direction in body frame + 500 Hz anti-aliased IMU gyro/accel (fc=12 Hz Butterworth)
+        g_body = -R[:, 1, :]
+        omega_obs = self.sim.imu_omega_filt / 10.0
+        accel_obs = torch.clamp(self.sim.imu_accel_filt / 20.0, -2.0, 2.0)
+        vel_body = torch.bmm(Rt, self.sim.vel.unsqueeze(-1)).squeeze(-1) / 8.0
 
         if self.sensor_noise:
             omega_obs = omega_obs + torch.randn_like(omega_obs) * 0.008
             accel_obs = accel_obs + torch.randn_like(accel_obs) * 0.015
             vel_body = vel_body + torch.randn_like(vel_body) * 0.012
 
-        # Goal position & velocity error expressed in yaw-aligned heading frame
+        # Goal position, lookahead & velocity error expressed in yaw-aligned heading frame
         _, _, yaw = quat_to_euler_yxz(self.sim.quat)
         cy, sy = torch.cos(yaw), torch.sin(yaw)
 
@@ -390,7 +429,29 @@ class OdonataResidualEnv:
             ],
             dim=-1,
         )
-        pe_obs = torch.clamp(pe_h / 3.0, -1.5, 1.5) * goal.use_pos_ctrl.unsqueeze(-1)
+        # Keep altitude & cross-track error visible even when use_pos_ctrl=0 (mask only longitudinal z)
+        pos_mask = torch.stack(
+            [
+                torch.ones_like(goal.use_pos_ctrl),
+                torch.ones_like(goal.use_pos_ctrl),
+                goal.use_pos_ctrl,
+            ],
+            dim=-1,
+        )
+        pe_fine = torch.tanh(pe_h / 0.8) * pos_mask
+        pe_coarse = torch.tanh(pe_h / 4.5) * pos_mask
+
+        look_pos = goal.lookahead_pos if goal.lookahead_pos is not None else goal.target_pos
+        le = look_pos - self.sim.pos
+        le_h = torch.stack(
+            [
+                le[:, 0] * cy - le[:, 2] * sy,
+                le[:, 1],
+                le[:, 0] * sy + le[:, 2] * cy,
+            ],
+            dim=-1,
+        )
+        look_obs = torch.tanh(le_h / 4.0)
 
         ve = goal.target_vel - self.sim.vel
         ve_h = torch.stack(
@@ -401,32 +462,51 @@ class OdonataResidualEnv:
             ],
             dim=-1,
         )
-        ve_obs = torch.clamp(ve_h / 5.0, -1.5, 1.5)
+        ve_obs = torch.tanh(ve_h / 4.0)
 
         yaw_err = torch.atan2(torch.sin(goal.target_yaw - yaw), torch.cos(goal.target_yaw - yaw))
         dphi_rad = self.sim.psi_h - self.sim.psi_f
+        f_obs = (self.sim.f_act / self.cfg.freq_max).unsqueeze(-1)
 
-        # Compact 26-dim frame
+        # Compact 42-dim closed-loop envelope frame (omits high-freq psi_f to avoid intra-stroke aliasing)
         frame = torch.cat(
             [
                 g_body,                                            # 3
-                torch.clamp(omega_obs, -2.5, 2.5),                 # 3
-                accel_obs,                                         # 3
+                torch.clamp(omega_obs, -2.5, 2.5),                 # 3 (anti-aliased gyro)
+                accel_obs,                                         # 3 (anti-aliased accel)
                 torch.clamp(vel_body, -2.0, 2.0),                  # 3
-                pe_obs,                                            # 3
+                pe_fine,                                           # 3
+                pe_coarse,                                         # 3
                 ve_obs,                                            # 3
+                look_obs,                                          # 3
                 torch.sin(yaw_err).unsqueeze(-1),                  # 1
                 torch.cos(yaw_err).unsqueeze(-1),                  # 1
                 (goal.target_speed / 8.0).unsqueeze(-1),           # 1
                 goal.glide_flag.unsqueeze(-1),                     # 1
-                torch.sin(self.sim.psi_f).unsqueeze(-1),           # 1
-                torch.cos(self.sim.psi_f).unsqueeze(-1),           # 1
-                torch.sin(dphi_rad).unsqueeze(-1),                 # 1
+                goal.use_pos_ctrl.unsqueeze(-1),                   # 1
+                torch.sin(dphi_rad).unsqueeze(-1),                 # 1 (slow envelope dPhi)
                 torch.cos(dphi_rad).unsqueeze(-1),                 # 1
+                f_obs,                                             # 1 (slow envelope freq)
+                self.alpha_rl_env.unsqueeze(-1),                   # 1 (known CH6 safety gain)
+                self.prev_res_action,                              # 8 (causal prev 8-DoF residual)
+                self.prev_base_gate.unsqueeze(-1),                 # 1 (causal prev base gate)
             ],
             dim=-1,
         )
         return frame
+
+    def get_privileged_targets(self) -> torch.Tensor:
+        """Return 8-dim physically identifiable RMA targets (resolves mass vs aero nullspace)."""
+        wind_total = self.sim.wind_base + self.sim.wind_turb + self.sim.wind_gust
+        tw_ratio = (self.sim.aero_scale / torch.clamp(self.sim.mass_scale, min=0.5) - 1.0) * 3.0
+        return torch.cat(
+            [
+                torch.clamp(wind_total / 4.0, -2.0, 2.0),          # 3: external wind [wx, wy, wz]
+                torch.clamp(tw_ratio, -2.0, 2.0).unsqueeze(-1),    # 1: identifiable lift-to-weight ratio
+                self.sim.servo_health,                             # 4: per-wing servo health [FL, FR, HL, HR]
+            ],
+            dim=-1,
+        )
 
     def _get_obs(self, goal: FlightGoal) -> Tuple[torch.Tensor, torch.Tensor]:
         b = self.num_envs
@@ -487,13 +567,44 @@ class OdonataResidualEnv:
             dim=-1,
         )
 
+    @staticmethod
+    def decode_base_gate(action: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Split 9-DoF policy action into (res_8 in [-1, 1]^8, g_base in [0.15, 1.0]).
+
+        Accepts legacy 8-DoF tensors cleanly (defaults g_base = 1.0).
+        """
+        res_8 = torch.clamp(action[:, :8], -1.0, 1.0)
+        if action.shape[-1] >= 9:
+            a_gate = torch.clamp(action[:, 8], -1.0, 1.0)
+            g_base = 1.0 - 0.85 * torch.sigmoid(2.5 * a_gate - 0.6)
+        else:
+            g_base = torch.ones((action.shape[0],), dtype=action.dtype, device=action.device)
+        return res_8, g_base
+
+    def combine_base_and_residual(
+        self,
+        u_base: torch.Tensor,
+        action: torch.Tensor,
+        alpha_env: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Blend classical safety backbone with dynamic base-mixer gate and 8-DoF residual.
+
+        Guarantees exact u_total == u_base whenever alpha_env == 0.0.
+        """
+        res_8, g_base = self.decode_base_gate(action)
+        a_vec = self.alpha_rl_env if alpha_env is None else alpha_env
+        eff_gate = 1.0 - a_vec * (1.0 - g_base)
+        u_base_gated = u_base.clone()
+        u_base_gated[:, 2:8] = u_base[:, 2:8] * eff_gate.unsqueeze(-1)
+        u_total = self.clamp_command(u_base_gated + a_vec.unsqueeze(-1) * (res_8 * self.res_scale.unsqueeze(0)))
+        return u_total, res_8, eff_gate
+
     @torch.no_grad()
     def begin_control_step(
         self,
         res_action: torch.Tensor,
-    ) -> Tuple[FlightGoal, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Prepare one 50 Hz RL step: goal, scheduled gust/fault, base action, and clamped command."""
-        res_clipped = torch.clamp(res_action, -1.0, 1.0)
+    ) -> Tuple[FlightGoal, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Prepare one 50 Hz RL step: goal, scheduled gust/fault, base action, and gated command."""
         goal = self._compute_goal()
 
         # 1) Update scheduled 1-cos discrete gust pulse
@@ -512,11 +623,11 @@ class OdonataResidualEnv:
             self.sim.servo_stuck_val[idx_f, w_idx] = self.fault_stuck_rad[idx_f]
             self.fault_applied[idx_f] = True
 
-        # 3) Compute classical baseline action & combine with Residual RL action
+        # 3) Compute classical baseline action & combine with dynamically gated Residual RL action
         u_base = self.base_ctrl.compute_action(self.sim.pos, self.sim.vel, self.sim.quat, self.sim.omega, goal)
         self.last_base_cmd = u_base
-        u_total = self.clamp_command(u_base + self.alpha_rl * (res_clipped * self.res_scale.unsqueeze(0)))
-        return goal, u_total, u_base, res_clipped
+        u_total, res_8, g_base = self.combine_base_and_residual(u_base, res_action)
+        return goal, u_total, u_base, res_8, g_base
 
     @torch.no_grad()
     def finish_control_step(
@@ -527,59 +638,81 @@ class OdonataResidualEnv:
         res_clipped: torch.Tensor,
         mean_power: torch.Tensor,
         mean_stall: torch.Tensor,
+        base_gate: Optional[torch.Tensor] = None,
         auto_reset: bool = True,
         forced_task_on_reset: Optional[int] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Dict[str, torch.Tensor]]:
         """Finalize one 50 Hz RL step: reward, termination, history shift, and auto-reset."""
         self.step_count += 1
         self.ep_time += self.control_dt
+        g_base = base_gate if base_gate is not None else torch.ones(self.num_envs, device=self.device)
 
-        # 5) Compute Multi-Task Reward (Tracking + Stability + Aerodynamic Efficiency + Smoothness)
+        # 5) Compute Multi-Scale Dense Tracking + Regime-Aware Efficiency Reward
         pitch_up, roll_right, yaw_left = quat_to_euler_yxz(self.sim.quat)
         pos_err = torch.linalg.norm(goal.target_pos - self.sim.pos, dim=-1)
         vel_err = torch.linalg.norm(goal.target_vel - self.sim.vel, dim=-1)
         alt_err = torch.abs(goal.target_pos[:, 1] - self.sim.pos[:, 1])
+        x_err = torch.abs(goal.target_pos[:, 0] - self.sim.pos[:, 0])
         yaw_err = torch.abs(torch.atan2(torch.sin(goal.target_yaw - yaw_left), torch.cos(goal.target_yaw - yaw_left)))
         rate_sq = torch.sum(self.sim.omega * self.sim.omega, dim=-1)
 
-        # Position & velocity tracking rewards
-        r_pos = torch.exp(-1.1 * pos_err) * goal.use_pos_ctrl + torch.exp(-1.8 * alt_err) * (1.0 - goal.use_pos_ctrl)
-        r_vel = torch.exp(-0.85 * vel_err)
-        r_yaw = torch.exp(-1.5 * yaw_err)
+        # Multi-scale position tracking (dense linear pull + coarse + fine lock -> zero flat-tail hacking!)
+        r_pos_3d = (
+            1.6 * torch.exp(-2.6 * pos_err)
+            + 1.1 * torch.exp(-0.45 * pos_err)
+            - 0.35 * torch.clamp(pos_err, max=10.0)
+        )
+        r_pos_corridor = (
+            1.6 * torch.exp(-2.5 * alt_err)
+            + 0.8 * torch.exp(-1.5 * x_err)
+            - 0.35 * torch.clamp(alt_err + 0.5 * x_err, max=6.0)
+        )
+        r_pos = r_pos_3d * goal.use_pos_ctrl + r_pos_corridor * (1.0 - goal.use_pos_ctrl)
+        r_vel = 1.4 * torch.exp(-1.1 * vel_err) - 0.14 * torch.clamp(vel_err, max=8.0)
+        r_yaw = 0.65 * torch.exp(-2.0 * yaw_err)
 
-        # Attitude uprightness & low oscillation
-        tilt_err = torch.abs(roll_right) + torch.clamp(torch.abs(pitch_up) - 0.35, min=0.0)
-        r_att = torch.exp(-1.6 * tilt_err)
+        # Attitude uprightness & angular rate damping
+        tilt_err = torch.abs(roll_right) + torch.clamp(torch.abs(pitch_up) - 0.50, min=0.0)
+        r_att = 0.35 * torch.exp(-1.6 * tilt_err)
 
-        # Aerodynamic power economy (strongly encourages optimal dPhi & efficient glide!)
-        r_power = -0.018 * mean_power
-        # Stall avoidance & residual action smoothness
-        r_stall = -1.2 * mean_stall
-        r_rate = -0.025 * torch.clamp(rate_sq, max=40.0)
+        # Regime-aware aerodynamic power economy (heavier in cruise so RL discovers UVLM swirl-recovery dPhi)
+        is_cruise = ((goal.target_speed > 3.2) & (goal.glide_flag < 0.5)).float()
+        power_coef = 0.010 + 0.022 * is_cruise
+        r_power = -power_coef * mean_power
+
+        # Stall avoidance, smooth envelope residuals & gentle gate parsimony
+        r_stall = -1.1 * mean_stall
+        r_rate = -0.016 * torch.clamp(rate_sq, max=40.0)
         act_diff = torch.sum((res_clipped - self.prev_res_action) ** 2, dim=-1)
-        r_smooth = -0.04 * act_diff - 0.01 * torch.sum(res_clipped ** 2, dim=-1)
+        gate_diff = (g_base - self.prev_base_gate) ** 2
+        r_smooth = -0.032 * act_diff - 0.008 * torch.sum(res_clipped ** 2, dim=-1) - 0.002 * (1.0 - g_base) ** 2 - 0.01 * gate_diff
 
-        reward = 1.6 * r_pos + 1.2 * r_vel + 0.4 * r_yaw + 0.6 * r_att + r_power + r_stall + r_rate + r_smooth + 0.25
+        reward = r_pos + r_vel + r_yaw + r_att + r_power + r_stall + r_rate + r_smooth + 0.10
 
-        # 6) Termination conditions (crash / flip / out-of-bounds / timeout)
+        # 6) Termination conditions (separate true crash termination vs finite-horizon timeout truncation!)
         crashed = (
             (self.sim.pos[:, 1] < 0.20)
             | (self.sim.pos[:, 1] > 12.0)
             | (torch.abs(roll_right) > 1.38)
             | (torch.abs(pitch_up) > 1.32)
-            | (pos_err > 12.0) * (goal.use_pos_ctrl > 0.5)
+            | ((pos_err > 12.0) & (goal.use_pos_ctrl > 0.5))
             | (~torch.isfinite(self.sim.pos).all(dim=-1))
         )
         timeout = self.step_count >= self.max_steps
+        truncated = timeout & (~crashed)
         done = crashed | timeout
 
-        reward = torch.where(crashed, reward - 8.0, reward)
+        reward = torch.where(crashed, reward - 15.0, reward)
         self.prev_res_action = res_clipped.clone()
+        self.prev_base_gate = g_base.clone()
 
         # Shift history and append new sensor frame
         next_goal = self._compute_goal()
         new_frame = self._build_sensor_frame(next_goal)
         self.obs_history = torch.cat([self.obs_history[:, 1:, :], new_frame.unsqueeze(1)], dim=1)
+
+        # Capture pre-reset terminal observations for exact infinite-horizon timeout value bootstrapping
+        final_actor_obs, final_critic_obs = self._get_obs(next_goal)
 
         info = {
             "pos_err": pos_err,
@@ -587,10 +720,15 @@ class OdonataResidualEnv:
             "power_W": mean_power,
             "stall_ratio": mean_stall,
             "crashed": crashed,
+            "terminated": crashed,
             "timeout": timeout,
+            "truncated": truncated,
             "task_id": self.task_id.clone(),
             "u_total": u_total,
             "u_base": u_base,
+            "base_gate": g_base,
+            "final_actor_obs": final_actor_obs,
+            "final_critic_obs": final_critic_obs,
         }
 
         if auto_reset and torch.any(done):
@@ -607,8 +745,8 @@ class OdonataResidualEnv:
         auto_reset: bool = True,
         forced_task_on_reset: Optional[int] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Dict[str, torch.Tensor]]:
-        """Execute one 50 Hz RL step (= 10 x 500 Hz unsteady physics substeps)."""
-        goal, u_total, u_base, res_clipped = self.begin_control_step(res_action)
+        """Execute one 50 Hz RL step (= 10 x 500 Hz continuous CPG unsteady physics substeps)."""
+        goal, u_total, u_base, res_clipped, g_base = self.begin_control_step(res_action)
 
         # Step 500 Hz physics substeps & accumulate cycle power/stall metrics
         power_acc = torch.zeros(self.num_envs, device=self.device)
@@ -622,5 +760,5 @@ class OdonataResidualEnv:
         mean_stall = stall_acc / self.substeps
         return self.finish_control_step(
             goal, u_total, u_base, res_clipped, mean_power, mean_stall,
-            auto_reset=auto_reset, forced_task_on_reset=forced_task_on_reset,
+            base_gate=g_base, auto_reset=auto_reset, forced_task_on_reset=forced_task_on_reset,
         )
