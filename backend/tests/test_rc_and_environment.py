@@ -1,0 +1,215 @@
+"""Tests for 8-Channel RC (SBUS/CRSF), Coupled Physics Mechanics, and 5-Mode WebSocket API."""
+from __future__ import annotations
+
+import pytest
+import torch
+from fastapi.testclient import TestClient
+
+from backend.aero.config import OdonataConfig
+from backend.aero.ubet_sim import VectorizedDragonflySim
+from backend.api.server import LiveDigitalTwinSession, app
+from backend.control.rc_protocol import (
+    decode_crsf_rc_frame,
+    decode_sbus_frame,
+    encode_crsf_rc_frame,
+    encode_sbus_frame,
+)
+
+
+def test_sbus_and_crsf_roundtrip_and_crc() -> None:
+    pwms_in = [1100, 1500, 1750, 1250, 1000, 2000, 1620, 1500]
+    sbus = encode_sbus_frame(pwms_in, frame_lost=True, failsafe=True)
+    assert len(sbus) == 25
+    pwms_out, fl, fs = decode_sbus_frame(sbus)
+    assert fl is True and fs is True
+    for a, b in zip(pwms_in, pwms_out[:8]):
+        assert abs(a - b) <= 2
+
+    crsf = encode_crsf_rc_frame(pwms_in)
+    assert len(crsf) == 26
+    pwms_c = decode_crsf_rc_frame(crsf)
+    for a, b in zip(pwms_in, pwms_c[:8]):
+        assert abs(a - b) <= 2
+
+    # Corrupt 1 byte and verify CRC8 rejects frame
+    bad = bytearray(crsf)
+    bad[5] ^= 0xFF
+    with pytest.raises(ValueError):
+        decode_crsf_rc_frame(bytes(bad))
+
+
+def test_recoil_ground_effect_thermal_and_lipo() -> None:
+    cfg = OdonataConfig()
+    sim = VectorizedDragonflySim(cfg, num_envs=2, dt=0.002, device="cpu")
+    sim.enable_inertial_recoil = True
+    sim.enable_ground_effect = True
+    sim.enable_thermal = True
+
+    # Env 0: in-phase dPhi=0 deg near ground (y=0.25m); Env 1: counter-stroking dPhi=180 deg inside thermal
+    sim.reset(init_pitch_rad=0.45, init_freq=13.0, init_dphi_deg=0.0)
+    sim.pos[0] = torch.tensor([0.0, 0.25, 0.0])
+    sim.pos[1] = torch.tensor([3.5, 3.0, 4.5])
+    sim.psi_h[1] = 3.14159265
+
+    cmd = torch.zeros((2, 8))
+    cmd[:, 0] = 13.0
+    cmd[0, 1] = 0.0
+    cmd[1, 1] = 180.0
+
+    rec0, rec1 = [], []
+    for _ in range(80):
+        sim.step(cmd, free_flight=True)
+        sim.pos[0, 1] = 0.25
+        sim.pos[1] = torch.tensor([3.5, 3.0, 4.5])
+        rec0.append(abs(float(sim.last_recoil_y[0].item())))
+        rec1.append(abs(float(sim.last_recoil_y[1].item())))
+
+    # Counter-stroking (180 deg) cancels vertical wing inertial recoil vs in-phase (0 deg)
+    assert sum(rec1) < sum(rec0) * 0.25
+    # Ground effect strong at y=0.25m, negligible at y=3.0m
+    assert float(sim.last_ground_effect_pct[0].item()) > 8.0
+    assert float(sim.last_ground_effect_pct[1].item()) < 1.0
+    # Thermal updraft active inside column (3.5, 4.5)
+    assert float(sim.last_thermal_updraft[1].item()) > 1.5
+    # 2S LiPo discharge & structural load envelope
+    assert float(sim.batt_mah_used[0].item()) > 0.0
+    assert float(sim.last_root_load_pct[0].item()) > 0.0
+
+
+def test_websocket_rc_waypoint_windtunnel_and_singlestep() -> None:
+    client = TestClient(app)
+    with client.websocket_connect("/ws/sim") as ws:
+        f0 = ws.receive_json()
+        assert "physics" in f0 and "structural" in f0 and "powertrain" in f0 and "rc" in f0
+
+        ws.send_json({"type": "set_params", "control_mode": "rc"})
+        sbus_hex = encode_sbus_frame([1600, 1700, 1550, 1500, 1000, 2000, 1500, 1500]).hex()
+        ws.send_json({"type": "rc_input", "sbus_hex": sbus_hex})
+        ws.send_json({"type": "set_params", "physics": {"thermal": True, "sensor_noise": True}})
+        f1 = ws.receive_json()
+        assert "sensors" in f1
+
+        ws.send_json({"type": "set_waypoint", "pos": [2.5, 2.2, 3.0]})
+        ws.send_json({"type": "step_once"})
+        f2 = ws.receive_json()
+        assert "telemetry" in f2
+
+        ws.send_json({"type": "set_params", "control_mode": "manual", "free_flight": False, "manual": {"freq": 10.0, "dphi_deg": 90.0}})
+        f3 = ws.receive_json()
+        assert len(f3["physics"]["balance_force_N"]) == 3
+
+
+def test_session_fault_persistence_wind_restore_and_timescale() -> None:
+    from backend.api.server import LiveDigitalTwinSession
+
+    sess = LiveDigitalTwinSession()
+
+    # 1) Task 3 (Stall+Fault) mid-flight FR fault must stay active across subsequent frames
+    sess.handle_message({"type": "reset", "task_id": 3})
+    for _ in range(90):  # 90 * 0.02s = 1.80s > 1.5s fault trigger
+        f = sess.step_and_pack()
+    assert f["servo_health"][1] < 0.5
+    f_next = sess.step_and_pack()
+    assert f_next["servo_health"][1] < 0.5
+
+    # 2) Switching out of manual wind tunnel must restore user wind_base (no leaked headwind)
+    sess.handle_message({"type": "set_params", "control_mode": "manual", "free_flight": False, "manual": {"airspeed": 8.5}})
+    sess.step_and_pack()
+    assert float(sess.env.sim.wind_base[0, 2].item()) < -5.0
+    sess.handle_message({"type": "set_params", "control_mode": "residual_rl", "free_flight": True})
+    assert abs(float(sess.env.sim.wind_base[0, 2].item())) < 1e-6
+
+    # 3) Slow-motion time_scale=0.25 (round(10*0.25)=2 substeps/frame) keeps ep_time synced & gust active
+    sess.handle_message({"type": "reset", "task_id": 0})
+    sess.handle_message({"type": "set_params", "time_scale": 0.25})
+    sess.handle_message({"type": "trigger_gust", "magnitude": 3.0, "angle_deg": 0.0, "duration_s": 1.0})
+    for _ in range(4):
+        f_mid = sess.step_and_pack()
+    assert abs(f_mid["t"] - 0.016) < 1e-4
+    assert abs(f_mid["ep_t"] - 0.0) < 1e-4
+    f_slow = sess.step_and_pack()
+    assert abs(f_slow["t"] - 0.020) < 1e-4
+    assert abs(f_slow["ep_t"] - 0.020) < 1e-4
+    assert float(torch.linalg.norm(sess.env.sim.wind_gust[0]).item()) > 0.05
+
+
+def test_rc_safety_invariants_and_malformed_ws_resilience() -> None:
+    from backend.api.server import LiveDigitalTwinSession
+
+    # KILL must override failsafe (never spin up when disarmed), and STABILIZE->POS-HOLD must latch pose
+    sess = LiveDigitalTwinSession()
+    sess.handle_message({"type": "set_params", "control_mode": "rc"})
+    sess.handle_message({"type": "rc_input", "roll": 0.0, "pitch": 0.0, "throttle": 0.5, "yaw": 0.0, "flight_mode": "pos_hold", "arm_state": "kill"})
+    sess.handle_message({"type": "trigger_failsafe", "active": True})
+    f_kill = sess.step_and_pack()
+    assert f_kill["cmd_total"][0] == 0.0
+
+    # Clear failsafe, fly away in stabilize, then return to pos_hold -> hold target latches near craft
+    sess.handle_message({"type": "trigger_failsafe", "active": False})
+    sess.handle_message({"type": "rc_input", "flight_mode": "stabilize", "arm_state": "armed", "throttle": 0.7})
+    sess.env.sim.pos[0] = torch.tensor([4.5, 2.8, -3.0])
+    sess.step_and_pack()
+    sess.handle_message({"type": "rc_input", "flight_mode": "pos_hold", "arm_state": "armed", "throttle": 0.5})
+    f_hold = sess.step_and_pack()
+    assert abs(f_hold["target_pos"][0] - 4.5) < 0.6
+    assert abs(f_hold["target_pos"][2] + 3.0) < 0.6
+
+    # Malformed WS messages must not kill the WebSocket telemetry stream
+    client = TestClient(app)
+    with client.websocket_connect("/ws/sim") as ws:
+        ws.receive_json()
+        ws.send_text("{bad json")
+        ws.send_json({"type": "rc_input", "crsf_hex": "deadbeef"})
+        ws.send_json({"type": "rc_input", "pwm": [1500, 1500]})
+        f_ok = ws.receive_json()
+        assert "telemetry" in f_ok
+
+
+def test_abdomen_yaw_damping_and_ground_accel() -> None:
+    cfg = OdonataConfig()
+    sim = VectorizedDragonflySim(cfg, num_envs=1, dt=0.002, device="cpu")
+    sim.reset(init_pos=torch.tensor([[0.0, 0.11, 0.0]]), init_pitch_rad=0.08, init_freq=0.0)
+    cmd = torch.zeros((1, 8))
+    out = sim.step(cmd, free_flight=True)
+    # Sitting on landing gear should produce ~+1g upward specific force on accelerometer
+    assert float(sim.last_body_accel[0, 1].item()) > 8.0
+
+    # Forward flight with +wy (left yaw rate) must yield negative yaw damping torque from abdomen tail
+    sim.reset(init_pos=torch.tensor([[0.0, 2.0, 0.0]]), init_pitch_rad=0.0, init_freq=0.0)
+    sim.vel[0, 2] = 6.0
+    sim.omega[0, 1] = 2.0
+    out_yaw = sim.step(cmd, free_flight=False)
+    assert float(out_yaw["torque_body"][0, 1].item()) < -1e-4
+
+
+def test_rc_timescale_rth_alpha_and_boundary_shear_telemetry() -> None:
+    # 1) RC 2.0x time_scale must integrate yaw target by exact dt_eff (no double-counting)
+    sess = LiveDigitalTwinSession()
+    sess.handle_message({"type": "set_params", "control_mode": "rc", "time_scale": 2.0})
+    sess.handle_message({"type": "rc_input", "yaw": 1.0, "flight_mode": "pos_hold", "arm_state": "armed"})
+    yaw_before = sess.rc_hold_yaw
+    sess.step_and_pack()
+    dyaw = sess.rc_hold_yaw - yaw_before
+    assert abs(dyaw - 1.9 * 0.04) < 1e-4
+
+    # 2) RTH + STABILIZE reports consistent alpha_rl when paused vs running
+    sess_rth = LiveDigitalTwinSession()
+    sess_rth.handle_message({"type": "set_params", "control_mode": "rc", "running": False})
+    sess_rth.handle_message({"type": "rc_input", "flight_mode": "stabilize", "alpha_switch": 1.0, "arm_state": "rth"})
+    f_paused = sess_rth.step_and_pack()
+    sess_rth.handle_message({"type": "set_params", "running": True})
+    f_running = sess_rth.step_and_pack()
+    assert f_paused["alpha_rl"] == f_running["alpha_rl"]
+
+    # 3) Boundary-layer wind shear is accurately reflected in telemetry wind_world
+    sess_sh = LiveDigitalTwinSession()
+    sess_sh.handle_message({
+        "type": "set_params",
+        "wind_base": [2.0, 0.0, 0.0],
+        "turb_sigma": 0.0,
+        "physics": {"boundary_shear": True},
+    })
+    sess_sh.env.sim.pos[0, 1] = 8.0
+    f_sh = sess_sh.step_and_pack()
+    expected_wx = 2.0 * ((8.0 / 2.0) ** 0.15)
+    assert abs(f_sh["wind_world"][0] - expected_wx) < 0.05
