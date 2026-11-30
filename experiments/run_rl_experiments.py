@@ -13,6 +13,7 @@ Also runs:
 """
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 import sys
@@ -60,8 +61,18 @@ def aggregate_seed_evals(seed_evals: List[Dict[str, Dict[str, float]]]) -> Dict[
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="ODONATA-M200 Asymmetric TCN-RMA Residual RL Training & Evaluation")
+    parser.add_argument("--single-seed", action="store_true", help="Train only the primary Asymmetric TCN-RMA policy (1 seed) for rapid iteration")
+    parser.add_argument("--seed", type=int, default=42, help="Primary random seed for --single-seed mode")
+    parser.add_argument("--encoder", choices=["gru", "tcn"], default="gru", help="Temporal history encoder architecture")
+    parser.add_argument("--history-len", type=int, default=20, help="Observation history length H @ 50 Hz")
+    parser.add_argument("--num-envs", type=int, default=2048, help="Parallel CUDA environments")
+    parser.add_argument("--rollout-steps", type=int, default=64, help="Rollout horizon per update")
+    parser.add_argument("--updates", type=int, default=100, help="Total PPO updates")
+    args = parser.parse_args()
+
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    print(f"=== ODONATA-M200 Multi-Seed Residual RL Experiments on {device.upper()} ===")
+    print(f"=== ODONATA-M200 Asymmetric TCN-RMA Residual RL Experiments on {device.upper()} ===")
     if device == "cuda":
         print(f"GPU: {torch.cuda.get_device_name(0)}")
 
@@ -71,13 +82,13 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_root.mkdir(parents=True, exist_ok=True)
 
-    seeds = [42, 1024, 2026]
-    # Vectorized GPU budget: 1024 envs x 48 steps x 48 updates = 2.36M RL steps (= 23.6M physics substeps!) per seed
-    num_envs = 1024 if device == "cuda" else 128
-    total_updates = 48 if device == "cuda" else 40
+    seeds = [args.seed] if args.single_seed else [42, 1024, 2026]
+    num_envs = args.num_envs if device == "cuda" else 128
+    rollout_steps = args.rollout_steps if device == "cuda" else 48
+    total_updates = args.updates if device == "cuda" else 40
 
     # 1) Evaluate Classical Safety Baseline across seeds
-    print("\n--- [1/4] Evaluating Classical Geometric/PID Safety Baseline ---")
+    print("\n--- [1] Evaluating Classical Geometric/PID Safety Baseline ---")
     classical_seed_evals = []
     for s in seeds:
         ev = evaluate_policy_across_tasks(cfg, policy=None, alpha_rl=0.0, num_episodes_per_task=48, device=device, seed=s + 77)
@@ -85,11 +96,14 @@ def main() -> None:
     classical_agg = aggregate_seed_evals(classical_seed_evals)
     print("Classical Baseline:", json.dumps(classical_agg, indent=2))
 
-    variants = [
-        ("asymmetric_residual_ppo", False, False),
-        ("symmetric_residual_ppo", True, False),
-        ("no_history_residual_ppo", False, True),
-    ]
+    if args.single_seed:
+        variants = [("asymmetric_residual_ppo", False, False)]
+    else:
+        variants = [
+            ("asymmetric_residual_ppo", False, False),
+            ("symmetric_residual_ppo", True, False),
+            ("no_history_residual_ppo", False, True),
+        ]
 
     all_histories: Dict[str, List[List[Dict[str, float]]]] = {}
     all_seed_evals: Dict[str, List[Dict[str, Dict[str, float]]]] = {
@@ -102,7 +116,7 @@ def main() -> None:
     best_ckpt_src = None
 
     for v_idx, (v_name, sym_crit, no_hist) in enumerate(variants, start=2):
-        print(f"\n--- [{v_idx}/4] Training Variant: {v_name} (seeds={seeds}) ---")
+        print(f"\n--- [{v_idx}] Training Variant: {v_name} (seeds={seeds}, envs={num_envs}, steps={rollout_steps}, updates={total_updates}) ---")
         v_histories = []
         v_evals = []
         for s in seeds:
@@ -111,11 +125,15 @@ def main() -> None:
             ppo_cfg = PPOConfig(
                 seed=s,
                 num_envs=num_envs,
-                rollout_steps=48,
+                rollout_steps=rollout_steps,
                 total_updates=total_updates,
                 num_epochs=5,
-                minibatch_size=4096 if device == "cuda" else 512,
-                lr=4.5e-4,
+                minibatch_size=8192 if device == "cuda" else 512,
+                history_len=args.history_len,
+                encoder_type=args.encoder,
+                randomize_alpha=True,
+                lr=5.0e-4,
+                eval_interval=15,
                 symmetric_critic=sym_crit,
                 no_history_actor=no_hist,
                 device=device,
@@ -158,6 +176,8 @@ def main() -> None:
     stat_tests: Dict[str, Dict[str, Dict[str, float]]] = {}
     prop_evals = all_seed_evals["asymmetric_residual_ppo"]
     for baseline_name in ["classical_baseline", "symmetric_residual_ppo", "no_history_residual_ppo"]:
+        if baseline_name not in all_seed_evals:
+            continue
         stat_tests[baseline_name] = {}
         base_evals = all_seed_evals[baseline_name]
         for tname in TASK_NAMES.values():
@@ -207,17 +227,19 @@ def _capture_comparison_traces(cfg: OdonataConfig, policy, device: str) -> Dict[
         out[tname] = {}
         for mode_name, alpha in [("classical", 0.0), ("residual_rl", 1.0)]:
             torch.manual_seed(2026)
-            env = OdonataResidualEnv(cfg, num_envs=1, device=device, alpha_rl=alpha, sensor_noise=False)
+            env = OdonataResidualEnv(
+                cfg, num_envs=1, device=device, history_len=policy.history_len, alpha_rl=alpha, sensor_noise=False
+            )
             env.set_curriculum(1.0)
             obs_a, _ = env.reset(forced_task=tid, eval_mode=True)
             trace = {
                 "t": [], "pos": [], "target_pos": [], "vel_z": [], "target_speed": [],
                 "pitch_deg": [], "roll_deg": [], "power_W": [], "dphi_deg": [], "freq_Hz": [],
-                "pos_err": [], "wind_mag": [], "stall_ratio": [],
+                "pos_err": [], "wind_mag": [], "stall_ratio": [], "base_gate": [],
             }
             for _ in range(env.max_steps):
                 goal = env._compute_goal()
-                act = torch.zeros((1, 8), device=device) if alpha == 0.0 else policy.act_deterministic(obs_a)
+                act = torch.zeros((1, env.action_dim), device=device) if alpha == 0.0 else policy.act_deterministic(obs_a)
                 obs_a, _, _, done, info = env.step(act, auto_reset=False)
                 p_u, r_r, _ = quat_to_euler_yxz(env.sim.quat)
                 wind = env.sim.wind_base + env.sim.wind_turb + env.sim.wind_gust
@@ -234,6 +256,7 @@ def _capture_comparison_traces(cfg: OdonataConfig, policy, device: str) -> Dict[
                 trace["pos_err"].append(round(float(info["pos_err"][0].item()), 4))
                 trace["wind_mag"].append(round(float(torch.linalg.norm(wind[0]).item()), 3))
                 trace["stall_ratio"].append(round(float(info["stall_ratio"][0].item()), 4))
+                trace["base_gate"].append(round(float(info["base_gate"][0].item()), 3))
                 if bool(done[0].item()):
                     break
             out[tname][mode_name] = trace
