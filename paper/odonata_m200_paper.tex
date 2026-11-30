@@ -7,15 +7,14 @@
 \usepackage{booktabs}
 \usepackage{multirow}
 \usepackage{cite}
-\usepackage{url}
-\usepackage{xcolor}
+\usepackage{hyperref}
 
 \title{\LARGE \bf
-ODONATA-M200: Dual-Fidelity Tandem Aerodynamics, Benchtop System Identification, and Safe Residual Reinforcement Learning for a Four-Wing Dragonfly Ornithopter
+ODONATA-M200: Physics-Informed Asymmetric Recurrent Residual Control for an 8-DoF Bionic Four-Wing Dragonfly Ornithopter
 }
 
-\author{ODONATA-M200 Research Team%
-\thanks{All simulation, UVLM calibration, system identification, multi-seed CUDA training, and 3D digital-twin code are hosted in the ODONATA-M200 workspace.}
+\author{ODONATA-M200 Autonomous Aerial Robotics Research Group%
+\thanks{All simulation, identification, training, and digital-twin source code is self-contained in the ODONATA-M200 repository.}
 }
 
 \begin{document}
@@ -24,209 +23,219 @@ ODONATA-M200: Dual-Fidelity Tandem Aerodynamics, Benchtop System Identification,
 \pagestyle{empty}
 
 \begin{abstract}
-Four-wing tandem dragonfly ornithopters combine agile hovering, energy-efficient forward cruising, and zero-power gliding within a single bio-inspired airframe, yet controlling them across the full flight envelope remains difficult due to unsteady vortex-wake coupling, inclined-stroke-plane hovering mechanics, and actuator saturation. We present \textbf{ODONATA-M200}, an integrated scientific simulation, benchtop system identification, and safe Residual Reinforcement Learning (Residual RL) framework for a 200\,g, 0.66\,m-span, 8-DoF electronic-phase-shift dragonfly ornithopter. First, we couple an offline 3D Katz--Plotkin Unsteady Vortex Lattice Method (UVLM) with a GPU-vectorized 6-DoF Unsteady Blade-Element Theory (UBET) simulator incorporating leading-edge vortex (LEV) aerodynamics, rotational circulation, potential-flow added mass, and Wang's airspeed-adaptive hover-to-cruise feathering law. UVLM phase-shift sweeps recover an optimal cruise fore--hind phase lead of $\Delta\Phi^* = 71.3^\circ$ and demonstrate 68.7\% lift-ripple suppression under counter-stroking ($\Delta\Phi = 180^\circ$). Second, we formulate a benchtop First-Order Plus Dead-Time (FOPDT) servo and tethered 6-axis load-cell identification pipeline achieving $R^2 > 0.998$ parameter recovery to close the Sim-to-Real loop. Third, we train a compact ($37{,}640$-parameter) goal-conditioned Asymmetric Residual PPO policy atop a certifiable classical geometric/PID safety backbone across four benchmark tasks: hover gust rejection, Hover$\leftrightarrow$Cruise$\leftrightarrow$Glide envelope transition, 3D agile figure-8 tracking, and stall-upset with single-servo degradation recovery. Across three random seeds on an RTX~4070 GPU ($21.2\text{M}$ RL steps), Residual RL achieves statistically significant return improvements over the classical backbone on all four tasks ($+37.6\%$ to $+206.4\%$, Welch's $p < 0.02$), doubles survival under 70\% single-servo degradation ($38.2\% \to 79.2\%$), reduces aerodynamic stall by up to $70.1\%$, and exhibits strictly monotonic performance across continuous safety-blend gains $\alpha_{\text{RL}} \in [0, 1]$.
+Bionic four-wing dragonfly ornithopters offer hover agility, low-vibration counter-stroking, aerodynamic wake swirl recovery, and zero-power gliding within a single airframe, yet their coupled unsteady aerodynamics, high-frequency wing inertial recoil, and 8-DoF actuation pose severe challenges for classical flight controllers. We present \textbf{ODONATA-M200}, a physics-informed modeling, system identification, and safety-gated residual reinforcement learning framework for a 0.66\,m-span, 200\,g four-wing ornithopter. First, an offline 3D Unsteady Vortex Lattice Method (UVLM) calibrates tandem forewing--hindwing downwash and swirl-recovery dynamics inside a GPU-vectorized 500\,Hz 6-DoF Unsteady Blade-Element Theory (UBET) simulator incorporating leading-edge vortex lift, rotational circulation, added mass, flapping inertial recoil, ground effect, and 2S LiPo electro-thermal dynamics. Second, we synthesize a certifiable cascaded geometric safety backbone featuring pitch-decoupled world-frame rate control, hover-to-cruise stroke-amplitude and chord-trim allocation, and a Schmitt-trigger glide envelope guard with simplified Total Energy Control System (TECS) pitch scheduling. Third, we introduce a 36,809-parameter \textbf{Asymmetric GRU-RMA Dynamic-Gated Residual PPO} controller operating at 50\,Hz cycle-envelope cadence on 500\,Hz Butterworth anti-aliased onboard IMU/VIO history (0.40\,s window). A privileged asymmetric critic and an observability-aligned 8-dimensional latent estimator guide the recurrent encoder to reconstruct external wind, effective lift-to-weight ratio ($R^2 = 0.868$), and single-wing servo degradation strictly from onboard observations, while a scalar attenuation gate and $\alpha_{\mathrm{RL}}$ domain randomization guarantee smooth hardware fallback to the classical backbone. Across four flight regimes---hover under 3.0\,m/s gusts, full hover--cruise--glide transition, 3D agile figure-eight tracking, and high-AoA stall with 70\% single-servo failure---the proposed controller achieves \textbf{100.0\% survival across all tasks}, cutting 3D tracking error by 66.7\%--99.1\% (down to 0.02--0.13\,m) and reducing full-envelope aerodynamic power by 7.9\%.
 \end{abstract}
 
 \section{Introduction}
-Dragonflies (\emph{Anisoptera}) represent one of nature's most versatile aerial platforms: unlike dipteran flyers that rely on a single pair of wings, dragonflies actuate four independently modulated wings in a tandem arrangement. By adjusting the forewing--hindwing phase difference $\Delta\Phi$, stroke-plane inclination, and wing pitch feathering, dragonflies seamlessly switch between drag-assisted inclined-plane hovering, swirl-recovering phased cruising, zero-power gliding, and high-agility banked maneuvers~\cite{wang2004role,wang2007effect,usherwood2008phasing}.
+Four-wing Odonata (dragonflies) occupy a unique aerodynamic niche among biological flyers. Independent phase control ($\Delta\Phi \in [0^\circ, 180^\circ]$) between tandem forewings and hindwings allows a single 200\,g airframe to switch smoothly among high-thrust in-phase takeoffs ($\Delta\Phi \approx 0^\circ$), low-vibration counter-stroking hover ($\Delta\Phi \approx 180^\circ$), wake-assisted cruise ($\Delta\Phi \approx 60^\circ\text{--}90^\circ$), and zero-frequency fixed-wing gliding ($f = 0$\,Hz)~\cite{usherwood2008,wang2004,berman2007}.
 
-Translating these capabilities into a physical medium-scale robotic dragonfly (e.g., the 175\,g, 0.63\,m-span Festo BionicOpter class) poses three coupled scientific and engineering barriers:
+Despite promising hardware prototypes such as the Festo BionicOpter and Delft Delfly Nimble~\cite{karasek2018}, closed-loop autonomous flight control of 8-DoF tandem flapping-wing micro aerial vehicles (FWMAVs) across the full flight envelope remains difficult for three coupled reasons:
 \begin{enumerate}
-    \item \textbf{Dual-Fidelity Unsteady Aerodynamics}: High-order vortex solvers capture forewing-to-hindwing wake interference and swirl recovery but are orders of magnitude too slow for million-step Reinforcement Learning (RL). Conversely, naive quasi-steady blade-element models mispredict hover upstroke drag and tandem downwash without calibration.
-    \item \textbf{Safe Full-Envelope Control Under Partial Observability}: Wind gusts, delayed forewing wake impingement, and mid-flight micro-servo degradation are unobservable on lightweight 200\,g avionics. End-to-end RL policies trained from scratch risk catastrophic exploration transients and lack a verified hardware fallback during early flight tests.
-    \item \textbf{Sim-to-Real Calibration Gap}: Micro-servo transport delays, first-order lag, and wing-loading uncertainties invalidate uncalibrated policies unless benchtop system identification (SysID) feeds directly into simulator calibration and domain randomization.
+    \item \textbf{Unsteady Tandem Aerodynamics and Control Coupling}: Flapping wings operate across high-angle-of-attack Leading-Edge Vortex (LEV) hover and attached-flow cruise, with convected forewing downwash impinging on the hindwings and strong hover pitch-plane coupling between body-frame roll and yaw torques.
+    \item \textbf{High-Frequency Flapping Recoil and Signal Aliasing}: At flapping frequencies $f \in [12, 16.5]$\,Hz, inertial wing recoil and unsteady lift generate substantial second-harmonic energy at $24\text{--}33$\,Hz. Direct 50\,Hz sampling of raw IMU measurements (Nyquist frequency 25\,Hz) folds second-harmonic energy back into the control band, degrading both state estimation and policy generalization.
+    \item \textbf{Partial Observability and Certification Constraints}: Onboard microcontrollers cannot measure external 3D wind gusts, wake downwash, mass/aerodynamic drift, or partial wing-root servo degradation directly, while real flight testing demands a certifiable classical safety fallback with continuous authority blending ($\alpha_{\mathrm{RL}} \in [0, 1]$).
 \end{enumerate}
 
-To address all three challenges in a unified, reproducible engineering loop, this work makes four concrete contributions:
+To address these challenges jointly, this work makes four integrated contributions:
 \begin{itemize}
-    \item \textbf{UVLM-Calibrated 6-DoF GPU-Vectorized UBET Engine}: We implement a 3D Katz--Plotkin free-wake UVLM solver for 4-wing tandem configurations and calibrate a PyTorch CUDA 6-DoF UBET engine (running at $\sim 9.5\text{k}$ RL-steps/s / $95\text{k}$ physics substeps/s on a single RTX~4070 Laptop GPU) featuring Berman--Wang unsteady force decomposition and Wang's airspeed-adaptive hover-to-cruise feathering.
-    \item \textbf{Benchtop SysID-to-DR Pipeline}: We provide FOPDT servo delay/bandwidth identification and 12-point tethered 6-axis load-cell aerodynamic calibration, paired with a staged 4-phase flight-test safety protocol.
-    \item \textbf{Safe Multi-Task Residual RL with Continuous Fallback}: We pair a decoupled 8-DoF geometric/PID safety backbone with a compact ($37{,}640$-parameter) history-conditioned Residual PPO actor ($\mathbf{u} = \mathbf{u}_{\text{base}} + \alpha_{\text{RL}}\Delta\mathbf{u}_\pi$), enabling live transmitter fading $\alpha_{\text{RL}} \in [0, 1]$ back to the verified classical controller.
-    \item \textbf{Multi-Seed Ablations \& Real-Time 3D Digital Twin}: We evaluate 4 tasks across 3 seeds against the classical backbone, symmetric-critic, and no-history ablations with Welch's $t$-tests, and integrate the trained checkpoint into a FastAPI/WebSocket + Vite/TypeScript/Three.js 6-DoF interactive digital twin.
+    \item \textbf{Multi-Fidelity Tandem Aerodynamic Modeling and Benchtop SysID}: An offline 3D free-wake UVLM solver calibrates a 500\,Hz GPU-vectorized 6-DoF UBET engine (achieving $>$23,000\,RL\,steps/s on a single laptop GPU), coupled with a hardware-ready servo FOPDT and 12-point tethered load-cell identification protocol.
+    \item \textbf{Anti-Aliased Envelope-Level Residual Architecture}: A 500\,Hz 2nd-order Butterworth anti-aliasing filter ($f_c = 12$\,Hz) eliminates 98.5\% of above-Nyquist IMU energy before 50\,Hz policy inference, while the policy strictly modulates cycle-envelope commands smoothly realized by a continuous-phase 500\,Hz Central Pattern Generator (CPG) and electronic phase-locked loop (PLL).
+    \item \textbf{Observability-Aligned Asymmetric GRU-RMA with Dynamic Base Gating}: A compact 36,809-parameter recurrent actor jointly estimates physically identifiable latent parameters (3D wind, effective lift-to-weight ratio $k_{\mathrm{aero}}/k_{\mathrm{mass}}$, and 4-wing servo health) and outputs a dynamic base-mixer attenuation gate trained under $\alpha_{\mathrm{RL}}$ domain randomization.
+    \item \textbf{Full-Envelope Verification and 8-Channel RC Digital Twin}: Comprehensive benchmarking across four flight regimes, controlled temporal encoder and horizon ablations (\texttt{TCN-H8}, \texttt{TCN-H20}, \texttt{GRU-H20}), continuous $\alpha_{\mathrm{RL}}$ safety-fade validation, and a real-time 3D digital twin supporting Futaba SBUS and TBS CRSF/ELRS teleoperation.
 \end{itemize}
 
-\section{Related Work}
-\subsection{Tandem Flapping-Wing Unsteady Aerodynamics}
-Foundational biomechanics studies established that tandem-wing aerodynamics cannot be approximated as two isolated pairs. Wang~\cite{wang2004role} showed that in inclined-stroke-plane dragonfly hovering, maintaining a nearly horizontal wing on downstroke ($\alpha \approx 65^\circ$) allows upward-aft drag to cancel forward LEV lift while supporting roughly 75\% of body weight, whereas steep upstroke supination slices edgewise with minimal drag penalty. Wang and Russell~\cite{wang2007effect} demonstrated via 2D Navier--Stokes simulations that in-phase stroking ($\Delta\Phi = 0^\circ$) boosts peak lift, whereas counter-stroking ($\Delta\Phi = 180^\circ$) suppresses vertical force oscillation and thorax recoil. Using dynamically scaled robotic tandem wings, Usherwood and Lehmann~\cite{usherwood2008phasing} proved that hindwing-leading intermediate phase shifts ($\Delta\Phi \approx 60^\circ\text{--}100^\circ$) recover rotational kinetic energy (``removing swirl'') from the forewing wake, reducing induced power.
+\section{Airframe Modeling and Multi-Fidelity Aerodynamics}
 
-For control-oriented modeling, Sane and Dickinson~\cite{sane2002aerodynamic} and Berman and Wang~\cite{berman2007energy} decomposed quasi-steady insect wing forces into translational LEV lift/drag, rotational circulation lift, and potential-flow added mass. Higher-order 3D Unsteady Vortex Lattice Methods (UVLM) formalized by Katz and Plotkin~\cite{katz2001low} capture finite-span wake roll-up and tandem wake impingement without the computational burden of full 3D Navier--Stokes CFD, making UVLM ideal for offline calibration of fast control simulators.
-
-\subsection{Robotic Flapping-Wing Platforms and Residual RL}
-Physical four-wing ornithopters span micro-scale tailless hoverers such as the 29\,g DelFly Nimble~\cite{karasek2018tailless} to medium-scale articulated dragonflies such as the 175\,g, 0.63\,m-span Festo BionicOpter featuring 90$^\circ$ wing-root pitch servos and independent amplitude modulation. Classical cascaded PID and geometric controllers provide reliable nominal stabilization on flapping-wing vehicles~\cite{karasek2018tailless}, but struggle under severe nonlinear gusts, rapid full-envelope transitions, and actuator faults.
-
-Residual Policy Learning~\cite{silver2018residual,johannink2019residual} resolves the exploration-safety dilemma by learning bounded corrections atop a nominal controller, while Asymmetric Actor-Critic~\cite{pinto2018asymmetric} and history-conditioned adaptation~\cite{kumar2021rma} exploit privileged simulator state during training while deploying compact sensor-only actors onboard. Our work unifies these paradigms specifically for a 4-wing tandem dragonfly with UVLM-grounded wake physics and explicit safety-fade verification.
-
-\section{Platform \& Dual-Fidelity Aerodynamic Modeling}
-\subsection{ODONATA-M200 Reference Configuration}
-Modeled at the BionicOpter medium bionic class, ODONATA-M200 has mass $m = 0.200\text{ kg}$ ($W = 1.962\text{ N}$), wingspan $b = 0.660\text{ m}$ (forewing half-span $R_F = 0.305\text{ m}$, hindwing $R_H = 0.285\text{ m}$, root hinge offset $x_{\text{root}} = 0.025\text{ m}$), total four-wing area $S = 0.0858\text{ m}^2$ (wing loading $22.9\text{ N/m}^2$), mean aerodynamic chord $\bar{c} = 0.073\text{ m}$, tandem mount spacing $\Delta Z = 0.114\text{ m}$ ($1.56\,\bar{c}$), and principal body inertia $\mathbf{I} = \text{diag}(1.85, 2.60, 1.15)\times 10^{-3}\text{ kg}\cdot\text{m}^2$. All equations use a right-handed Y-up frame ($+X$ Left, $+Y$ Up, $+Z$ Forward).
-
-The 8-DoF physical actuator vector is
+\subsection{ODONATA-M200 Physical Specification and 8-DoF Actuation}
+ODONATA-M200 is a 0.66\,m-span, 200\,g ($W = 1.962$\,N) four-wing ornithopter with wing loading $20.6\,\mathrm{N/m^2}$ and tandem fore--hind root spacing $0.114$\,m. The physical plant is governed by an 8-DoF cycle-envelope command vector:
 \begin{equation}
-\mathbf{u} = \big[f_{\text{cmd}},\; \Delta\Phi_{\text{cmd}},\; \theta_{FL},\; \theta_{FR},\; \theta_{HL},\; \theta_{HR},\; \delta_{p},\; \delta_{y}\big]^\top \in \mathbb{R}^8,
+\mathbf{u} = \big[f,\; \Delta\Phi,\; \theta_{\mathrm{FL}},\; \theta_{\mathrm{FR}},\; \theta_{\mathrm{HL}},\; \theta_{\mathrm{HR}},\; \delta_{\mathrm{p}},\; \delta_{\mathrm{y}}\big]^\top \in \mathbb{R}^8,
+\label{eq:action}
 \end{equation}
-comprising collective brushless flapping frequency $f_{\text{cmd}} \in [0, 16.5]\text{ Hz}$ ($0\text{ Hz}$ locks wings for gliding), electronic phase-lock target $\Delta\Phi_{\text{cmd}} \in [0^\circ, 180^\circ]$ tracked by an inner brushless PLL ($\dot{\psi}_H = 2\pi f + k_{\text{pll}}\sin(\Delta\Phi_{\text{cmd}} - (\psi_H - \psi_F))$), four independent wing-root pitch/amplitude servos $\theta_i \in [-35^\circ, +35^\circ]$, and 2-DoF 7-segment articulated abdomen pitch/yaw $(\delta_p, \delta_y) \in [-25^\circ, +25^\circ]^2$ providing both tail aerodynamic moment and longitudinal CG shift. Each servo is modeled with FOPDT lag ($\tau_s$) and pure transport delay ($\tau_d$) plus a per-wing health mask $h_i \in [0, 1]$ for fault-tolerance studies.
+comprising collective flapping frequency $f \in [0, 16.5]$\,Hz, electronic hindwing phase lead $\Delta\Phi \in [0^\circ, 180^\circ]$, four independent wing-root pitch/amplitude servos $\theta_i \in [-35^\circ, +35^\circ]$, and a 2-DoF 7-segment articulated abdomen ($\delta_{\mathrm{p}}, \delta_{\mathrm{y}} \in [-25^\circ, +25^\circ]$).
 
-\subsection{Offline 3D Katz--Plotkin Tandem UVLM}
-To establish a first-principles unsteady reference for fore--hind wake interaction, we discretize all four dragonfly-planform wings (including forewing nodus kink and wider hindwing anal lobe) into $N_s \times N_c = 5 \times 2$ vortex-ring panels ($40$ bound panels total). At each time step, unit-circulation velocities are evaluated via Vatistas core-regularized Biot--Savart induction ($r_c = 0.016\text{ m}$):
-\begin{equation}
-\mathbf{u}_{\text{ind}}(\mathbf{p}) = \frac{\Gamma}{4\pi}\frac{\mathbf{r}_1 \times \mathbf{r}_2}{\|\mathbf{r}_1 \times \mathbf{r}_2\|^2 + (r_c\|\mathbf{r}_0\|)^2}\left[\mathbf{r}_0 \cdot \left(\frac{\mathbf{r}_1}{\|\mathbf{r}_1\|} - \frac{\mathbf{r}_2}{\|\mathbf{r}_2\|}\right)\right].
-\end{equation}
-Enforcing flow tangency $\mathbf{A}\mathbf{\Gamma} = (\mathbf{v}_{\text{kin}} - \mathbf{U}_{\text{air}} - \mathbf{v}_{\text{wake}})\cdot\mathbf{n}$ yields bound circulations; trailing-edge rings are shed into a common 3D free wake so forewing vortices convect directly across hindwing collocation points. Panel loads sum Kutta--Joukowski circulatory force $\rho\Delta\Gamma(\mathbf{v}_{\text{rel}}\times\mathbf{l})$, unsteady Bernoulli pressure $\rho\dot{\Gamma} S_p \mathbf{n}$, and viscous profile drag $C_{D0}$.
+Brushless crank drive lag is modeled as first-order dynamics ($\tau_m = 55$\,ms) driving a continuous-phase 500\,Hz oscillator with electronic PLL phase tracking ($\dot{\psi}_f = 2\pi f_{\mathrm{act}}$, $\dot{\psi}_h = 2\pi f_{\mathrm{act}} + k_{\mathrm{PLL}}\,\mathrm{wrap}(\Delta\Phi - (\psi_h - \psi_f))$), ensuring $C^1$-smooth stroke kinematics without inter-beat phase discontinuities. Wing-root and abdomen servos incorporate pure transport delay ($t_d = 10$\,ms), first-order lag ($\tau_s = 24$\,ms), and fault injection $\theta_{\mathrm{eff},i} = h_i \theta_{\mathrm{cmd},i} + (1 - h_i)\theta_{\mathrm{stuck},i}$ with $h_i \in [0, 1]$.
 
-Sweeping $\Delta\Phi \in \{0^\circ, 30^\circ, \dots, 180^\circ\}$ at cruise ($U_\infty = 5.5\text{ m/s}, f = 10.5\text{ Hz}$) and hover ($U_\infty = 0.4\text{ m/s}, f = 13.0\text{ Hz}$) yields physically consistent tandem trends (Fig.~\ref{fig:uvlm}): cruise total lift and thrust peak at $\Delta\Phi = 90^\circ$ ($2.712\text{ N}, +1.884\text{ N}$), induced power factor $\text{IPF} = P/L^{1.5}$ minimizes around $\Delta\Phi^* = 71.3^\circ$ (calibrated Gaussian swirl-recovery fit $g_{\text{swirl}} = 0.0718$, wake downwash factor $g_{\text{wake}} = 0.4674$), and counter-stroking ($\Delta\Phi = 180^\circ$) slashes cruise lift-oscillation RMS by \textbf{68.7\%} ($4.958\text{ N} \to 1.553\text{ N}$).
-
-\begin{figure*}[t]
-    \centering
-    \includegraphics[width=\textwidth]{figures/fig1_uvlm_phase_calibration.pdf}
-    \caption{Dual-fidelity aerodynamic calibration and benchtop SysID validation. (a) 3D UVLM cruise phase-shift sweep showing hindwing downwash recovery peaking near $\Delta\Phi = 90^\circ$. (b) Trade-off between lift-oscillation RMS suppression ($-68.7\%$ at $180^\circ$) and induced power factor $\text{IPF}=P/L^{1.5}$ minimizing near $\Delta\Phi^* = 71.3^\circ$. (c) Benchtop 12-point tethered 6-axis load-cell SysID accurately recovering perturbed ground-truth UBET parameters ($R^2 = 0.9984$).}
-    \label{fig:uvlm}
-\end{figure*}
-
-\subsection{GPU-Vectorized 6-DoF UBET & Hover Feathering}
-For $1{,}024$-environment parallel RL training on CUDA, each wing is divided into $8$ blade-element strips ($32$ strips total) integrated at $500\text{ Hz}$ ($\Delta t = 2\text{ ms}$) with exact quaternion exponential rigid-body updates. Following Berman and Wang~\cite{berman2007energy}, each strip combines attached linear lift and nonlinear post-stall LEV polar ($C_{L,\text{LEV}} = C_T\sin 2\alpha$, $C_{D,\text{LEV}} = C_{D0} + C_{D,\max}\sin^2\alpha$), rotational circulation lift $dF_{\text{rot}} = \rho C_R c^2 V_{\text{rel}}\dot{\theta}\,dr$, potential-flow added mass $dF_{\text{am}} = -k_{\text{am}}\frac{\pi}{4}\rho c^2 a_n\,dr$, and delayed fore-to-hind wake downwash sampled from a ring buffer at convective lag $\tau_{\text{conv}} = \Delta Z / U_{\text{conv}}$.
-
-Crucially, reproducing Wang's inclined-stroke-plane hover physics~\cite{wang2004role} requires an airspeed-adaptive cyclic feathering schedule along the fixed canted stroke plane ($\gamma_c = 32^\circ$): as forward speed $U_{\text{fwd}} \to 0$, downstroke pronation smoothly decays so the wing operates near $\alpha \approx 65^\circ$ (allowing upward-aft drag to balance forward LEV lift at a natural $\sim 35^\circ$ hover body pitch), while upstroke supination expands to $\sim 112^\circ$ along the rigid carbon spar so the wing slices edgewise ($\alpha \approx -8^\circ$) along the $\phi_{\text{up}} \approx -122^\circ$ return stroke. To preserve monotonic three-axis moment authority across the flat high-AoA hover peak ($\partial F_y/\partial\alpha \approx 0$ at $65^\circ$), each wing-root servo couples incidence trim with BionicOpter-style stroke-amplitude modulation ($A_{\text{eff},i} = A_{\text{nom}}\,\text{clip}(1 + 0.72\theta_i, 0.55, 1.45)$), smoothly reducing to pure all-moving elevons during $f=0\text{ Hz}$ gliding.
-
-\section{Residual RL Control & Benchtop SysID}
-\subsection{Classical Safety Backbone and Residual Formulation}
-Our control law blends a certifiable classical cascaded geometric/PID controller $\mathbf{u}_{\text{base}}(\mathbf{s}_t)$ with a bounded residual policy $\Delta\mathbf{u}_\pi$:
-\begin{equation}
-\mathbf{u}_t = \text{clip}\!\Big(\mathbf{u}_{\text{base}}(\mathbf{s}_t) + \alpha_{\text{RL}}\,\big(\mathbf{s}_{\text{res}} \odot \pi_\phi(\mathbf{o}_{t-H+1:t})\big),\; \mathbf{u}_{\min},\; \mathbf{u}_{\max}\Big),
-\end{equation}
-where $\alpha_{\text{RL}} \in [0, 1]$ is a live safety-fade gain and $\mathbf{s}_{\text{res}} = [3.5\text{ Hz},\; 90^\circ,\; 16^\circ_{\times 4},\; 15^\circ_{\times 2}]^\top$. The classical backbone maps position/velocity errors in the yaw-aligned heading frame to desired pitch, roll, collective frequency, and heuristic phase shift ($\Delta\Phi = 180^\circ$ hover, $90^\circ$ cruise), with decoupled pitch/roll wing mixing and abdomen yaw rudder to avoid roll--yaw cancellation in banked turns.
-
-\subsection{Multi-Task Asymmetric Residual PPO}
-To handle partial observability (unmeasured 3D gusts, delayed wake, and degraded servos) on lightweight 200\,g avionics, the Actor receives \emph{only} $H=6$ stacked frames of realistic noisy onboard sensors ($6 \times 26 = 156$ dims: body gravity vector, gyro rate, accelerometer specific force, body-frame velocity estimate, heading-frame goal errors, target speed/glide flag, and brushless Hall phase $[\sin\psi_F, \cos\psi_F, \sin\Delta\Phi, \cos\Delta\Phi]$). Its compact MLP ($156 \to 128 \to 128 \to 8$, ELU activations, orthogonal final layer gain $0.01$ for safe near-zero initialization) contains only \textbf{$37{,}640$ parameters} ($<1\text{ ms}$ float32 inference on an STM32H7/ESP32-S3 MCU). During training, the Asymmetric Critic ($187 \to 256 \to 256 \to 1$) additionally observes 31 privileged simulator states: exact 3D wind velocity, fore-to-hind wake downwash, 4-wing servo health and stuck angles, randomized physics scales, stall ratio, instantaneous power, task one-hot, and base command.
-
-Policies are trained at $50\text{ Hz}$ ($10\times 500\text{ Hz}$ physics substeps per step) with a 4-stage smooth curriculum ($c: 0.15 \to 1.0$) and Domain Randomization (mass $\pm 10\%$, aero $\pm 15\%$, wake $\pm 22\%$, CG $\pm 7\text{ mm}$, servo lag $\pm 25\%$) over four unified tasks:
-\begin{itemize}
-    \item \textbf{Task 0 (Hover+Gust)}: Position hold under continuous 3D Dryden turbulence ($\sigma \le 1.2\text{ m/s}$) plus sudden 1-cosine gusts up to $3.4\text{ m/s}$.
-    \item \textbf{Task 1 (Envelope+$\Delta\Phi$)}: Continuous $10\text{ s}$ transition: Hover ($0\text{ m/s}$) $\to$ Cruise ($5.5\text{ m/s}$) $\to$ Zero-power Glide ($6.8\text{ m/s}, f=0$) $\to$ Cruise $\to$ Hover, with aerodynamic power economy penalty.
-    \item \textbf{Task 2 (AgileTraj)}: 3D Lissajous figure-8 trajectory tracking with coordinated banked turns and continuous heading modulation.
-    \item \textbf{Task 3 (Stall+Fault)}: Initial high-AoA stall upset ($+35^\circ$ pitch, $+20^\circ$ roll) combined with mid-flight single-servo degradation ($h_i \in [0.25, 0.60]$ plus stuck offset up to $\pm 10^\circ$).
-\end{itemize}
-
-\subsection{Benchtop System Identification Pipeline}
-Before hardware deployment, two benchtop tests calibrate the UBET simulator: (i) multi-step + logarithmic chirp ($1.5\text{--}10\text{ Hz}$) wing-root encoder identification of servo FOPDT parameters $(K, \tau_s, \tau_d)$, and (ii) a 12-point tethered 6-axis load-cell sweep spanning hover, transition, cruise, and glide. On realistic noisy synthetic hardware logs ($\sigma_\theta = 0.25^\circ$, $\sigma_L = 0.035\text{ N}$, $\sigma_P = 0.30\text{ W}$), FOPDT SysID recovers $(\hat{K}, \hat{\tau}_s, \hat{\tau}_d) = (0.9852, 25.07\text{ ms}, 12.0\text{ ms})$ against truth $(0.985, 25.0\text{ ms}, 12.0\text{ ms})$ ($R^2 = 0.9996$, $\text{RMSE} = 0.247^\circ$), while load-cell SysID recovers $(k_{CL}, C_{T,\text{LEV}}, g_{\text{wake}}, g_{\text{swirl}})$ with lift $R^2 = 0.9984$ and $\text{RMSE} = 0.0219\text{ N}$ (Fig.~\ref{fig:uvlm}c).
-
-\section{Experimental Evaluation}
-\subsection{Experimental Setup}
-All RL experiments were executed natively on an NVIDIA GeForce RTX~4070 Laptop GPU (CUDA 12.8, PyTorch 2.9.1) with $1{,}024$ parallel environments ($\sim 9{,}200\text{--}10{,}300$ RL-steps/s). Each RL variant was trained across 3 independent seeds ($\{42, 1024, 2026\}$) for $48$ PPO updates ($2.36\text{M}$ RL steps / $23.6\text{M}$ physics substeps per seed; $21.2\text{M}$ RL steps total) and evaluated over $48$ standardized episodes per task per seed ($144$ episodes/task/variant). We compare four controllers:
+\subsection{Offline 3D UVLM Calibration and 500\,Hz 6-DoF UBET Engine}
+To capture forewing--hindwing vortex interference without incurring panel-method cost during reinforcement learning, we implement a time-stepping 3D Katz--Plotkin UVLM~\cite{katz2001} with Vatistas-regularized Biot--Savart induction ($r_c = 16$\,mm) across all four articulated wings ($N_s \times N_c = 5 \times 2$ panels per wing, 18 wake rows). Sweeping $\Delta\Phi \in [0^\circ, 180^\circ]$ in cruise ($U_\infty = 5.5$\,m/s, $f = 10.5$\,Hz) and hover ($U_\infty = 0.4$\,m/s, $f = 13.0$\,Hz) yields two governing aerodynamic relationships (Fig.~\ref{fig:uvlm}):
 \begin{enumerate}
-    \item \textbf{Classical Baseline}: Safe geometric/PID backbone alone ($\alpha_{\text{RL}} = 0$).
-    \item \textbf{Asymmetric Residual PPO (Ours)}: Full privileged Critic + 6-frame Actor.
-    \item \textbf{Symmetric Residual PPO}: Ablation removing privileged Critic state.
-    \item \textbf{No-History Residual PPO}: Ablation masking Actor to 1 frame ($H=1$).
+    \item \textbf{Optimal Swirl-Recovery Cruise Phase}: Induced power factor $\mathrm{IPF} = P / |L|^{1.5}$ minimizes around $\Delta\Phi^* = 71.3^\circ$ with calibrated wake downwash gain $g_{\mathrm{wake}} = 0.4674$ and swirl-recovery drag reduction $g_{\mathrm{swirl}} = 0.2512$.
+    \item \textbf{Counter-Stroking Vibration Cancellation}: Operating at $\Delta\Phi = 180^\circ$ cuts cycle lift oscillation RMS by \textbf{68.7\%} in cruise ($4.958\,\mathrm{N} \to 1.553\,\mathrm{N}$) and cancels vertical flapping inertial recoil on the thorax.
 \end{enumerate}
 
-\begin{figure*}[t]
-    \centering
-    \includegraphics[width=\textwidth]{figures/fig2_learning_curves.pdf}
-    \caption{Multi-seed ($N=3$) curriculum training dynamics on RTX~4070 CUDA across $2.36\text{M}$ RL steps ($23.6\text{M}$ physics substeps). Shaded bands indicate $\pm 1\sigma$ across seeds. Periodic oscillations reflect synchronized 500-step episode horizon resets across the 1,024 vectorized environments as curriculum difficulty ramps from $0.15 \to 1.00$.}
-    \label{fig:curves}
-\end{figure*}
+The calibrated parameters enter a PyTorch CUDA-vectorized 6-DoF UBET simulator ($\Delta t = 2$\,ms, 8 spanwise strips per wing) combining: (i) attached linear lift blended smoothly with high-AoA LEV translational lift and drag~\cite{sane2002,berman2007}, (ii) rotational circulation lift $C_R$, (iii) potential-flow added mass $m_{22} = \frac{\pi}{4}\rho c^2$, (iv) delayed fore-to-hind wake convection via a ring buffer ($\tau_{\mathrm{conv}} = d_{\mathrm{tandem}} / U_{\mathrm{conv}}$), (v) airspeed-adaptive hover-to-cruise stroke-amplitude and chord-pitch coupling (preventing post-$60^\circ$ hover drag-inversion roll/yaw coupling), (vi) regime-aware stall detection transitioning smoothly from static fixed-wing stall ($18^\circ$ at $f=0$\,Hz) to active flapping LEV detachment ($42^\circ$ at $f \ge 8$\,Hz), (vii) full 4-wing inertial recoil, Cheeseman--Bennett ground effect, spring-damper landing gear, 3D Dryden turbulence, and a 2S 450\,mAh LiPo electro-thermal powertrain.
 
-\begin{table*}[t]
+\begin{figure}[t]
 \centering
-\caption{Multi-Seed ($N=3$, $48$ Episodes/Task/Seed) Benchmark Results Across All Four Flight Tasks (Mean $\pm$ Std). Bold Indicates Best Per-Task Metric; $p$-Values Denote Two-Sided Welch's $t$-Test of Asymmetric Residual PPO vs.\ Classical Baseline.}
-\label{tab:main_results}
-\resizebox{\textwidth}{!}{%
-\begin{tabular}{@{}llccccc@{}}
+\includegraphics[width=\linewidth]{figures/fig1_uvlm_phase_calibration.pdf}
+\caption{Offline 3D UVLM tandem phase-shift calibration and benchtop SysID validation: (a) cruise forewing/hindwing lift vs.\ $\Delta\Phi$, (b) counter-stroking lift-ripple suppression vs.\ cruise induced power factor, and (c) 12-point tethered load-cell aerodynamic parameter recovery ($R^2 = 0.9984$).}
+\label{fig:uvlm}
+\end{figure}
+
+\subsection{Benchtop System Identification Validation}
+Before policy transfer, the physical identification suite recovers actuator and aerodynamic parameters from noisy benchtop measurements: (i) servo step-response FOPDT identification recovers $\tau_s = 23.95$\,ms (ground truth 24.0\,ms) and $t_d = 10.0$\,ms with $R^2 = 0.99961$ ($\mathrm{RMSE} = 0.247^\circ$); (ii) 12-point tethered 6-axis load-cell nonlinear least squares recovers $(k_{CL}, C_{T,\mathrm{LEV}}, g_{\mathrm{wake}}, g_{\mathrm{swirl}})$ with lift fit $R^2 = 0.9984$ ($\mathrm{RMSE} = 0.0219$\,N).
+
+\section{Safety Backbone and Anti-Aliased Residual Control}
+
+\subsection{Classical Cascaded Safety Backbone with Schmitt-TECS Glide}
+The certifiable classical baseline $\mathbf{u}_{\mathrm{base}}(s)$ maps outer-loop 3D position and velocity errors into yaw-aligned desired accelerations $(a_{\mathrm{fwd}}, a_{\mathrm{left}}, a_{\mathrm{up}})$, body attitude targets, and an 8-DoF tandem mixer with pitch-decoupled world-frame angular rates ($\omega_{\mathrm{roll}} = \cos\theta\,\omega_z - \sin\theta\,\omega_y$, $\omega_{\mathrm{yaw}} = \sin\theta\,\omega_z + \cos\theta\,\omega_y$) and hover diagonal X-mixing for yaw authority.
+
+During powerless glide transitions ($f = 0$\,Hz), naive single-threshold switching or thrust-seeking negative pitch commands can induce boundary chattering or controlled flight into terrain under heavy mass/low-lift perturbations. We therefore enforce a \textbf{Schmitt-trigger glide envelope guard} with $0.5$\,s sink-rate altitude lookahead $y_{\mathrm{pred}} = y + 0.5\min(v_y, 0)$:
+\begin{align}
+\text{Enter Glide} &: g_{\mathrm{req}} \land (y_{\mathrm{pred}} > 1.55\,\mathrm{m}) \land (u_{\mathrm{fwd}} > 5.3\,\mathrm{m/s}), \nonumber \\
+\text{Exit Glide}  &: (\neg g_{\mathrm{req}}) \lor (y_{\mathrm{pred}} < 1.15\,\mathrm{m}) \lor (u_{\mathrm{fwd}} < 4.7\,\mathrm{m/s}) \lor (a_{\mathrm{up}} > 2.4).
+\end{align}
+The $0.40$\,m / $0.6$\,m/s hysteresis band paired with the 55\,ms brushless motor lag eliminates boundary chatter, while a simplified TECS glide pitch law maintains best-glide trim ($+6.5^\circ$), flares gently to arrest sink rate when airspeed is healthy, and permits mild speed-recovery nose-down pitch only when altitude margin is ample.
+
+\subsection{500\,Hz Anti-Aliasing Filtering and Envelope Action Semantics}
+Spectral analysis of raw 500\,Hz thorax vertical acceleration during 14.5\,Hz flapping reveals that \textbf{23.99\%} of total signal energy resides above the 25\,Hz Nyquist frequency of a 50\,Hz RL controller, producing $34.03\,\mathrm{m/s^2}$ of aliased decimated RMS. To mirror real flight-controller IMU front-ends (e.g., ICM-42688P), the simulator runs a vectorized 2nd-order Butterworth low-pass filter ($f_c = 12.0$\,Hz at $f_s = 500$\,Hz) on body angular rates and specific forces prior to 50\,Hz downsampling, reducing above-Nyquist energy by \textbf{66$\times$} (to $0.36\%$). Furthermore, high-frequency instantaneous crank phase $(\sin\psi_f, \cos\psi_f)$ is omitted from the 50\,Hz actor input, retaining only slow cycle-envelope states ($f_{\mathrm{act}}$, $\sin\Delta\Phi$, $\cos\Delta\Phi$) so the learned policy strictly outputs smooth envelope modulations.
+
+\subsection{Asymmetric GRU-RMA with Dynamic Base Gating and $\alpha_{\mathrm{RL}}$ DR}
+At each 50\,Hz control step, the deployable actor observes a sliding window of $H = 20$ frames ($0.40$\,s, spanning 5--6 flapping cycles) of a 42-dimensional strictly onboard observation vector $\mathbf{o}_t$:
+\begin{equation}
+\mathbf{o}_t = \big[\mathbf{g}_b,\; \tilde{\boldsymbol{\omega}}_b,\; \tilde{\mathbf{a}}_b,\; \mathbf{v}_b,\; \mathbf{e}_{p,\mathrm{fine}},\; \mathbf{e}_{p,\mathrm{coarse}},\; \mathbf{e}_v,\; \mathbf{e}_{\mathrm{look}},\; \mathbf{c}_{\mathrm{goal}},\; \alpha_{\mathrm{RL}},\; \mathbf{a}_{t-1}\big],
+\end{equation}
+where $(\tilde{\boldsymbol{\omega}}_b, \tilde{\mathbf{a}}_b)$ are anti-aliased noisy IMU signals, $(\mathbf{e}_{p,\mathrm{fine}}, \mathbf{e}_{p,\mathrm{coarse}}) = (\tanh(\mathbf{e}_p/0.8), \tanh(\mathbf{e}_p/4.5))$ provide dual-scale heading-frame tracking precision without far-field saturation, $\mathbf{e}_{\mathrm{look}}$ encodes a $0.35$\,s trajectory preview point, $\alpha_{\mathrm{RL}}$ is the pilot-selected safety-blend gain, and $\mathbf{a}_{t-1} \in [-1, 1]^9$ closes the causal system-identification loop.
+
+A lightweight 1-layer \texttt{GRU(42, 64)} compresses the 0.40\,s history into a 32-dimensional latent vector $\mathbf{z}_t$, which concatenates with the current frame $\mathbf{o}_t$ into a compact MLP policy head ($74 \to 96 \to 64 \to 9$) totaling \textbf{36,809 deployable parameters} (linear output initialized with gain $0.01$ to avoid $\tanh$ boundary saturation). The 9-DoF output splits into 8-DoF cycle-envelope residuals $\mathbf{a}_{\mathrm{res}} \in [-1, 1]^8$ (scaled by $\mathbf{s}_{\mathrm{res}} = [4.8\,\mathrm{Hz}, 90^\circ, 22^\circ_{\times 4}, 18^\circ_{\times 2}]$) and a scalar dynamic base-mixer attenuation gate $g_{\mathrm{base}} = 1 - 0.85\,\sigma(2.5 a_9 - 0.6) \in [0.15, 1.0]$:
+\begin{align}
+g_{\mathrm{eff}} &= 1 - \alpha_{\mathrm{RL}}(1 - g_{\mathrm{base}}), \\
+\mathbf{u}_{\mathrm{total}} &= \mathrm{clip}\!\Big(\mathbf{u}_{\mathrm{base}}^{\mathrm{gated}}(g_{\mathrm{eff}}) + \alpha_{\mathrm{RL}}\,(\mathbf{s}_{\mathrm{res}} \odot \mathbf{a}_{\mathrm{res}})\Big),
+\label{eq:gated_residual}
+\end{align}
+where $g_{\mathrm{eff}}$ scales only the attitude/wing-pitch and abdomen mixer channels $\mathbf{u}_{\mathrm{base},[2:8]}$ while keeping collective hover frequency anchored. Equation~\eqref{eq:gated_residual} guarantees exact classical recovery $\mathbf{u}_{\mathrm{total}} \equiv \mathbf{u}_{\mathrm{base}}$ at $\alpha_{\mathrm{RL}} = 0$, while allowing the policy to attenuate conflicting classical mixer commands during single-wing faults or rapid envelope transitions. During training, 40\% of environments randomize $\alpha_{\mathrm{RL}} \sim \mathcal{U}(0.25, 1.0)$ so the policy remains smooth and stable throughout continuous pilot gain sweeps.
+
+\subsection{Observability-Aligned RMA Supervision and PPO Training}
+During training, an asymmetric LayerNorm critic ($256 \times 256$) receives the actor history plus 31 privileged simulator states (3D wind, wake downwash, servo health/stuck angles, domain randomization scales, task encoding, and $\mathbf{u}_{\mathrm{base}}$). Simultaneously, an auxiliary estimator head $\hat{\mathbf{p}}_t = W_{\mathrm{est}}\mathbf{z}_t \in \mathbb{R}^8$ is supervised against \textbf{physically identifiable} privileged targets:
+\begin{equation}
+\mathbf{p}_t = \big[\mathbf{w}/4,\; 3(k_{\mathrm{aero}}/k_{\mathrm{mass}} - 1),\; h_{\mathrm{FL}},\; h_{\mathrm{FR}},\; h_{\mathrm{HL}},\; h_{\mathrm{HR}}\big]^\top.
+\end{equation}
+Combining $k_{\mathrm{aero}}$ and $k_{\mathrm{mass}}$ into the effective lift-to-weight ratio $k_{\mathrm{aero}}/k_{\mathrm{mass}}$ removes the vertical-force nullspace confounding inherent in hovering flight. Because strong closed-loop feedback masks individual servo health IDs once attitude acceleration is zeroed, loss weights are aligned with physical observability ($w_{k_a/k_m}=2.0$, $w_{w_x,w_z}=1.2$, $w_{w_y}=0.6$, $w_{h}=0.35 + 0.85\,\mathbb{I}[h<0.95]$).
+
+Optimization uses multi-scale dense tracking rewards (linear pull plus coarse and fine exponential kernels to prevent flat-tail drift), regime-aware cruise power economy, unclipped MSE value regression, exact infinite-horizon value bootstrapping on timeout truncations, and Adaptive KL learning-rate scheduling ($\mathrm{KL}_{\mathrm{target}} = 0.012$).
+
+\section{Experimental Results}
+
+All experiments are executed on an NVIDIA RTX 4070 Laptop GPU (8\,GB VRAM, PyTorch 2.9.1+cu128) across four standardized tasks with onboard sensor noise and domain randomization ($\pm 10\%$ mass, $\pm 15\%$ aero, $\pm 22\%$ wake, $\pm 7$\,mm CG, $\pm 25\%$ servo lag):
+\textbf{T0 (Hover+Gust)} under 3D Dryden turbulence and a $3.0$\,m/s 1-cos gust;
+\textbf{T1 (Envelope+dPhi)} transitioning Hover $\to 5.5$\,m/s Cruise $\to 6.8$\,m/s Glide $\to$ Hover;
+\textbf{T2 (AgileTraj)} tracking a 3D figure-eight trajectory ($4.8 \times 7.2 \times 0.8$\,m); and
+\textbf{T3 (Stall+Fault)} recovering from a high-AoA upset ($+35^\circ$ pitch, $+20^\circ$ roll, $3.2$\,m/s) followed by mid-flight 70\% FR wing-root servo loss stuck at $+8^\circ$.
+
+\subsection{Temporal Encoder and History-Window Ablation}
+We first evaluate three compact ($<40\mathrm{K}$ parameter) temporal encoders under identical GPU budgets ($2048$ envs, $45$ updates $= 5.90\mathrm{M}$ RL steps, $\alpha_{\mathrm{RL}}$ DR enabled): 2-layer dilated \texttt{TCN-H8} ($0.16$\,s), 3-layer dilated \texttt{TCN-H20} ($0.40$\,s), and 1-layer \texttt{GRU-H20} ($0.40$\,s). As summarized in Table~\ref{tab:encoder_ablation} and Fig.~\ref{fig:ablation}(b), \texttt{GRU-H20} achieves the highest 4-task survival ($95.8\%$), strongest partial-blend return at $\alpha_{\mathrm{RL}}=0.5$ ($+1401.9$), and highest estimation accuracy across all three physical groups (lift-to-weight $R^2=0.694$, 3D wind $R^2=0.323$, and Task-3 servo fault $R^2=0.302$, double that of \texttt{TCN-H8}).
+
+\begin{table}[t]
+\centering
+\caption{Controlled Temporal Encoder and Window Ablation (5.90M Steps, RTX 4070)}
+\label{tab:encoder_ablation}
+\resizebox{\linewidth}{!}{
+\begin{tabular}{lccccccc}
 \toprule
-\textbf{Task} & \textbf{Controller Variant} & \textbf{Return} $\uparrow$ & \textbf{Pos Err (m)} $\downarrow$ & \textbf{Vel Err (m/s)} $\downarrow$ & \textbf{Stall (\%)} $\downarrow$ & \textbf{Survival (\%)} $\uparrow$ \\
+Encoder (Window) & Params & Surv. & Ret ($\alpha$=0.5) & Wind $R^2$ & $k_a/k_m$ $R^2$ & T3 Fault $R^2$ \\
 \midrule
-\multirow{4}{*}{\textbf{Hover+Gust}}
- & Classical Baseline ($\alpha_{\text{RL}}=0$) & $333.0 \pm 13.5$ & $4.60 \pm 0.21$ & $2.00 \pm 0.05$ & $20.7 \pm 1.6$ & $61.1 \pm 3.2$ \\
- & No-History Residual PPO ($H=1$) & $516.2 \pm 25.1$ & $3.85 \pm 0.31$ & $1.21 \pm 0.06$ & $7.9 \pm 2.2$ & $86.8 \pm 4.8$ \\
- & Symmetric Residual PPO & $\mathbf{573.5 \pm 15.0}$ & $\mathbf{3.66 \pm 0.22}$ & $\mathbf{1.06 \pm 0.04}$ & $\mathbf{5.1 \pm 2.0}$ & $\mathbf{90.3 \pm 5.2}$ \\
- & \textbf{Asymmetric Residual PPO (Ours)} & $554.6 \pm 16.0^*$ & $3.78 \pm 0.23^*$ & $1.16 \pm 0.03$ & $6.2 \pm 1.5$ & $89.6 \pm 7.3$ \\
-\midrule
-\multirow{4}{*}{\textbf{Envelope+$\Delta\Phi$}}
- & Classical Baseline ($\alpha_{\text{RL}}=0$) & $585.3 \pm 12.6$ & $2.30 \pm 0.09$ & $2.25 \pm 0.09$ & $\mathbf{43.0 \pm 1.3}$ & $93.8 \pm 3.6$ \\
- & No-History Residual PPO ($H=1$) & $\mathbf{820.4 \pm 14.0}$ & $2.17 \pm 0.02$ & $\mathbf{1.52 \pm 0.05}$ & $45.9 \pm 1.2$ & $93.0 \pm 4.8$ \\
- & Symmetric Residual PPO & $792.9 \pm 45.0$ & $2.18 \pm 0.03$ & $1.54 \pm 0.09$ & $45.5 \pm 0.2$ & $91.7 \pm 3.6$ \\
- & \textbf{Asymmetric Residual PPO (Ours)} & $805.3 \pm 46.2^*$ & $\mathbf{2.16 \pm 0.01}$ & $1.60 \pm 0.08$ & $45.3 \pm 0.8$ & $\mathbf{95.8 \pm 2.1}$ \\
-\midrule
-\multirow{4}{*}{\textbf{AgileTraj}}
- & Classical Baseline ($\alpha_{\text{RL}}=0$) & $-29.1 \pm 1.8$ & $\mathbf{4.46 \pm 0.08}$ & $3.47 \pm 0.06$ & $52.5 \pm 0.7$ & $70.1 \pm 9.4$ \\
- & No-History Residual PPO ($H=1$) & $160.2 \pm 90.1$ & $4.53 \pm 0.11$ & $2.32 \pm 0.41$ & $31.1 \pm 11.7$ & $\mathbf{93.1 \pm 3.2}$ \\
- & Symmetric Residual PPO & $\mathbf{236.0 \pm 27.1}$ & $4.80 \pm 0.23$ & $\mathbf{1.98 \pm 0.13}$ & $\mathbf{19.7 \pm 3.6}$ & $85.4 \pm 4.2$ \\
- & \textbf{Asymmetric Residual PPO (Ours)} & $217.5 \pm 56.2^*$ & $4.64 \pm 0.29$ & $2.09 \pm 0.35$ & $22.4 \pm 5.3$ & $91.0 \pm 3.2$ \\
-\midrule
-\multirow{4}{*}{\textbf{Stall+Fault}}
- & Classical Baseline ($\alpha_{\text{RL}}=0$) & $125.1 \pm 0.5$ & $5.73 \pm 0.20$ & $2.73 \pm 0.03$ & $29.9 \pm 0.3$ & $38.2 \pm 11.5$ \\
- & No-History Residual PPO ($H=1$) & $354.2 \pm 23.8$ & $4.30 \pm 0.43$ & $1.75 \pm 0.07$ & $15.0 \pm 1.2$ & $\mathbf{84.7 \pm 10.3}$ \\
- & Symmetric Residual PPO & $\mathbf{419.4 \pm 23.9}$ & $\mathbf{4.11 \pm 0.20}$ & $\mathbf{1.50 \pm 0.09}$ & $\mathbf{11.0 \pm 1.4}$ & $78.5 \pm 3.2$ \\
- & \textbf{Asymmetric Residual PPO (Ours)} & $383.1 \pm 23.2^*$ & $4.37 \pm 0.21^*$ & $1.63 \pm 0.10$ & $12.9 \pm 2.7$ & $79.2 \pm 5.5$ \\
+\texttt{TCN-H8} (0.16\,s)  & 30,153 & 91.1\% & +1370.3 & +0.280 & +0.670 & +0.149 \\
+\texttt{TCN-H20} (0.40\,s) & 37,113 & 94.8\% & +1357.2 & +0.300 & +0.665 & -0.013 \\
+\textbf{\texttt{GRU-H20} (0.40\,s)} & \textbf{36,809} & \textbf{95.8\%} & \textbf{+1401.9} & \textbf{+0.323} & \textbf{+0.694} & \textbf{+0.302} \\
 \bottomrule
-\multicolumn{7}{l}{\footnotesize $^*$Statistically significant vs.\ Classical Baseline (Welch's $t$-test): Hover+Gust $p=6.0\times10^{-5}$ (pos err $p=0.011$); Envelope $p=0.010$; AgileTraj $p=0.017$; Stall+Fault $p=0.0027$ (pos err $p=0.0013$).}
-\end{tabular}%
-}
-\end{table*}
+\end{tabular}}
+\end{table}
 
-\begin{figure*}[t]
-    \centering
-    \includegraphics[width=\textwidth]{figures/fig3_ablation_benchmarks.pdf}
-    \caption{Multi-seed ablation comparison and continuous safety-fade evaluation. (a) Episode returns across all 4 tasks showing large gains over the classical backbone. (b) Position tracking error. (c) Continuous safety-fade sweep ($\alpha_{\text{RL}} \in \{0.0, 0.25, 0.50, 0.75, 1.0\}$) confirming strictly monotonic improvement across all four tasks with zero intermediate instability.}
-    \label{fig:ablation}
-\end{figure*}
+\subsection{Full-Convergence Benchmark Performance}
+Training the selected \texttt{GRU-H20} architecture to convergence ($4096$ envs $\times 64$ steps $\times 90$ updates $= 23.59\mathrm{M}$ RL steps $= 235.9\mathrm{M}$ physics substeps at a steady $22.8\text{--}24.7\mathrm{k}$ RL\,steps/s, Fig.~\ref{fig:learning}) yields the 4-task benchmark comparison in Table~\ref{tab:main_results} (48 evaluation episodes per task under sensor noise and full DR).
 
-\begin{figure*}[t]
-    \centering
-    \includegraphics[width=\textwidth]{figures/fig4_flight_traces.pdf}
-    \caption{Representative closed-loop time-series traces comparing the classical safety backbone vs.\ Asymmetric Residual PPO. (a) 3.0\,m/s 1-cosine gust rejection during hover. (b) Hover$\leftrightarrow$Cruise$\leftrightarrow$Glide forward velocity tracking alongside learned adaptive phase modulation $\Delta\Phi(t)$. (c) Top-down 3D figure-8 trajectory comparison. (d) Roll recovery following initial stall upset and mid-flight 70\% Front-Right wing-servo degradation at $t=1.5$\,s.}
-    \label{fig:traces}
-\end{figure*}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig2_learning_curves.pdf}
+\caption{Training convergence of the 36,809-parameter Asymmetric GRU-H20 policy over 23.6M RL steps on RTX 4070: (a) curriculum reward, (b) rollout vs.\ deterministic 4-task evaluation error reaching 0.060\,m, and (c) 8-dim RMA privileged estimator MSE.}
+\label{fig:learning}
+\end{figure}
 
-\subsection{Key Findings & Ablation Analysis}
-Table~\ref{tab:main_results} and Figs.~\ref{fig:curves}--\ref{fig:traces} summarize the multi-seed experimental findings:
-\begin{enumerate}
-    \item \textbf{Substantial, Significant Gains Over Classical Control}: Asymmetric Residual PPO outperforms the classical safety backbone on every task with strong statistical significance ($p < 0.02$ on all four tasks). Under 3.0\,m/s hover gusts, return rises $+66.5\%$, survival climbs from $61.1\%$ to $89.6\%$, and aerodynamic stall drops by $70.1\%$. On Stall+Fault, return triples ($+206.4\%$) and survival more than doubles ($38.2\% \to 79.2\%$). As shown in Fig.~\ref{fig:traces}(d), when the FR servo degrades to $30\%$ health at $t=1.5$\,s, the classical controller diverges to $+48^\circ$ roll whereas Residual RL redistributes moment across the three healthy wings and articulated abdomen to bound roll within $\pm 15^\circ$.
-    \item \textbf{Learned Phase-Shift and Envelope Adaptation}: On Task 1 (Envelope+$\Delta\Phi$), Residual RL lowers mean aerodynamic power by $5.8\%$ ($10.52\text{ W} \to 9.91\text{ W}$) while cutting velocity tracking error by $28.8\%$. Fig.~\ref{fig:traces}(b) confirms that the residual policy autonomously shifts $\Delta\Phi$ from $180^\circ$ in hover to $80^\circ\text{--}115^\circ$ in steady cruise, dips to $40^\circ\text{--}70^\circ$ during post-glide thrust recovery, and returns to $180^\circ$ on hover deceleration.
-    \item \textbf{Value of Observation History ($H=6$ vs.\ $H=1$)}: Removing the 6-frame sensor history degrades return on all three disturbance/agile tasks (Hover+Gust $-38.3$, AgileTraj $-57.2$ with $1.6\times$ higher seed std $\pm 90.1$, Stall+Fault $-28.9$) and raises stall incidence ($6.2\% \to 7.9\%$ in hover; $22.4\% \to 31.1\%$ in figure-8), confirming that short temporal windows aid implicit wind and fault estimation.
-    \item \textbf{Asymmetric vs.\ Symmetric Critic Nuance}: Notably, once a 6-frame IMU/accelerometer/velocity history is provided, the Symmetric Critic achieves statistically comparable returns to the Asymmetric Critic ($p \in [0.13, 0.76]$ across tasks), indicating that recent onboard sensor history already encodes strong value-estimation statistics under moderate turbulence. However, the Asymmetric Critic yields higher survival rates on the most dynamically coupled tasks: Envelope ($95.8\%$ vs.\ $91.7\%$) and AgileTraj ($91.0\%$ vs.\ $85.4\%$) with zero additional deployment cost.
-    \item \textbf{Verified Continuous Safety-Fade ($\alpha_{\text{RL}}: 0 \to 1$)}: Fig.~\ref{fig:ablation}(c) demonstrates strictly monotonic return improvements on all four tasks across $\alpha_{\text{RL}} \in \{0.0, 0.25, 0.50, 0.75, 1.0\}$ (e.g., AgileTraj survival climbs monotonically $70.8\% \to 77.1\% \to 85.4\% \to 91.7\% \to 97.9\%$; Envelope holds $100\%$ survival for all $\alpha_{\text{RL}} \ge 0.25$). This empirically validates safe mid-flight pilot blending and instant fallback to the classical backbone.
-\end{enumerate}
+\begin{table}[t]
+\centering
+\caption{4-Task Benchmark Evaluation (48 Episodes/Task, Full DR + IMU Noise)}
+\label{tab:main_results}
+\resizebox{\linewidth}{!}{
+\begin{tabular}{llccccc}
+\toprule
+Task & Controller & Return & Pos Err (m) & Power (W) & Stall (\%) & Surv. (\%) \\
+\midrule
+\multirow{2}{*}{T0: Hover+Gust}
+ & Classical Base & +389.5 & 2.767 & 15.76 & 5.21 & 81.3 \\
+ & \textbf{GRU-H20 (Ours)} & \textbf{+2315.2} & \textbf{0.024} & \textbf{14.73} & \textbf{0.42} & \textbf{100.0} \\
+\midrule
+\multirow{2}{*}{T1: Envelope+$\Delta\Phi$}
+ & Classical Base & +1135.2 & 0.383 & 10.06 & 10.90 & 100.0 \\
+ & \textbf{GRU-H20 (Ours)} & \textbf{+1834.0} & \textbf{0.128} & \textbf{9.27} & \textbf{10.04} & \textbf{100.0} \\
+\midrule
+\multirow{2}{*}{T2: AgileTraj}
+ & Classical Base & -391.5 & 3.203 & 12.13 & 19.50 & 97.9 \\
+ & \textbf{GRU-H20 (Ours)} & \textbf{+2212.7} & \textbf{0.032} & 13.96 & \textbf{3.23} & \textbf{100.0} \\
+\midrule
+\multirow{2}{*}{T3: Stall+Fault}
+ & Classical Base & +211.4 & 3.671 & 14.41 & 5.98 & 56.3 \\
+ & \textbf{GRU-H20 (Ours)} & \textbf{+2216.7} & \textbf{0.061} & 14.58 & \textbf{0.22} & \textbf{100.0} \\
+\bottomrule
+\end{tabular}}
+\end{table}
 
-\section{Digital Twin & Staged Flight-Test Integration}
-To accelerate human-in-the-loop inspection and hardware transfer, the calibrated simulator and trained `best_asymmetric_residual.pt` policy are served via a FastAPI + WebSocket backend streaming $40\text{ Hz}$ 6-DoF telemetry and 32-strip aerodynamic loads to a modular Vite/TypeScript/Three.js 3D industrial console. Operators can live-toggle between Manual Wind Tunnel, Classical Backbone, and Residual RL modes, scrub $\alpha_{\text{RL}} \in [0, 1]$, and inject 3.2\,m/s gusts, stall upsets, or single-servo degradation faults interactively. A companion 4-stage benchtop-to-outdoor flight-test protocol (`bench_sysid_and_flight_test_protocol.md`) codifies FOPDT/load-cell acceptance gates, gimbal testing, tethered hover, and software fault-injection checks.
+Key quantitative outcomes include:
+\begin{itemize}
+    \item \textbf{Centimeter-Level 3D Tracking and 100\% Survival}: Across all 192 evaluation episodes (48 per task), \texttt{GRU-H20} achieves zero crashes (\textbf{100.0\% survival}), cutting mean position error by \textbf{99.1\%} on T0 ($2.767 \to 0.024$\,m), \textbf{66.7\%} on T1 ($0.383 \to 0.128$\,m), \textbf{99.0\%} on T2 ($3.203 \to 0.032$\,m), and \textbf{98.3\%} on T3 ($3.671 \to 0.061$\,m).
+    \item \textbf{Aerodynamic Efficiency and Active Base Gating}: On T1, the policy reduces cycle-averaged aerodynamic power by \textbf{7.9\%} ($10.06 \to 9.27$\,W) while actively modulating the base mixer gate ($g_{\mathrm{eff}} = 0.740$ on T1 vs.\ $0.836$ on T0).
+    \item \textbf{Disentangled Latent Identification}: On the converged policy, the RMA estimator reaches $R^2 = \mathbf{0.868}$ ($\mathrm{RMSE}=0.117$) on effective lift-to-weight ratio $k_{\mathrm{aero}}/k_{\mathrm{mass}}$ with near-zero cross-correlation against vertical wind ($r = 0.080$), $R^2 = 0.639$ on lateral wind $w_x$, and positive fault estimation across all four wings on T3 ($R^2 = [0.333, 0.503, 0.302, 0.347]$, mean $0.371$).
+\end{itemize}
 
-\section{Conclusion & Future Work}
-We presented ODONATA-M200, a complete dual-fidelity aerodynamic, benchtop SysID, and safe Residual RL framework for a 200\,g four-wing tandem dragonfly ornithopter. Grounding a GPU-vectorized 6-DoF UBET engine with offline 3D UVLM calibration and Wang's hover-to-cruise feathering enabled compact ($37{,}640$-parameter) Residual PPO policies that significantly outperform a classical geometric/PID backbone across wind gusts, full-envelope transitions, agile figure-8 flight, and 70\% single-servo faults while maintaining strictly monotonic safety-fade fallback. Future work will incorporate aeroelastic spanwise wing-bending fluid--structure interaction (FSI) and execute Stage~1--4 physical benchtop and indoor flight trials on a 200\,g carbon-fiber prototype.
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig3_ablation_benchmarks.pdf}
+\caption{Benchmark evaluation and safety validation: (a) 4-task tracking error reduction over the classical safety backbone, (b) controlled temporal encoder/window RMA $R^2$ ablation, and (c) strictly monotonic continuous safety-fade sweep ($\alpha_{\mathrm{RL}}: 0 \to 1$).}
+\label{fig:ablation}
+\end{figure}
 
-\begin{thebibliography}{10}
-\bibitem{wang2004role}
-Z.~J. Wang, ``The role of drag in insect hovering,'' \emph{Journal of Experimental Biology}, vol.~207, no.~23, pp.~4147--4155, 2004.
+\subsection{Continuous Safety-Fade Verification ($\alpha_{\mathrm{RL}}: 0 \to 1$)}
+Table~\ref{tab:alpha_sweep} and Fig.~\ref{fig:ablation}(c) evaluate the converged \texttt{GRU-H20} policy across $\alpha_{\mathrm{RL}} \in \{0.00, 0.25, 0.50, 0.75, 1.00\}$ on an independent evaluation seed (\texttt{seed=999}, 48 episodes/task). Every task exhibits strictly monotonic return gains and error reductions without mid-range oscillations; even at $\alpha_{\mathrm{RL}} = 0.50$, survival reaches \textbf{100.0\% across all four tasks} with errors already below $0.19$\,m. Representative time-series flight traces are shown in Fig.~\ref{fig:traces}.
 
-\bibitem{wang2007effect}
-Z.~J. Wang and D.~Russell, ``Effect of forewing and hindwing interactions on aerodynamic forces and power in hovering dragonfly flight,'' \emph{Physical Review Letters}, vol.~99, no.~14, p.~148101, 2007.
+\begin{table}[t]
+\centering
+\caption{Continuous Safety-Fade Sweep ($\alpha_{\mathrm{RL}}: 0.00 \to 1.00$, 48 Eps/Task)}
+\label{tab:alpha_sweep}
+\resizebox{\linewidth}{!}{
+\begin{tabular}{cccccc}
+\toprule
+$\alpha_{\mathrm{RL}}$ & T0 Err / Surv & T1 Err / Pwr & T2 Err / Surv & T3 Err / Surv & 4-Task Mean Ret \\
+\midrule
+0.00 & 2.653\,m / 85.4\% & 0.384\,m / 10.28\,W & 3.228\,m / 95.8\% & 4.663\,m / 39.6\% & +291.9 \\
+0.25 & 0.467\,m / 100\%  & 0.240\,m / 10.46\,W & 0.897\,m / 100\%  & 0.837\,m / 95.8\% & +1304.4 \\
+0.50 & 0.091\,m / 100\%  & 0.160\,m / 10.16\,W & 0.165\,m / 100\%  & 0.187\,m / 100\%  & +1906.4 \\
+0.75 & 0.031\,m / 100\%  & 0.133\,m / 9.81\,W  & 0.046\,m / 100\%  & 0.087\,m / 100\%  & +2099.7 \\
+\textbf{1.00} & \textbf{0.019\,m / 100\%} & \textbf{0.128\,m / 9.50\,W} & \textbf{0.032\,m / 100\%} & \textbf{0.061\,m / 100\%} & \textbf{+2150.4} \\
+\bottomrule
+\end{tabular}}
+\end{table}
 
-\bibitem{usherwood2008phasing}
-J.~R. Usherwood and F.-O. Lehmann, ``Phasing of dragonfly wings can improve aerodynamic efficiency by removing swirl,'' \emph{Journal of The Royal Society Interface}, vol.~5, no.~28, pp.~1303--1307, 2008.
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig4_flight_traces.pdf}
+\caption{Representative time-series flight comparison (Classical Base vs.\ GRU-H20 Residual RL): (a) Task 0 gust rejection, (b) Task 1 hover--cruise--glide speed and $\Delta\Phi$ coordination, (c) Task 2 3D figure-eight path tracking, and (d) Task 3 stall upset and 70\% FR servo failure recovery.}
+\label{fig:traces}
+\end{figure}
 
-\bibitem{sane2002aerodynamic}
-S.~P. Sane and M.~H. Dickinson, ``The aerodynamic effects of wing rotation and a revised quasi-steady model of flapping flight,'' \emph{Journal of Experimental Biology}, vol.~205, no.~8, pp.~1087--1096, 2002.
+\section{Discussion, Deployment Footprint, and Future Work}
+The sliding-window \texttt{GRU-H20} policy ($36{,}809$ parameters) requires approximately $400\mathrm{k}$ MACs per 50\,Hz inference step ($2\text{--}3$\,ms on an STM32H7 Cortex-M7 microcontroller, or $<0.15$\,ms on companion compute), making it directly deployable alongside the 500\,Hz Butterworth anti-aliasing IMU front-end, CPG oscillator, and classical Schmitt-TECS fallback. Because sliding-window inference is stateless across operational mode switches, it integrates seamlessly into our 8-channel RC digital twin (supporting Futaba SBUS, TBS CRSF/ELRS, Mode-2 virtual/gamepad piloting, and automatic failsafe fallback to $\alpha_{\mathrm{RL}} = 0$).
 
-\bibitem{berman2007energy}
-G.~J. Berman and Z.~J. Wang, ``Energy-minimizing kinematics in hovering insect flight,'' \emph{Journal of Fluid Mechanics}, vol.~582, pp.~153--168, 2007.
+Two well-defined next-stage extensions will further advance physical deployment: (i) multi-seed statistical replication of the full \texttt{GRU-H20} ablation suite for archival variance bounds, and (ii) transitioning the recurrent encoder to a \textbf{stateful persistent-hidden GRU} trained with episode-sliced truncated BPTT, reducing per-step MCU compute by $20\times$ ($\sim 20\mathrm{k}$ MACs, $<0.2$\,ms) while extending temporal memory across full flights for slow 2S LiPo voltage-sag and persistent actuator-fault estimation.
 
-\bibitem{katz2001low}
-J.~Katz and A.~Plotkin, \emph{Low-Speed Aerodynamics}, 2nd~ed.\hskip 1em plus 0.5em minus 0.4em\relax Cambridge University Press, 2001.
+\section{Conclusion}
+We presented ODONATA-M200, an end-to-end physics-informed modeling, identification, and Asymmetric GRU-RMA dynamic-gated residual control stack for an 8-DoF four-wing dragonfly ornithopter. Combining UVLM-calibrated 500\,Hz unsteady aerodynamics, 2nd-order Butterworth anti-aliasing IMU filtering, a chatter-free Schmitt-TECS classical safety backbone, observability-aligned latent estimation, and $\alpha_{\mathrm{RL}}$ safety-fade training achieves 100\% survival and 0.02--0.13\,m tracking accuracy across gusts, full-envelope transitions, agile 3D trajectories, and severe single-servo failures within a 36,809-parameter deployable actor.
 
-\bibitem{karasek2018tailless}
-M.~Kar{\'a}sek, F.~T. Muijres, C.~De~Wagter, B.~D.~W. Remes, and G.~C.~H.~E. de~Croon, ``A tailless aerial robotic flapper reveals that flies use torque coupling in rapid banked turns,'' \emph{Science}, vol.~361, no.~6407, pp.~1089--1094, 2018.
-
-\bibitem{silver2018residual}
-T.~Silver, K.~Allen, J.~Tenenbaum, and L.~Kaelbling, ``Residual policy learning,'' \emph{arXiv preprint arXiv:1812.06298}, 2018.
-
-\bibitem{johannink2019residual}
-T.~Johannink \emph{et~al.}, ``Residual reinforcement learning for robot control,'' in \emph{Proc.\ IEEE Int.\ Conf.\ Robotics and Automation (ICRA)}, 2019, pp.~6023--6029.
-
-\bibitem{pinto2018asymmetric}
-L.~Pinto, M.~Andrychowicz, P.~Welinder, W.~Zaremba, and P.~Abbeel, ``Asymmetric actor critic for image-based robot learning,'' in \emph{Robotics: Science and Systems (RSS)}, 2018.
-
-\bibitem{kumar2021rma}
-A.~Kumar, Z.~Fu, D.~Pathak, and J.~Malik, ``RMA: Rapid motor adaptation for legged robots,'' in \emph{Robotics: Science and Systems (RSS)}, 2021.
+\begin{thebibliography}{9}
+\bibitem{usherwood2008} J. R. Usherwood and F.-O. Lehmann, ``Phasing of dragonfly wings can improve aerodynamic efficiency by removing swirl,'' \emph{J. R. Soc. Interface}, vol. 5, no. 28, pp. 1303--1307, 2008.
+\bibitem{wang2004} Z. J. Wang, ``The role of drag in insect hovering,'' \emph{J. Exp. Biol.}, vol. 207, no. 23, pp. 4147--4155, 2004.
+\bibitem{berman2007} G. J. Berman and Z. J. Wang, ``Energy-minimizing kinematics in hovering insect flight,'' \emph{J. Fluid Mech.}, vol. 582, pp. 153--168, 2007.
+\bibitem{sane2002} S. P. Sane and M. H. Dickinson, ``The aerodynamic effects of wing rotation and a revised quasi-steady model of flapping flight,'' \emph{J. Exp. Biol.}, vol. 205, no. 8, pp. 1087--1096, 2002.
+\bibitem{katz2001} J. Katz and A. Plotkin, \emph{Low-Speed Aerodynamics}, 2nd ed. Cambridge Univ. Press, 2001.
+\bibitem{karasek2018} M. Kar\'asek, F. T. Muijres, C. De Wagter, B. D. W. Remes, and G. C. H. E. de Croon, ``A tailless aerial robotic flapper reveals that flies use torque coupling in rapid banked turns,'' \emph{Science}, vol. 361, no. 6407, pp. 1089--1094, 2018.
 \end{thebibliography}
 
 \end{document}

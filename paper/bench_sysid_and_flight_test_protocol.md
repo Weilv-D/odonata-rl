@@ -1,7 +1,7 @@
 # ODONATA-M200 Benchtop System Identification & Staged First-Flight Safety Protocol
 
 > **Target Platform**: ODONATA-M200 Medium Bionic 4-Wing Dragonfly Ornithopter (`b = 0.66 m`, `m = 200 g`, `f = 0–16.5 Hz`, 8-DoF Electronic Phase-Shift Dual Crank + 4 Independent Wing-Root Pitch/Amplitude Servos + 2-DoF Articulated 7-Segment Abdomen)  
-> **Control Stack**: Classical Geometric/PID Safety Backbone + Compact Asymmetric Residual PPO (`<40K` parameters) with continuous RC transmitter blend gain $\alpha_{\text{RL}} \in [0, 1]$.
+> **Control Stack**: Classical Geometric/PD Safety Backbone (with Schmitt-TECS glide envelope guard) + 500 Hz Butterworth Anti-Aliased IMU Front-End (`fc = 12 Hz`) + 36,809-Parameter Asymmetric GRU-H20 Dynamic-Gated Residual PPO with continuous RC transmitter blend gain $\alpha_{\text{RL}} \in [0, 1]$.
 
 ---
 
@@ -56,8 +56,8 @@ Every flight test stage requires **explicit sign-off on all gates** before advan
 - [ ] **Structural & Fastener Check**: Inspect all 4 carbon leading-edge spars, wing-root pitch clevises, crank ball-links, and 7-segment abdomen hinges for cracks or play.
 - [ ] **Mass & CG Verification**: Total ready-to-fly mass within `200 g ± 10 g`; longitudinal CG within `±3 mm` of nominal thorax balance point with abdomen neutral.
 - [ ] **Battery & Power Bus**: 2S/3S LiPo resting cell voltage `>= 4.10 V/cell`; BEC 5V rail ripple `< 100 mV` under simultaneous 4-servo chirp sweep (prevents MCU brownout!).
-- [ ] **Sensor Polarity & Rate Sanity**: Verify IMU right-handed Y-up signs (nose-up $\to -\omega_x > 0$, right-bank $\to +\omega_z > 0$, left-yaw $\to +\omega_y > 0$); Pitot airspeed zeroed within `±0.2 m/s`.
-- [ ] **Policy Inference Timing**: Confirm onboard Actor forward pass (`37.6K` float32 params) executes in `< 1.0 ms` (well within `20 ms` / `50 Hz` control period) and outputs `||a_res||_inf <= 1.0` with NaN guard falling back to `alpha_RL = 0.0`.
+- [ ] **Sensor Polarity, Anti-Aliasing & Rate Sanity**: Verify IMU right-handed Y-up signs (nose-up $\to -\omega_x > 0$, right-bank $\to +\omega_z > 0$, left-yaw $\to +\omega_y > 0$); confirm 500 Hz onboard 2nd-order Butterworth LPF (`fc = 12 Hz`) is active before 50 Hz policy downsampling (above-25 Hz flapping recoil attenuation `> 15 dB`); Pitot airspeed zeroed within `±0.2 m/s`.
+- [ ] **Policy Inference Timing**: Confirm onboard sliding-window `GRU-H20` Actor forward pass (`36,809` float32 params, `~400k` MACs) executes in `< 3.0 ms` on STM32H7 (`< 0.2 ms` on companion compute), outputs `||a_res||_inf <= 1.0` and bounded gate `g_base in [0.15, 1.0]`, with NaN guard falling back to `alpha_RL = 0.0` (exact `g_eff = 1.0`).
 - [ ] **Kill & Fallback Switch Test**: Toggle `alpha_RL` switch (`0.0 -> 0.5 -> 1.0 -> 0.0`) on ground with telemetry confirmation; verify immediate kill-switch motor cutoff `< 20 ms`.
 
 ### Stage 1 — 3-DoF Gimbal / Spherical Bearing Attitude Test (Zero Crash Risk)
