@@ -1,0 +1,9 @@
+{
+  "wake_downwash_gain": 0.4674,
+  "swirl_recovery_gain": 0.0718,
+  "optimal_phase_deg": 71.3,
+  "phase_bandwidth_deg": 58.0,
+  "inphase_lift_boost": 0.02,
+  "servo_tau": 0.02507,
+  "servo_delay": 0.012
+}

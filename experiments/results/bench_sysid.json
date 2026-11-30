@@ -1,0 +1,47 @@
+{
+  "servo_ground_truth": {
+    "gain": 0.985,
+    "tau_s": 0.025,
+    "delay_s": 0.012
+  },
+  "servo_identified": {
+    "gain": 0.9852,
+    "tau_s": 0.02507,
+    "delay_s": 0.012,
+    "bandwidth_hz": 6.35,
+    "rmse_deg": 0.247,
+    "r2_score": 0.99961,
+    "tau_std_s": 5e-05,
+    "delay_std_s": 0.001
+  },
+  "loadcell_ground_truth": {
+    "cl_slope_factor": 0.91,
+    "ct_lev": 1.92,
+    "wake_downwash_gain": 0.51,
+    "swirl_recovery_gain": 0.18
+  },
+  "loadcell_identified": {
+    "cl_slope_factor": 0.8864,
+    "ct_lev": 1.9356,
+    "wake_downwash_gain": 0.4864,
+    "swirl_recovery_gain": 0.2,
+    "lift_rmse_N": 0.0219,
+    "power_rmse_W": 0.2223,
+    "r2_lift": 0.9984,
+    "n_operating_points": 12
+  },
+  "recommended_dr_bounds": {
+    "servo_tau_range_s": [
+      0.0201,
+      0.0313
+    ],
+    "aero_scale_range": [
+      0.85,
+      1.15
+    ],
+    "wake_scale_range": [
+      0.78,
+      1.22
+    ]
+  }
+}
