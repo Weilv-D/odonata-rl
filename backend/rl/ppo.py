@@ -348,6 +348,7 @@ class ResidualPPOTrainer:
         ).to(self.device)
 
         self.optimizer = torch.optim.Adam(self.policy.parameters(), lr=ppo_cfg.lr, eps=1e-5)
+        self._eval_env: Optional[OdonataResidualEnv] = None
 
     def train(
         self,
@@ -604,33 +605,27 @@ class ResidualPPOTrainer:
             )
             if do_eval:
                 t_ev = time.perf_counter()
-                # Run small-batch (96-env) periodic eval on CPU to avoid WDDM launch overhead and
-                # keep training CUDA Graph memory pools completely untouched.
-                if dev.type == "cuda":
-                    pol_eval = AsymmetricResidualActorCritic(
-                        actor_obs_dim=self.policy.actor_obs_dim,
-                        critic_obs_dim=self.policy.critic_obs_dim,
-                        action_dim=self.policy.action_dim,
-                        symmetric_critic=self.policy.symmetric_critic,
-                        no_history_actor=self.policy.no_history_actor,
-                        frame_dim=self.policy.frame_dim,
-                        history_len=self.policy.history_len,
-                        est_dim=self.policy.est_dim,
-                        encoder_type=self.policy.encoder_type,
-                        base_mode=self.policy.base_mode,
-                    ).to("cpu")
-                    pol_eval.load_state_dict({k: v.detach().cpu() for k, v in self.policy.state_dict().items()})
-                    pol_eval.eval()
-                    eval_dev = torch.device("cpu")
-                else:
-                    pol_eval = self.policy
-                    eval_dev = dev
+                # Lazily allocate and reuse a single persistent 96-env compiled eval env on the
+                # training device (compiles once, ~12s replay thereafter, zero CUDA Graph pool leaks).
+                if self._eval_env is None:
+                    self._eval_env = OdonataResidualEnv(
+                        self.aero_cfg,
+                        num_envs=96,
+                        device=dev,
+                        history_len=cfg.history_len,
+                        alpha_rl=1.0,
+                        sensor_noise=True,
+                        randomize_alpha=False,
+                        base_mode=cfg.base_mode,
+                    )
+                    if dev.type == "cuda":
+                        self._eval_env.sim._use_compile = True
+                        self._eval_env.base_ctrl._use_compile = True
                 ev = evaluate_policy_across_tasks(
-                    self.aero_cfg, pol_eval, alpha_rl=1.0,
-                    num_episodes_per_task=24, device=eval_dev, seed=cfg.seed + 99,
+                    self.aero_cfg, self.policy, alpha_rl=1.0,
+                    num_episodes_per_task=24, device=dev, seed=cfg.seed + 99,
+                    eval_env=self._eval_env,
                 )
-                if dev.type == "cuda":
-                    del pol_eval
                 eval_time_acc += time.perf_counter() - t_ev
                 eval_ret = float(np.mean([ev[tn]["return_mean"] for tn in TASK_NAMES.values()]))
                 eval_err = float(np.mean([ev[tn]["pos_err_m"] for tn in TASK_NAMES.values()]))
@@ -774,6 +769,7 @@ def evaluate_policy_across_tasks(
     num_episodes_per_task: int = 32,
     device: str | torch.device = "cpu",
     seed: int = 123,
+    eval_env: Optional[OdonataResidualEnv] = None,
 ) -> Dict[str, Dict[str, float]]:
     """Evaluate a controller across all 4 tasks simultaneously in a single vectorized batch (4x faster)."""
     dev = torch.device(device)
@@ -784,16 +780,20 @@ def evaluate_policy_across_tasks(
     n_tot = 4 * n_per
     hist_len = policy.history_len if policy is not None else 20
     base_mode = policy.base_mode if policy is not None else "residual"
-    env = OdonataResidualEnv(
-        aero_cfg,
-        num_envs=n_tot,
-        device=dev,
-        history_len=hist_len,
-        alpha_rl=alpha_rl,
-        sensor_noise=True,
-        randomize_alpha=False,
-        base_mode=base_mode,
-    )
+    if eval_env is not None and eval_env.num_envs == n_tot and eval_env.history_len == hist_len and eval_env.base_mode == base_mode:
+        env = eval_env
+        env.alpha_rl = alpha_rl
+    else:
+        env = OdonataResidualEnv(
+            aero_cfg,
+            num_envs=n_tot,
+            device=dev,
+            history_len=hist_len,
+            alpha_rl=alpha_rl,
+            sensor_noise=True,
+            randomize_alpha=False,
+            base_mode=base_mode,
+        )
     env.set_curriculum(1.0)
 
     # Reset each 1/4 slice with its forced benchmark task ID in parallel

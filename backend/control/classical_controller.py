@@ -226,7 +226,7 @@ class ClassicalDragonflyController:
         self._yaw_prev: Optional[torch.Tensor] = None
         self.last_trim: Optional[torch.Tensor] = None
         self.last: Dict[str, torch.Tensor] = {}
-        self._use_compile: bool = self.device.type == "cuda"
+        self._use_compile: bool = self.device.type == "cuda" and (num_envs is None or int(num_envs) >= 256)
         self._compile_force_mode: Optional[str] = None
         self._compile_mode_active: str = "eager"
         self._compiled_action_kernels: Dict[Tuple[int, bool, bool, bool, bool, bool], Callable] = {}
@@ -771,7 +771,6 @@ class ClassicalDragonflyController:
             and state_ids is None
             and update_latch
             and dev.type == "cuda"
-            and b >= 256
             and self._glide_latched.shape[0] == b
         ):
             try:
@@ -996,7 +995,8 @@ class ClassicalDragonflyController:
         realized = torch.bmm(B, du.unsqueeze(-1)).squeeze(-1)
 
         cmd = torch.cat([f_cmd.unsqueeze(-1), dphi_cmd.unsqueeze(-1), trim6 + du], dim=-1)
-        self.last_trim = torch.cat([f_cmd.unsqueeze(-1), dphi_cmd.unsqueeze(-1), trim6], dim=-1)
+        trim_out = torch.cat([f_cmd.unsqueeze(-1), dphi_cmd.unsqueeze(-1), trim6], dim=-1)
+        self.last_trim[rows] = trim_out
 
         # 10) Realized axis accelerations for back-calculation anti-windup
         a_up_real = ((1.0 - w_g) * h * df * dLdf + realized[:, 0] + pitch_off * plant.dLdp) / m
@@ -1116,5 +1116,6 @@ class ClassicalDragonflyController:
         trim6 = torch.stack([coll_t + dp_trim, coll_t + dp_trim, coll_t - dp_trim, coll_t - dp_trim, zero, zero], dim=-1)
         du = self._allocate(B, y, -self._lim6 - trim6, self._lim6 - trim6, yaw_abd_only=self.yaw_abd_only)
         cmd = torch.cat([f_cmd.unsqueeze(-1), dphi_cmd.unsqueeze(-1), trim6 + du], dim=-1)
-        self.last_trim = torch.cat([f_cmd.unsqueeze(-1), dphi_cmd.unsqueeze(-1), trim6], dim=-1)
+        trim_out = torch.cat([f_cmd.unsqueeze(-1), dphi_cmd.unsqueeze(-1), trim6], dim=-1)
+        self.last_trim[:b] = trim_out
         return cmd

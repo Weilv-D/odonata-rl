@@ -370,3 +370,31 @@ def test_checkpoint_from_another_base_is_rejected(tmp_path: Path) -> None:
     torch.save({k: v for k, v in ckpt.items() if k != "base_controller"}, p)  # legacy checkpoint without tags
     with pytest.raises(ValueError, match="Refusing to load"):
         load_policy_checkpoint(p, device="cpu")
+
+
+def test_partial_state_ids_preserves_last_trim_and_compiled_path() -> None:
+    """Partial env.reset(env_ids=slice) must update last_trim in-place without shrinking (B, 8) or breaking CUDA Graphs."""
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    B = 96
+    env = OdonataResidualEnv(OdonataConfig(), num_envs=B, device=dev, alpha_rl=0.0, sensor_noise=False)
+    if dev == "cuda":
+        env.sim._use_compile = True
+        env.base_ctrl._use_compile = True
+    env.reset(forced_task=0, eval_mode=True)
+    act = torch.zeros((B, 8), device=dev)
+    env.step(act, auto_reset=False)
+    assert env.base_ctrl.last_trim.shape == (B, 8)
+
+    # Partial reset on a 12-env subset (triggers compute_action with state_ids of length 12)
+    subset = torch.arange(0, 12, device=dev)
+    env.reset(env_ids=subset, forced_task=1, eval_mode=True)
+    assert env.base_ctrl.last_trim.shape == (B, 8)
+
+    # Next full-batch step must keep compiled path intact (no silent fallback to eager!)
+    env.step(act, auto_reset=False)
+    assert env.base_ctrl.last_trim.shape == (B, 8)
+    if dev == "cuda":
+        assert env.sim._use_compile is True
+        assert env.base_ctrl._use_compile is True
+        assert env.sim._compile_mode_active == "cudagraphs"
+        assert env.base_ctrl._compile_mode_active == "cudagraphs"
