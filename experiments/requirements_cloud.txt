@@ -1,0 +1,11 @@
+# Lightweight non-PyTorch dependencies for cloud GPU instances (e.g., ModelScope Ubuntu 22.04 / PyTorch 2.13 + CUDA 13.0).
+# Intentionally excludes torch/torchvision/torchaudio so the cloud image's preinstalled CUDA PyTorch is never overwritten.
+numpy>=1.26.0
+scipy>=1.13.0
+matplotlib>=3.8.0
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+websockets>=13.0
+pydantic>=2.9.0
+pytest>=8.3.0
+httpx>=0.27.0

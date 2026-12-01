@@ -12,10 +12,14 @@ frontend/dist/
 frontend/.vite/
 
 # Large scratch / OS / IDE
-experiments/checkpoints/runs/
+# Keep per-variant core weights (best_policy/final_policy/trainer_state/meta/history) and flagship
+# sufficiency checkpoints tracked for cloud-to-local sync; ignore M0-M6 intermediate milestones.
+experiments/checkpoints/runs/*/ckpt_upd*.pt
+!experiments/checkpoints/runs/flagship_s42/ckpt_upd*.pt
 .DS_Store
 Thumbs.db
 *.tmp
 *.log
+!experiments/results/cloud_pipeline.log
 .vscode/
 .idea/
