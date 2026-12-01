@@ -155,3 +155,132 @@ def test_glide_schmitt_hysteresis_prevents_boundary_chatter() -> None:
     # 4) Returning to y_pred = 1.35 m (below y_enter = 1.55 m) must NOT re-enter glide (no chatter!)
     cmd_no_chatter = ctrl.compute_action(torch.tensor([[0.0, 1.45, 0.0]]), torch.tensor([[0.0, -0.2, 5.0]]), q, om, goal)
     assert float(cmd_no_chatter[0, 0].item()) > 2.0
+
+
+def test_ubet_c1_smoothness_across_zero_airspeed() -> None:
+    """F_fwd(U) must be C^1-continuous across U = 0 with stable positive damping (no ReLU cusp)."""
+    cfg = OdonataConfig()
+    us = torch.tensor([-0.04, -0.02, 0.0, 0.02, 0.04], dtype=torch.float32)
+    n = us.shape[0]
+    pitch = 0.695
+    th4 = torch.tensor([[-0.041 + 0.115, -0.041 + 0.115, -0.041 - 0.115, -0.041 - 0.115]] * n, dtype=torch.float32)
+    sim = VectorizedDragonflySim(cfg, num_envs=n, dt=0.002, device="cpu")
+    sim.reset(init_pitch_rad=pitch, init_freq=12.0, init_dphi_deg=180.0)
+    sim.theta_act[:] = th4
+    sim.cmd_delay_buf[:, :, 0:4] = th4.unsqueeze(1)
+    wind = torch.zeros((n, 3))
+    wind[:, 2] = -us
+    sim.set_wind(wind_base=wind)
+    sim.u_fwd_filt[:] = us * math.cos(pitch)
+    cmd = torch.cat([torch.full((n, 1), 12.0), torch.full((n, 1), 180.0), th4, torch.zeros((n, 2))], dim=1)
+    acc = torch.zeros((n, 3))
+    prev = sim.psi_f.clone()
+    csum = torch.zeros((n, 3))
+    csteps = torch.zeros(n)
+    steps_cyc = torch.zeros(n)
+    seen = torch.zeros(n, dtype=torch.bool)
+    for k in range(1400):
+        out = sim.step(cmd, free_flight=False)
+        psi = sim.psi_f
+        if k >= 700:
+            wrapped = psi < prev
+            if torch.any(wrapped):
+                full = wrapped & seen
+                acc[full] += csum[full]
+                steps_cyc[full] += csteps[full]
+                seen |= wrapped
+                csum[wrapped] = 0.0
+                csteps[wrapped] = 0.0
+            csum += out["force_world"]
+            csteps += 1.0
+        prev = psi.clone()
+    f_fwd = (acc[:, 2] / steps_cyc.clamp(min=1.0)).numpy()
+    slope_left = (f_fwd[2] - f_fwd[1]) / 0.02
+    slope_right = (f_fwd[3] - f_fwd[2]) / 0.02
+    assert slope_left < -0.15 and slope_right < -0.15       # strictly stable positive damping on both sides
+    assert abs(slope_right - slope_left) < 0.05             # C^1 derivative continuity across U = 0
+
+
+def test_ubet_free_hover_matches_tethered_trim() -> None:
+    """Free-flight frozen hover trim must match tethered cycle-averaged forces within 0.03 N."""
+    cfg = OdonataConfig()
+    pitch = 0.695
+    th4 = torch.tensor([[-0.041 + 0.115, -0.041 + 0.115, -0.041 - 0.115, -0.041 - 0.115]], dtype=torch.float32)
+    cmd = torch.cat([torch.tensor([[12.0, 180.0]]), th4, torch.zeros((1, 2))], dim=1)
+
+    def _run(free_flight: bool) -> np.ndarray:
+        sim = VectorizedDragonflySim(cfg, num_envs=1, dt=0.002, device="cpu")
+        sim.reset(init_pitch_rad=pitch, init_freq=12.0, init_dphi_deg=180.0)
+        sim.theta_act[:] = th4
+        sim.cmd_delay_buf[:, :, 0:4] = th4.unsqueeze(1)
+        acc = torch.zeros(3)
+        csum = torch.zeros(3)
+        csteps, steps_cyc, seen = 0.0, 0.0, False
+        prev = float(sim.psi_f[0])
+        for k in range(1400):
+            out = sim.step(cmd, free_flight=free_flight)
+            if free_flight:
+                sim.quat[:] = euler_to_quat_yxz(torch.tensor([pitch]), torch.zeros(1), torch.zeros(1))
+                sim.omega[:] = 0.0
+            psi = float(sim.psi_f[0])
+            if k >= 700:
+                if psi < prev:
+                    if seen:
+                        acc += csum
+                        steps_cyc += csteps
+                    seen = True
+                    csum.zero_()
+                    csteps = 0.0
+                csum += out["force_world"][0]
+                csteps += 1.0
+            prev = psi
+        return (acc / max(steps_cyc, 1.0)).numpy()
+
+    fw_t = _run(False)
+    fw_f = _run(True)
+    assert abs(float(fw_f[2] - fw_t[2])) <= 0.03
+    assert abs(float(fw_f[1] - fw_t[1])) <= 0.03
+
+
+def test_ubet_static_glide_frame_s_equals_body_frame() -> None:
+    """At f = 0 Hz, beta = 0, stroke-plane frame S force rotation must exactly equal direct body-frame BEM."""
+    cfg = OdonataConfig()
+    sim = VectorizedDragonflySim(cfg, num_envs=1, dt=0.002, device="cpu")
+    pitch = 0.12
+    sim.reset(init_pitch_rad=pitch, init_freq=0.0, init_dphi_deg=90.0)
+    sim.f_act[:] = 0.0
+    sim.t_base_dih.zero_()
+    th4 = torch.tensor([[0.05, 0.05, -0.02, -0.02]])
+    sim.theta_act[:] = th4
+    sim.cmd_delay_buf[:, :, 0:4] = th4.unsqueeze(1)
+    sim.set_wind(wind_base=torch.tensor([[0.0, 0.0, -6.8]]))
+    sim.u_fwd_filt[:] = 6.8 * math.cos(pitch)
+    cmd = torch.cat([torch.tensor([[0.0, 90.0]]), th4, torch.zeros((1, 2))], dim=1)
+    sim.step(cmd, free_flight=False)
+    f_sim = sim.last_strip_forces[0].sum(dim=(0, 1)).numpy()
+
+    # Exact direct body-frame calculation
+    u_in_b = 6.8 * math.cos(pitch)
+    w_up_b = 6.8 * math.sin(pitch)
+    v2_b = u_in_b ** 2 + w_up_b ** 2 + 1e-6
+    phi_b = math.atan2(w_up_b, u_in_b)
+    cw = 1.0 - math.exp(-((float(sim.u_fwd_filt[0]) / 2.5) ** 2))
+    th_eff = th4[0].numpy() * (0.22 + 0.78 * cw)
+    ac = cfg.aero
+    fy_ref, fz_ref = 0.0, 0.0
+    for wi in range(4):
+        for sj in range(sim.n_strips):
+            th_loc = th_eff[wi] + float(sim.t_builtin_tw[wi, sj])
+            a_eff = math.atan2(math.sin(th_loc + phi_b), math.cos(th_loc + phi_b))
+            cl_a = 2.0 * math.pi * sim.finite_slope * ac.cl_slope_factor * math.sin(a_eff - ac.alpha_zero_lift)
+            cd_a = ac.cd0 + (cl_a ** 2) / (math.pi * sim.aspect_ratio * 0.84)
+            cl_l = ac.ct_lev * math.sin(2.0 * a_eff)
+            cd_l = ac.cd0 + ac.cd_max * (math.sin(a_eff) ** 2)
+            ws = 1.0 / (1.0 + math.exp(-(abs(a_eff) - ac.stall_angle) / ac.stall_smoothness))
+            q_da = 0.5 * cfg.rho * v2_b * float(sim.t_darea[wi, sj])
+            dL = q_da * ((1.0 - ws) * cl_a + ws * cl_l) * float(sim.t_tiploss[wi, sj])
+            dD = q_da * ((1.0 - ws) * cd_a + ws * cd_l)
+            fy_ref += dL * math.cos(phi_b) + dD * math.sin(phi_b)
+            fz_ref += dL * math.sin(phi_b) - dD * math.cos(phi_b)
+    assert abs(float(f_sim[1]) - fy_ref) < 1e-4
+    assert abs(float(f_sim[2]) - fz_ref) < 1e-4
