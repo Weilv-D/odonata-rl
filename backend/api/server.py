@@ -44,6 +44,11 @@ from backend.control.rc_protocol import (
     decode_crsf_rc_frame,
     decode_sbus_frame,
 )
+from backend.control.trajectory_planner import (
+    AnisotropicLimits,
+    FlightTrajectoryManager,
+    LOOKAHEAD_DT_DEFAULT,
+)
 from backend.rl.env import OdonataResidualEnv, TASK_NAMES
 from backend.rl.ppo import AsymmetricResidualActorCritic, load_policy_checkpoint
 
@@ -338,11 +343,34 @@ class LiveDigitalTwinSession:
         self.rc_home_pos = [0.0, 2.0, 0.0]
         self.rc_prev_armed = True
 
-        # Click-to-Fly 3D Waypoint mission queue
+        # Click-to-Fly 3D Waypoint mission queue & C2 smooth anisotropic trajectory planners
         self.waypoints: List[List[float]] = [list(w) for w in DEFAULT_WAYPOINTS]
         self.waypoint_idx: int = 0
         self.waypoint_patrol: bool = False
         self.active_waypoint: List[float] = list(DEFAULT_WAYPOINTS[0])
+        self._wp_planner = FlightTrajectoryManager(
+            lookahead_dt=LOOKAHEAD_DT_DEFAULT,
+            limits=AnisotropicLimits(
+                v_max_powered=3.2,
+                v_climb_max=1.15,
+                v_descent_max=0.65,
+                a_horiz_max=2.6,
+                a_acc_max=2.2,
+                a_dec_max=1.5,
+            ),
+        )
+        self._rth_planner = FlightTrajectoryManager(
+            lookahead_dt=LOOKAHEAD_DT_DEFAULT,
+            limits=AnisotropicLimits(
+                v_max_powered=3.0,
+                v_climb_max=1.0,
+                v_descent_max=0.60,
+                a_horiz_max=2.4,
+                a_acc_max=2.0,
+                a_dec_max=1.4,
+            ),
+        )
+        self._rc_vel_filt: List[float] = [0.0, 0.0, 0.0]
 
         # Isolated wind-tunnel rig overrides (never clobbers free-flight wind_base_vec)
         self.manual_cmd: Dict[str, float] = dict(MANUAL_PRESETS["cruise"])
@@ -519,6 +547,31 @@ class LiveDigitalTwinSession:
             self.rc_hold_pos[1] = max(0.8, self.rc_hold_pos[1])
         _, _, y_now = quat_to_euler_yxz(sim.quat)
         self.rc_hold_yaw = float(y_now[0].item())
+        self._rc_vel_filt = [0.0, 0.0, 0.0]
+
+    def _replan_waypoint_trajectory(self) -> None:
+        """Build a C2-smooth trajectory from current aircraft state for single-waypoint or patrol mode."""
+        sim = self.env.sim
+        pos_now = [float(x) for x in sim.pos[0].tolist()]
+        vel_now = [float(x) for x in sim.vel[0].tolist()]
+        _, _, yaw_t = quat_to_euler_yxz(sim.quat)
+        yaw_now = float(yaw_t[0].item())
+        if self.waypoint_patrol and len(self.waypoints) >= 2:
+            self._wp_planner.plan_patrol(
+                pos_now, vel_now, yaw_now, self.waypoints, start_idx=self.waypoint_idx
+            )
+        else:
+            self._wp_planner.plan_goto(pos_now, vel_now, yaw_now, self.active_waypoint)
+        self._ref_path_dirty = True
+
+    def _replan_rth_trajectory(self) -> None:
+        """Build a C2-smooth minimum-jerk return-to-home trajectory from current aircraft state."""
+        sim = self.env.sim
+        pos_now = [float(x) for x in sim.pos[0].tolist()]
+        vel_now = [float(x) for x in sim.vel[0].tolist()]
+        _, _, yaw_t = quat_to_euler_yxz(sim.quat)
+        yaw_now = float(yaw_t[0].item())
+        self._rth_planner.plan_goto(pos_now, vel_now, yaw_now, self.rc_home_pos)
 
     def _sync_obs_history_snapshot(self, goal: Optional[FlightGoal] = None, resample: bool = True) -> None:
         g = goal if goal is not None else self._compute_auto_goal(float(self.env.ep_time[0].item()))
@@ -587,6 +640,9 @@ class LiveDigitalTwinSession:
         self._rc_prev_submode = self.rc.flight_submode
         self._rc_prev_arm = self.rc.arm_state
         self._rc_prev_failsafe = False
+        self._rc_vel_filt = [0.0, 0.0, 0.0]
+        self._wp_planner.clear()
+        self._rth_planner.clear()
         self.gust_remaining_s = 0.0
         self._ctrl_sub_idx = 0
         self._power_acc = 0.0
@@ -611,67 +667,89 @@ class LiveDigitalTwinSession:
 
     # ------------------------------------------------------------------ Continuous Auto Goals & Paths
     @staticmethod
-    def _stadium_envelope_point(t_sec: float) -> Tuple[List[float], List[float], float, float, float, float]:
-        """Closed-loop 24 s Stadium Envelope Racetrack inside visible 3D arena (X in [-4,4], Z in [-5,5]).
+    def _hermite_1d(p0: float, v0: float, p1: float, v1: float, T: float, t: float) -> Tuple[float, float]:
+        """Exact C1 cubic Hermite segment returning (p(t), dp/dt(t)) on t in [0, T]."""
+        u = max(0.0, min(1.0, t / max(T, 1e-6)))
+        u2 = u * u
+        u3 = u2 * u
+        h00 = 2.0 * u3 - 3.0 * u2 + 1.0
+        h10 = u3 - 2.0 * u2 + u
+        h01 = -2.0 * u3 + 3.0 * u2
+        h11 = u3 - u2
+        p = h00 * p0 + h10 * (T * v0) + h01 * p1 + h11 * (T * v1)
+        dh00 = 6.0 * u2 - 6.0 * u
+        dh10 = 3.0 * u2 - 4.0 * u + 1.0
+        dh01 = -6.0 * u2 + 6.0 * u
+        dh11 = 3.0 * u2 - 2.0 * u
+        v = (dh00 * p0 + dh10 * (T * v0) + dh01 * p1 + dh11 * (T * v1)) / max(T, 1e-6)
+        return p, v
 
-        Cycle phases:
-          0..3.5s   : Hover & accelerate north along X = -4.0 m
-          3.5..9.5s : Powered cruise (5.0 m/s) north + smooth north U-turn (R = 4.0 m)
-          9.5..14.5s: Unpowered glide south along X = +4.0 m (Y: 2.7 -> 1.85 m)
-          14.5..24s : Powered pull-up + smooth south U-turn back to hover at [-4.0, 2.2, -3.5]
+    @classmethod
+    def _stadium_envelope_point(cls, t_sec: float) -> Tuple[List[float], List[float], float, float, float, float]:
+        """C1-continuous 16.08 s Stadium Envelope Racetrack inside visible 3D arena (X in [-4,4], Z in [-8.5,8.5]).
+
+        Exact analytic velocity v(t) == dp/dt(t) across all 6 phases (zero boundary jumps):
+          0.00..2.00 s : Hover at [-4.0, 2.2, -2.5]
+          2.00..5.50 s : West straight C1 acceleration (-2.5 -> +4.5, v: 0 -> 3.6 m/s, y: 2.2 -> 2.8)
+          5.50..8.99 s : North semicircle turn (R = 4.0 m, v = 3.6 m/s, a_lat = 3.24 m/s^2)
+          8.99..10.89 s: East straight cruise + unpowered glide (+4.5 -> -4.5, peak 5.4 m/s, y: 2.8 -> 2.1)
+          10.89..14.82 s: South semicircle turn (R = 4.0 m, v = 3.2 m/s, a_lat = 2.56 m/s^2)
+          14.82..16.07 s: West straight C1 deceleration (-4.5 -> -2.5, v: 3.2 -> 0 m/s)
         Returns: (pos, vel, yaw, speed, glide_flag, use_pos_ctrl).
         """
-        T = 24.0
-        tau = t_sec % T
         R = 4.0
-        z_s, z_n = -3.5, 3.5
+        z_s, z_n, z_hov = -4.5, 4.5, -2.5
+        v_n, v_s = 3.6, 3.2
+        t0 = 2.0
+        t1 = t0 + 3.5
+        t2 = t1 + math.pi * R / v_n
+        t3 = t2 + 1.9
+        t4 = t3 + math.pi * R / v_s
+        T = t4 + 1.25
+        tau = t_sec % T
 
-        if tau < 3.0:
-            # Hover & smooth acceleration along +Z on west straight (X = -4)
-            u = tau / 3.0
-            spd = 4.8 * (0.5 - 0.5 * math.cos(math.pi * u))
-            z = z_s + 3.5 * (u - math.sin(math.pi * u) / math.pi)
-            return [-R, 2.2 + 0.3 * u, z], [0.0, 0.10, spd], 0.0, spd, 0.0, 1.0
-        if tau < 6.0:
-            # West straight cruise toward north end
-            u = (tau - 3.0) / 3.0
-            spd = 5.0
-            z = 0.0 + z_n * u
-            return [-R, 2.5 + 0.2 * u, z], [0.0, 0.06, spd], 0.0, spd, 0.0, 1.0
-        if tau < 10.5:
-            # Smooth north semicircle turn: angle pi -> 0 (center at [0, 2.7, z_n])
-            u = (tau - 6.0) / 4.5
+        if tau < t0:
+            return [-R, 2.2, z_hov], [0.0, 0.0, 0.0], 0.0, 0.0, 0.0, 1.0
+        if tau < t1:
+            dt_seg = t1 - t0
+            t_loc = tau - t0
+            z, vz = cls._hermite_1d(z_hov, 0.0, z_n, v_n, dt_seg, t_loc)
+            y, vy = cls._hermite_1d(2.2, 0.0, 2.8, 0.0, dt_seg, t_loc)
+            return [-R, y, z], [0.0, vy, vz], 0.0, abs(vz), 0.0, 1.0
+        if tau < t2:
+            dt_seg = t2 - t1
+            u = (tau - t1) / dt_seg
             ang = math.pi * (1.0 - u)
-            omega = -math.pi / 4.5
+            omega = -math.pi / dt_seg
             x = R * math.cos(ang)
             z = z_n + R * math.sin(ang)
             vx = -R * math.sin(ang) * omega
             vz = R * math.cos(ang) * omega
-            spd = math.hypot(vx, vz)
-            yaw = math.atan2(vx, vz)
-            return [x, 2.7, z], [vx, 0.0, vz], yaw, spd, 0.0, 1.0
-        if tau < 14.5:
-            # East straight UNPOWERED GLIDE southbound (X = +4, Z: +3.5 -> -3.5, Y: 2.7 -> 1.85)
-            u = (tau - 10.5) / 4.0
-            z = z_n - (z_n - z_s) * u
-            y = 2.7 - 0.85 * u
-            vz = -(z_n - z_s) / 4.0
-            return [R, y, z], [0.0, -0.21, -5.2], math.pi, 5.2, 1.0, 1.0
-        if tau < 20.5:
-            # Smooth south semicircle turn + climb back to 2.2 m: angle 0 -> -pi (center [0, y, z_s])
-            u = (tau - 14.5) / 6.0
+            return [x, 2.8, z], [vx, 0.0, vz], math.atan2(vx, vz), v_n, 0.0, 1.0
+        if tau < t3:
+            dt_seg = t3 - t2
+            t_loc = tau - t2
+            z, vz = cls._hermite_1d(z_n, -v_n, z_s, -v_s, dt_seg, t_loc)
+            y, vy = cls._hermite_1d(2.8, 0.0, 2.1, 0.0, dt_seg, t_loc)
+            u = t_loc / dt_seg
+            gf = 1.0 if (0.18 <= u <= 0.84) else 0.0
+            return [R, y, z], [0.0, vy, vz], math.pi, abs(vz), gf, 1.0
+        if tau < t4:
+            dt_seg = t4 - t3
+            t_loc = tau - t3
+            u = t_loc / dt_seg
             ang = -math.pi * u
-            omega = -math.pi / 6.0
+            omega = -math.pi / dt_seg
             x = R * math.cos(ang)
             z = z_s + R * math.sin(ang)
-            y = 1.85 + 0.35 * u
+            y, vy = cls._hermite_1d(2.1, 0.0, 2.2, 0.0, dt_seg, t_loc)
             vx = -R * math.sin(ang) * omega
             vz = R * math.cos(ang) * omega
-            spd = math.hypot(vx, vz)
-            yaw = math.atan2(vx, vz)
-            return [x, y, z], [vx, 0.06, vz], yaw, spd, 0.0, 1.0
-        # 20.5..24.0: Smooth hover settle at [-4, 2.2, -3.5]
-        return [-R, 2.2, z_s], [0.0, 0.0, 0.0], 0.0, 0.0, 0.0, 1.0
+            return [x, y, z], [vx, vy, vz], math.atan2(vx, vz), v_s, 0.0, 1.0
+        dt_seg = T - t4
+        t_loc = tau - t4
+        z, vz = cls._hermite_1d(z_s, v_s, z_hov, 0.0, dt_seg, t_loc)
+        return [-R, 2.2, z], [0.0, 0.0, vz], 0.0, abs(vz), 0.0, 1.0
 
     def _compute_auto_goal(self, t_sec: float) -> FlightGoal:
         """Compute FlightGoal for autonomous tasks T0..T4 (continuous loop or exact timed benchmark)."""
@@ -693,9 +771,9 @@ class LiveDigitalTwinSession:
             )
 
         if self.task_id == 1:
-            # Continuous closed-loop Stadium Envelope Racetrack
+            # Continuous closed-loop Stadium Envelope Racetrack (exact 0.35 s lookahead)
             p, v, yaw, spd, gf, up = self._stadium_envelope_point(t_sec)
-            p_la, _, _, _, _, _ = self._stadium_envelope_point(t_sec + 0.16)
+            p_la, _, _, _, _, _ = self._stadium_envelope_point(t_sec + LOOKAHEAD_DT_DEFAULT)
             return FlightGoal(
                 target_pos=torch.tensor([p], dtype=torch.float32, device=dev),
                 target_vel=torch.tensor([v], dtype=torch.float32, device=dev),
@@ -726,12 +804,12 @@ class LiveDigitalTwinSession:
                 use_pos_ctrl=torch.ones((1,), dtype=torch.float32, device=dev),
                 lookahead_pos=torch.tensor([pos_t], dtype=torch.float32, device=dev),
             )
-        # Bounded circular flight of radius R=6.0 m tangent to origin [0, alt, 0] (zero initial jump!)
+        # Bounded circular flight of radius R=6.0 m tangent to origin [0, alt, 0] (exact 0.35 s lookahead)
         eff_spd = max(spd, 5.2 if glide else 0.5)
         R = 6.0
         omega = eff_spd / R
         ang = omega * t_sec
-        ang_la = omega * (t_sec + 0.16)
+        ang_la = omega * (t_sec + LOOKAHEAD_DT_DEFAULT)
         x, z = R * (math.cos(ang) - 1.0), R * math.sin(ang)
         vx, vz = -R * omega * math.sin(ang), R * omega * math.cos(ang)
         yaw = math.atan2(vx, vz)
@@ -749,9 +827,10 @@ class LiveDigitalTwinSession:
         """Build 3D reference path points for rendering in Three.js."""
         pts: List[List[float]] = []
         if self.control_mode == "waypoint":
-            if self.waypoint_patrol and len(self.waypoints) >= 2:
-                pts = [list(w) for w in self.waypoints] + [list(self.waypoints[0])]
-            else:
+            if not self._wp_planner.is_active:
+                self._replan_waypoint_trajectory()
+            pts = self._wp_planner.sample_reference_path()
+            if not pts:
                 p0 = [round(float(x), 3) for x in self.env.sim.pos[0].tolist()]
                 pts = [p0, list(self.active_waypoint)]
         elif self.control_mode in ("residual_rl", "classical"):
@@ -765,8 +844,9 @@ class LiveDigitalTwinSession:
                     ])
             elif self.task_id == 1:
                 if self.run_mode == "continuous":
+                    t_loop = 2.0 + 3.5 + math.pi * 4.0 / 3.6 + 1.9 + math.pi * 4.0 / 3.2 + 1.25
                     for k in range(97):
-                        p, _, _, _, _, _ = self._stadium_envelope_point(24.0 * k / 96.0)
+                        p, _, _, _, _, _ = self._stadium_envelope_point(t_loop * k / 96.0)
                         pts.append([round(p[0], 3), round(p[1], 3), round(p[2], 3)])
                 else:
                     for k in range(40):
@@ -830,6 +910,7 @@ class LiveDigitalTwinSession:
         elif action == "rth":
             if self.free_flight and self.flight_phase not in ("IDLE", "CRASHED"):
                 self.flight_phase = "RTH"
+                self._replan_rth_trajectory()
                 self.running = True
                 self._ctrl_sub_idx = 0
                 self._auto_step_ctx = None
@@ -926,6 +1007,8 @@ class LiveDigitalTwinSession:
                         self._rc_prev_failsafe = self.rc.is_failsafe
                         # Keep RC CH6 alpha switch synchronized with unified global alpha_rl
                         self._set_rc_alpha_pwm(self.alpha_rl)
+                    elif new_mode == "waypoint":
+                        self._replan_waypoint_trajectory()
                     if new_mode in ("residual_rl", "rc", "waypoint") and not self.policy_loaded:
                         self._refresh_policy_catalog(auto_select=True)
 
@@ -1128,13 +1211,7 @@ class LiveDigitalTwinSession:
                 elif self.flight_phase in ("LANDING", "RTH") and not self._low_batt_landing:
                     self.flight_phase = "FLYING"
                 self.running = True
-                dx = wp[0] - float(sim.pos[0, 0])
-                dz = wp[2] - float(sim.pos[0, 2])
-                if math.hypot(dx, dz) > 0.6:
-                    self._waypoint_hold_yaw = math.atan2(dx, dz)
-                else:
-                    _, _, y_now = quat_to_euler_yxz(sim.quat)
-                    self._waypoint_hold_yaw = float(y_now[0].item())
+                self._replan_waypoint_trajectory()
                 self._ctrl_sub_idx = 0
                 self._auto_step_ctx = None
                 self._custom_goal = None
@@ -1157,15 +1234,19 @@ class LiveDigitalTwinSession:
                 elif self.flight_phase in ("LANDING", "RTH") and not self._low_batt_landing:
                     self.flight_phase = "FLYING"
                 self.running = True
+                self._replan_waypoint_trajectory()
                 self._ctrl_sub_idx = 0
                 self._auto_step_ctx = None
                 self._custom_goal = None
+            elif self.control_mode == "waypoint":
+                self._replan_waypoint_trajectory()
             self._ref_path_dirty = True
 
         elif mtype == "clear_waypoints":
             self.waypoints = []
             self.waypoint_idx = 0
             self.waypoint_patrol = False
+            self._wp_planner.clear()
             self._ref_path_dirty = True
 
         elif mtype == "reset_plant_scale":
@@ -1178,6 +1259,8 @@ class LiveDigitalTwinSession:
             self.waypoints = [list(w) for w in DEFAULT_WAYPOINTS]
             self.waypoint_idx = 0
             self.active_waypoint = list(self.waypoints[0])
+            if self.control_mode == "waypoint":
+                self._replan_waypoint_trajectory()
             self._ref_path_dirty = True
 
         elif mtype == "delete_waypoint":
@@ -1191,6 +1274,8 @@ class LiveDigitalTwinSession:
                     self.waypoint_idx = self.waypoint_idx % len(self.waypoints)
                     if self.waypoint_patrol:
                         self.active_waypoint = list(self.waypoints[self.waypoint_idx])
+                if self.control_mode == "waypoint":
+                    self._replan_waypoint_trajectory()
                 self._ref_path_dirty = True
 
         elif mtype == "goto_waypoint":
@@ -1210,6 +1295,7 @@ class LiveDigitalTwinSession:
                 elif self.flight_phase in ("LANDING", "RTH") and not self._low_batt_landing:
                     self.flight_phase = "FLYING"
                 self.running = True
+                self._replan_waypoint_trajectory()
                 self._ctrl_sub_idx = 0
                 self._auto_step_ctx = None
                 self._custom_goal = None
@@ -1311,19 +1397,24 @@ class LiveDigitalTwinSession:
             vy_now = float(sim.vel[0, 1].item())
             if y_now >= self._takeoff_target_y - 0.20 and abs(vy_now) < 0.70:
                 self.flight_phase = "FLYING"
+                self._ctrl_sub_idx = 0
                 if self.control_mode == "rc":
                     self._latch_rc_hold()
+                elif self.control_mode == "waypoint":
+                    self._replan_waypoint_trajectory()
                 return None
-            y_ref = min(self._takeoff_target_y, max(y_now + 0.55, 0.65))
+            y_ref = min(self._takeoff_target_y, max(y_now + 0.45, 0.60))
+            v_climb = min(0.90, max(0.0, (self._takeoff_target_y - y_now) * 1.1))
             tgt = [self._land_anchor[0], y_ref, self._land_anchor[2]]
+            la = [self._land_anchor[0], min(self._takeoff_target_y, y_ref + v_climb * LOOKAHEAD_DT_DEFAULT), self._land_anchor[2]]
             goal = FlightGoal(
                 target_pos=torch.tensor([tgt], dtype=torch.float32, device=dev),
-                target_vel=torch.tensor([[0.0, 0.90, 0.0]], dtype=torch.float32, device=dev),
+                target_vel=torch.tensor([[0.0, v_climb, 0.0]], dtype=torch.float32, device=dev),
                 target_yaw=torch.tensor([self._land_yaw], dtype=torch.float32, device=dev),
                 target_speed=torch.tensor([0.0], dtype=torch.float32, device=dev),
                 glide_flag=torch.tensor([0.0], dtype=torch.float32, device=dev),
                 use_pos_ctrl=torch.tensor([1.0], dtype=torch.float32, device=dev),
-                lookahead_pos=torch.tensor([tgt], dtype=torch.float32, device=dev),
+                lookahead_pos=torch.tensor([la], dtype=torch.float32, device=dev),
             )
             eff_a, _ = self._effective_alpha_and_reason()
             return goal, eff_a, False
@@ -1332,22 +1423,21 @@ class LiveDigitalTwinSession:
             dx = self.rc_home_pos[0] - float(pos_now[0])
             dz = self.rc_home_pos[2] - float(pos_now[2])
             horiz = math.hypot(dx, dz)
-            if horiz < 0.65:
+            if horiz < 0.55 and float(torch.linalg.norm(sim.vel[0, [0, 2]]).item()) < 0.85:
                 self._land_anchor = [self.rc_home_pos[0], float(pos_now[1]), self.rc_home_pos[2]]
                 self._land_yaw = 0.0
                 self.flight_phase = "LANDING"
-            des_yaw = math.atan2(dx, dz) if horiz > 0.6 else 0.0
-            des_spd = min(4.2, horiz * 0.85)
-            vx = (dx / max(horiz, 1e-4)) * des_spd if horiz > 0.35 else 0.0
-            vz = (dz / max(horiz, 1e-4)) * des_spd if horiz > 0.35 else 0.0
+            if not self._rth_planner.is_active:
+                self._replan_rth_trajectory()
+            sample = self._rth_planner.step(dt_step, pos_now.tolist())
             goal = FlightGoal(
-                target_pos=torch.tensor([self.rc_home_pos], dtype=torch.float32, device=dev),
-                target_vel=torch.tensor([[vx, 0.0, vz]], dtype=torch.float32, device=dev),
-                target_yaw=torch.tensor([des_yaw], dtype=torch.float32, device=dev),
-                target_speed=torch.tensor([des_spd], dtype=torch.float32, device=dev),
+                target_pos=torch.tensor([sample.pos], dtype=torch.float32, device=dev),
+                target_vel=torch.tensor([sample.vel], dtype=torch.float32, device=dev),
+                target_yaw=torch.tensor([sample.yaw], dtype=torch.float32, device=dev),
+                target_speed=torch.tensor([sample.speed], dtype=torch.float32, device=dev),
                 glide_flag=torch.tensor([0.0], dtype=torch.float32, device=dev),
                 use_pos_ctrl=torch.tensor([1.0], dtype=torch.float32, device=dev),
-                lookahead_pos=torch.tensor([self.rc_home_pos], dtype=torch.float32, device=dev),
+                lookahead_pos=torch.tensor([sample.lookahead_pos], dtype=torch.float32, device=dev),
             )
             eff_a, _ = self._effective_alpha_and_reason()
             return goal, eff_a, False
@@ -1367,7 +1457,12 @@ class LiveDigitalTwinSession:
                     use_pos_ctrl=torch.ones((1,), device=dev),
                 )
                 return goal, 0.0, True
-            self._land_anchor[1] = max(0.125, y_now - 0.38 * dt_step)
+            self._land_anchor[1] = max(0.125, y_now - 0.35 * dt_step)
+            la_land = [
+                self._land_anchor[0],
+                max(0.125, self._land_anchor[1] - 0.35 * LOOKAHEAD_DT_DEFAULT),
+                self._land_anchor[2],
+            ]
             goal = FlightGoal(
                 target_pos=torch.tensor([self._land_anchor], dtype=torch.float32, device=dev),
                 target_vel=torch.tensor([[0.0, -0.35, 0.0]], dtype=torch.float32, device=dev),
@@ -1375,14 +1470,14 @@ class LiveDigitalTwinSession:
                 target_speed=torch.tensor([0.0], dtype=torch.float32, device=dev),
                 glide_flag=torch.tensor([0.0], dtype=torch.float32, device=dev),
                 use_pos_ctrl=torch.tensor([1.0], dtype=torch.float32, device=dev),
-                lookahead_pos=torch.tensor([self._land_anchor], dtype=torch.float32, device=dev),
+                lookahead_pos=torch.tensor([la_land], dtype=torch.float32, device=dev),
             )
             eff_a, _ = self._effective_alpha_and_reason()
             return goal, eff_a, False
 
         return None
 
-    def _build_rc_or_waypoint_goal(self, dt_step: float) -> Tuple[FlightGoal, float, bool]:
+    def _build_rc_or_waypoint_goal(self, dt_step: float, advance: bool = True) -> Tuple[FlightGoal, float, bool]:
         """Compute FlightGoal, effective alpha_RL, and whether direct STABILIZE/KILL overrides goal."""
         sim = self.env.sim
         dev = self.device
@@ -1390,41 +1485,22 @@ class LiveDigitalTwinSession:
         _, _, yaw_now_t = quat_to_euler_yxz(sim.quat)
 
         if self.control_mode == "waypoint":
+            if not self._wp_planner.is_active:
+                self._replan_waypoint_trajectory()
+            sample = self._wp_planner.step(dt_step if advance else 0.0, pos_now.tolist())
             if self.waypoint_patrol and len(self.waypoints) >= 2:
-                wp = self.waypoints[self.waypoint_idx % len(self.waypoints)]
-                dist = math.sqrt(
-                    (wp[0] - float(pos_now[0])) ** 2
-                    + (wp[1] - float(pos_now[1])) ** 2
-                    + (wp[2] - float(pos_now[2])) ** 2
-                )
-                if dist < 0.75:
-                    self.waypoint_idx = (self.waypoint_idx + 1) % len(self.waypoints)
-                self.active_waypoint = list(self.waypoints[self.waypoint_idx % len(self.waypoints)])
+                self.waypoint_idx = sample.waypoint_idx % len(self.waypoints)
+                self.active_waypoint = list(self.waypoints[self.waypoint_idx])
+            self._waypoint_hold_yaw = sample.yaw
 
-            wp = self.active_waypoint
-            dx = wp[0] - float(pos_now[0])
-            dz = wp[2] - float(pos_now[2])
-            horiz = math.hypot(dx, dz)
-            if horiz > 0.6:
-                self._waypoint_hold_yaw = math.atan2(dx, dz)
-            des_yaw = self._waypoint_hold_yaw
-            des_spd = min(4.8, horiz * 0.9)
-            vx = (dx / max(horiz, 1e-4)) * des_spd if horiz > 0.35 else 0.0
-            vz = (dz / max(horiz, 1e-4)) * des_spd if horiz > 0.35 else 0.0
-
-            next_wp = (
-                self.waypoints[(self.waypoint_idx + 1) % len(self.waypoints)]
-                if (self.waypoint_patrol and len(self.waypoints) >= 2 and horiz < 1.5)
-                else wp
-            )
             goal = FlightGoal(
-                target_pos=torch.tensor([wp], dtype=torch.float32, device=dev),
-                target_vel=torch.tensor([[vx, 0.0, vz]], dtype=torch.float32, device=dev),
-                target_yaw=torch.tensor([des_yaw], dtype=torch.float32, device=dev),
-                target_speed=torch.tensor([des_spd], dtype=torch.float32, device=dev),
+                target_pos=torch.tensor([sample.pos], dtype=torch.float32, device=dev),
+                target_vel=torch.tensor([sample.vel], dtype=torch.float32, device=dev),
+                target_yaw=torch.tensor([sample.yaw], dtype=torch.float32, device=dev),
+                target_speed=torch.tensor([sample.speed], dtype=torch.float32, device=dev),
                 glide_flag=torch.tensor([0.0], dtype=torch.float32, device=dev),
                 use_pos_ctrl=torch.tensor([1.0], dtype=torch.float32, device=dev),
-                lookahead_pos=torch.tensor([next_wp], dtype=torch.float32, device=dev),
+                lookahead_pos=torch.tensor([sample.lookahead_pos], dtype=torch.float32, device=dev),
             )
             eff_alpha = self.alpha_rl if self.policy is not None else 0.0
             return goal, eff_alpha, False
@@ -1466,23 +1542,20 @@ class LiveDigitalTwinSession:
             return goal, 0.0, False
 
         if arm_state == "rth":
+            if self._rc_prev_arm != "rth" or not self._rth_planner.is_active:
+                self._replan_rth_trajectory()
             self._rc_prev_submode = submode
             self._rc_prev_arm = arm_state
             self._rc_prev_failsafe = False
-            dx = self.rc_home_pos[0] - float(pos_now[0])
-            dz = self.rc_home_pos[2] - float(pos_now[2])
-            horiz = math.hypot(dx, dz)
-            des_yaw = math.atan2(dx, dz) if horiz > 0.6 else 0.0
-            des_spd = min(4.2, horiz * 0.85)
-            vx = (dx / max(horiz, 1e-4)) * des_spd if horiz > 0.35 else 0.0
-            vz = (dz / max(horiz, 1e-4)) * des_spd if horiz > 0.35 else 0.0
+            sample = self._rth_planner.step(dt_step if advance else 0.0, pos_now.tolist())
             goal = FlightGoal(
-                target_pos=torch.tensor([self.rc_home_pos], dtype=torch.float32, device=dev),
-                target_vel=torch.tensor([[vx, 0.0, vz]], dtype=torch.float32, device=dev),
-                target_yaw=torch.tensor([des_yaw], dtype=torch.float32, device=dev),
-                target_speed=torch.tensor([des_spd], dtype=torch.float32, device=dev),
+                target_pos=torch.tensor([sample.pos], dtype=torch.float32, device=dev),
+                target_vel=torch.tensor([sample.vel], dtype=torch.float32, device=dev),
+                target_yaw=torch.tensor([sample.yaw], dtype=torch.float32, device=dev),
+                target_speed=torch.tensor([sample.speed], dtype=torch.float32, device=dev),
                 glide_flag=torch.tensor([0.0], dtype=torch.float32, device=dev),
                 use_pos_ctrl=torch.tensor([1.0], dtype=torch.float32, device=dev),
+                lookahead_pos=torch.tensor([sample.lookahead_pos], dtype=torch.float32, device=dev),
             )
             eff_alpha = self.rc.alpha_rl_switch if self.policy is not None else 0.0
             return goal, eff_alpha, False
@@ -1503,7 +1576,7 @@ class LiveDigitalTwinSession:
 
         if (
             self._rc_prev_submode != "pos_hold"
-            or self._rc_prev_arm == "kill"
+            or self._rc_prev_arm in ("kill", "rth")
             or self._rc_prev_failsafe
         ):
             self._latch_rc_hold()
@@ -1511,33 +1584,50 @@ class LiveDigitalTwinSession:
         self._rc_prev_arm = arm_state
         self._rc_prev_failsafe = False
 
-        v_fwd_cmd = self.rc.pitch * 6.5
-        v_left_cmd = -self.rc.roll * 4.0
-        v_up_cmd = self.rc.throttle_bipolar * 2.8
+        # Smooth RC carrot integration (zero speed double-counting & bounded lag)
+        v_fwd_cmd = self.rc.pitch * 4.8
+        v_left_cmd = -self.rc.roll * 2.8
+        v_up_cmd = self.rc.throttle_bipolar * 1.8
         yaw_rate_cmd = self.rc.yaw * 1.9
 
-        self.rc_hold_yaw = math.atan2(
-            math.sin(self.rc_hold_yaw + yaw_rate_cmd * dt_step),
-            math.cos(self.rc_hold_yaw + yaw_rate_cmd * dt_step),
-        )
-        cy, sy = math.cos(self.rc_hold_yaw), math.sin(self.rc_hold_yaw)
-        vx_w = v_fwd_cmd * sy + v_left_cmd * cy
-        vz_w = v_fwd_cmd * cy - v_left_cmd * sy
+        dt_rc = dt_step if advance else 0.0
+        if dt_rc > 0.0:
+            self.rc_hold_yaw = math.atan2(
+                math.sin(self.rc_hold_yaw + yaw_rate_cmd * dt_rc),
+                math.cos(self.rc_hold_yaw + yaw_rate_cmd * dt_rc),
+            )
+            cy, sy = math.cos(self.rc_hold_yaw), math.sin(self.rc_hold_yaw)
+            vx_des = v_fwd_cmd * sy + v_left_cmd * cy
+            vz_des = v_fwd_cmd * cy - v_left_cmd * sy
+            v_des_w = [vx_des, v_up_cmd, vz_des]
+            alpha_f = min(1.0, dt_rc / 0.18)
+            for i in range(3):
+                self._rc_vel_filt[i] += (v_des_w[i] - self._rc_vel_filt[i]) * alpha_f
+                self.rc_hold_pos[i] += self._rc_vel_filt[i] * dt_rc
+            # Bound horizontal carrot lag within 1.2 m of actual aircraft position
+            ex = self.rc_hold_pos[0] - float(pos_now[0])
+            ez = self.rc_hold_pos[2] - float(pos_now[2])
+            eh = math.hypot(ex, ez)
+            if eh > 1.2:
+                self.rc_hold_pos[0] = float(pos_now[0]) + ex * (1.2 / eh)
+                self.rc_hold_pos[2] = float(pos_now[2]) + ez * (1.2 / eh)
+            self.rc_hold_pos[1] = max(0.35, min(9.5, self.rc_hold_pos[1]))
 
-        stick_active = (abs(v_fwd_cmd) > 0.08) or (abs(v_left_cmd) > 0.08) or (abs(v_up_cmd) > 0.06)
-        if stick_active:
-            self.rc_hold_pos[0] = float(pos_now[0]) + vx_w * 0.45
-            self.rc_hold_pos[1] = max(0.35, min(9.5, float(pos_now[1]) + v_up_cmd * 0.45))
-            self.rc_hold_pos[2] = float(pos_now[2]) + vz_w * 0.45
-
+        vx_w, vy_w, vz_w = self._rc_vel_filt
         des_spd = math.hypot(vx_w, vz_w)
+        la_rc = [
+            self.rc_hold_pos[0] + vx_w * LOOKAHEAD_DT_DEFAULT,
+            max(0.35, min(9.5, self.rc_hold_pos[1] + vy_w * LOOKAHEAD_DT_DEFAULT)),
+            self.rc_hold_pos[2] + vz_w * LOOKAHEAD_DT_DEFAULT,
+        ]
         goal = FlightGoal(
             target_pos=torch.tensor([self.rc_hold_pos], dtype=torch.float32, device=dev),
-            target_vel=torch.tensor([[vx_w, v_up_cmd, vz_w]], dtype=torch.float32, device=dev),
+            target_vel=torch.tensor([[vx_w, vy_w, vz_w]], dtype=torch.float32, device=dev),
             target_yaw=torch.tensor([self.rc_hold_yaw], dtype=torch.float32, device=dev),
             target_speed=torch.tensor([des_spd], dtype=torch.float32, device=dev),
             glide_flag=torch.tensor([0.0], dtype=torch.float32, device=dev),
             use_pos_ctrl=torch.tensor([1.0], dtype=torch.float32, device=dev),
+            lookahead_pos=torch.tensor([la_rc], dtype=torch.float32, device=dev),
         )
         eff_alpha = self.rc.alpha_rl_switch if self.policy is not None else 0.0
         return goal, eff_alpha, False
@@ -1737,8 +1827,9 @@ class LiveDigitalTwinSession:
             elif self.control_mode in ("rc", "waypoint"):
                 if gust_add is not None:
                     sim.wind_gust[:] = gust_add
-                dt_first = min(dt_eff, max(1, self.env.substeps - self._ctrl_sub_idx) * sim.dt)
-                goal_preview, eff_alpha_preview, use_direct_stab = self._build_rc_or_waypoint_goal(dt_first)
+                goal_preview, eff_alpha_preview, use_direct_stab = self._build_rc_or_waypoint_goal(
+                    self.env.control_dt, advance=(self._ctrl_sub_idx == 0)
+                )
                 if use_direct_stab:
                     self._ctrl_sub_idx = 0
                     self._custom_goal = None
@@ -1771,8 +1862,7 @@ class LiveDigitalTwinSession:
                             if s_i == 0:
                                 g_now, a_now = goal_preview, eff_alpha_preview
                             else:
-                                dt_rem = min(self.env.control_dt, (n_sub - s_i) * sim.dt)
-                                g_now, a_now, _ = self._build_rc_or_waypoint_goal(dt_rem)
+                                g_now, a_now, _ = self._build_rc_or_waypoint_goal(self.env.control_dt, advance=True)
                             self._custom_goal = g_now
                             self._custom_eff_alpha = a_now
                             self._begin_custom_goal_control(g_now, a_now)

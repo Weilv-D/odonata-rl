@@ -204,11 +204,24 @@ export class ConsoleStore {
     });
 
     if (this.isRecording) {
-      this.recordedFrames.push(frame);
-      if (this.recordedFrames.length > MAX_RECORD_FRAMES) {
-        this.recordedFrames.shift();
+      const prev = this.recordedFrames.length > 0 ? this.recordedFrames[this.recordedFrames.length - 1] : null;
+      const isDuplicateFrozen =
+        prev !== null &&
+        prev.t === frame.t &&
+        prev.flight_phase === frame.flight_phase &&
+        !frame.running;
+      if (!isDuplicateFrozen) {
+        this.recordedFrames.push(frame);
+        if (this.recordedFrames.length > MAX_RECORD_FRAMES) {
+          this.recordedFrames.shift();
+        }
+        this.emit('recorder');
       }
-      this.emit('recorder');
+      if (frame.flight_phase === 'CRASHED' && this.isRecording) {
+        this.isRecording = false;
+        this.addLog('warn', 'SYS', `飞行中止，已自动停止录制（共 ${this.recordedFrames.length} 帧）`);
+        this.emit('recorder');
+      }
     }
 
     if (frame.running && !this.isReplaying) {
