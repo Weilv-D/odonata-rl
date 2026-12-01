@@ -1,84 +1,107 @@
-# ODONATA-M200 — 8-DoF Bionic Four-Wing Dragonfly Digital Twin, 8-CH RC & Asymmetric GRU-RMA Residual RL Platform
+# ODONATA-M200 — Physics-Informed Asymmetric Recurrent Residual Control & 3D Digital Twin for an 8-DoF Four-Wing Dragonfly Ornithopter
 
-An end-to-end aerodynamic simulation, benchtop system identification, safety-gated residual reinforcement learning, 8-channel RC teleoperation, and Three.js 3D digital twin platform for a **0.66 m wingspan, 200 g, 8-DoF** four-wing bionic dragonfly ornithopter.
+An end-to-end multi-fidelity aerodynamic simulation, benchtop system identification, pure 8-DoF asymmetric recurrent residual reinforcement learning, 8-channel RC teleoperation, and real-time Three.js 3D digital-twin platform for a **$0.66\,\mathrm{m}$ wingspan, $200\,\mathrm{g}$, 8-DoF** bionic four-wing dragonfly ornithopter.
+
+> **Manuscript**: [IEEE Journal PDF](paper/odonata_m200_paper.pdf) · [LaTeX Source](paper/odonata_m200_paper.tex) · [Markdown Manuscript](paper/odonata_m200_paper.md) · [Hardware SysID & First-Flight Protocol](paper/bench_sysid_and_flight_test_protocol.md)
 
 ---
 
-## 1. System Architecture
+## 1. Headline Verified Results (`seed=999`, 200 Episodes/Task, Full DR + Sensor Noise)
+
+| Metric | Classical Base ($\alpha_{\mathrm{RL}}{=}0$) | **Flagship `M0@300` (`GRU-H20`)** | Pure-RL Reference (`M1`) | Key Takeaway |
+| --- | :---: | :---: | :---: | --- |
+| **4-Task Mean Survival** (800 eps) | `97.4%` (`90.5%` on T3) | **`100.0%`** (CI `[98.17, 100]%`) | `99.9%` (`99.5%` on T0) | Zero nominal crashes across all 4 regimes |
+| **4-Task Mean 3D Pos. Error** | `0.3535 m` | **`0.0488 m`** | `0.0332 m` | **$7.2\times$ tighter tracking** than classical base |
+| **T1 Full-Envelope Power** | `10.00 W` | **`8.36 W`** (`-16.4%`) | `7.72 W` | **16.4% power savings** while respecting glide |
+| **T1 Glide-Window $f_{\mathrm{act}}$ / 0-Flap** | `5.23 Hz` (`34.1%`) | **`4.11 Hz`** (`47.5%` 0-Hz) | `9.80 Hz` (`0.0%` 0-Hz) | Pure-RL violates passive gliding; `M0` preserves it |
+| **4-Task Wing-Servo Slew RMS** | `169.7 °/s` (`0.84%` sat) | **`291.2 °/s`** (`0.07%` sat) | `400.8 °/s` (`0.06%` sat) | Lowest RL actuation burden (`-27.3%` vs. Pure-RL) |
+| **11-Condition OOD Survival** (2,200 eps) | `85.32%` (min `61.0%`) | **`99.95%`** (`10/11` at `100%`, min `99.5%`) | `98.86%` (min `92.5%` @ 4.5 m/s) | Dominant extreme-gust + severe-fault survival |
+| **Continuous Fallback ($\alpha_{\mathrm{RL}}: 1\to 0$)** | Exact ($\alpha{=}0$) | **`98.1%` overall** (`100%` T0–T2, `92.5%` T3) | N/A (none) | Smooth classical recovery at any blend gain |
+| **Deployable Actor Footprint** | — | **`36,456` params** (`146 kB` FP32) | `36,456` params | `~400k` MACs/step (`2–3 ms` on STM32H7) |
+
+- **3D UVLM & 12-Point Benchtop SysID**: Optimal cruise phase shift $\Delta\Phi^* = 71.3^\circ$ (`wake_downwash_gain = 0.4674`, `swirl_recovery_gain = 0.0718`); counter-stroking ($0^\circ \to 180^\circ$) suppresses cruise lift ripple by **68.7%** and vertical recoil by **82.3%**. Benchtop servo FOPDT recovers $\tau = 25.07 \pm 0.05\,\mathrm{ms}$, $t_d = 12 \pm 1\,\mathrm{ms}$ ($R^2 = 0.99961$); 12-point load-cell SysID achieves lift **$R^2 = 0.99898$** (`RMSE = 0.0200 N`, power `RMSE = 0.2338 W`). Static unpowered glide reaches **$L/D = 6.20$** at $6.8\,\mathrm{m/s}$, $f = 0\,\mathrm{Hz}$.
+- **$500\,\mathrm{Hz}$ Pure-AC IMU Anti-Aliasing**: 2nd-order Butterworth LPF ($f_c = 12\,\mathrm{Hz}$) rejects above-Nyquist ($>25\,\mathrm{Hz}$) power by **$32.5\times\text{--}87.5\times$** (gyro) and **$34.3\times\text{--}255.9\times$** (accel), with quadrature phasing ($\Delta\Phi = 90^\circ$) cutting residual aliased acceleration RMS by **$4.0\times$** ($1.31 \to 0.33\,\mathrm{m/s^2}$) relative to in-phase flapping.
+- **Frozen-Encoder Linear Probe (`M0` vs. `M2`)**: Offline Ridge linear probes ($\lambda = 0.1$, $13{,}824$ train $\to 6{,}912$ held-out `seed=999` samples) confirm joint auxiliary physical supervision increases latent linear decodability $R^2$ from `(0.288, 0.478, 0.103)` (`M2`) to **`(0.451, 0.704, 0.170)`** (`M0`) across (3D wind, $k_a/k_m$, T3 servo health)—a **+47.3% to +64.0% relative gain**.
+- **Asymptotic Budget & Overtraining Analysis (`300 → 700` Updates)**: Extending training beyond the pre-specified 300-update standard budget to $700$ updates ($183.5\,\mathrm{M}$ RL steps) trims nominal error by only $2.8\,\mathrm{mm}$ (`0.0488 → 0.0460 m`) while introducing mild in-distribution overtraining fluctuations under unseen $4.5\,\mathrm{m/s}$ gusts (`99.5% → 94.0%` at update 600, `97.5%` at update 700), confirming `300` updates as the optimal efficiency–generalization operating point.
+
+---
+
+## 2. Repository Architecture
 
 ```
 D:\WORKSPACE\Flydragon
-├── start_console.ps1                  # One-click launcher (http://127.0.0.1:8090)
-├── requirements.txt                   # Python dependencies (PyTorch CUDA 12.8 + FastAPI)
-├── demo.html                          # Original single-file aerodynamic prototype
+├── start_console.ps1                  # One-click 3D Digital Twin launcher (http://127.0.0.1:8090)
+├── requirements.txt                   # Local Python dependencies (PyTorch CUDA + FastAPI + pytest)
 ├── backend/
 │   ├── aero/
-│   │   ├── config.py                  # ODONATA-M200 8-DoF airframe & aerodynamic spec
+│   │   ├── config.py                  # ODONATA-M200 8-DoF airframe, trim & aero spec
 │   │   ├── uvlm.py                    # Offline 3D Katz-Plotkin free-wake UVLM solver & calibrator
-│   │   └── ubet_sim.py                # PyTorch CUDA 500 Hz 6-DoF UBET engine (LEV, added mass,
-│   │                                  #   delayed wake, Butterworth IMU anti-aliasing LPF, recoil,
-│   │                                  #   ground effect, landing gear, structural bend, 2S LiPo)
+│   │   └── ubet_sim.py                # GPU-vectorized 500 Hz 6-DoF C-infinity UBET plant (Frame-S,
+│   │                                  #   Berman-Wang kinematics, LEV, added mass, delayed wake,
+│   │                                  #   Butterworth IMU LPF, inertial recoil, ground effect, 2S LiPo)
 │   ├── control/
-│   │   ├── classical_controller.py    # Cascaded geometric/PD safety backbone, Schmitt-TECS glide
-│   │   │                              #   guard, hover X-mix yaw, and RC STABILIZE/GLIDE controller
-│   │   └── rc_protocol.py             # Standard 8-CH PWM (1000-2000 us), Futaba 25-byte SBUS &
+│   │   ├── classical_controller.py    # Identified model-based classical controller (8-speed trim,
+│   │   │                              #   Cholesky WLS allocator, hysteresis glide latch, RC modes)
+│   │   └── rc_protocol.py             # 8-CH PWM (1000-2000 us), Futaba 25-byte SBUS &
 │   │                                  #   TBS CRSF/ELRS 0x16 CRC8 codecs, Failsafe watchdog
 │   ├── rl/
-│   │   ├── env.py                     # 4-task GPU-vectorized POMDP (H=20 anti-aliased obs,
-│   │   │                              #   9-DoF dynamic-gated residual action, alpha_RL DR)
-│   │   └── ppo.py                     # 36,809-param Asymmetric GRU/TCN-RMA PPO trainer,
-│   │                                  #   Adaptive KL LR, timeout bootstrap, batched 4-task eval
-│   ├── sysid/bench_sysid.py           # Servo FOPDT & 12-point tethered load-cell SysID
-│   ├── api/server.py                  # FastAPI + WebSocket real-time server & static host
-│   └── tests/                         # 20 unit, physics, SBUS/CRSF, Schmitt-glide, RL & WS tests
-├── frontend/                          # Vite + TypeScript + Three.js CNC flight-test console
+│   │   ├── env.py                     # 4-task GPU-vectorized POMDP (41-D x H=20 -> 820-D obs,
+│   │   │                              #   8-DoF pure residual mixer, passive-glide mask, alpha_RL DR)
+│   │   └── ppo.py                     # 36,456-param Asymmetric GRU/TCN/MLP Residual PPO trainer,
+│   │                                  #   offline auxiliary physical estimator, CUDA Graph compilation
+│   ├── sysid/bench_sysid.py           # Wing-root servo FOPDT & 12-point tethered load-cell SysID
+│   ├── api/server.py                  # FastAPI + WebSocket real-time station, live policy hot-swap
+│   └── tests/                         # 39 unit, physics, SBUS/CRSF, classical, RL & console tests
+├── frontend/                          # Vite + TypeScript + Three.js Console V3 flight-test station
+│   ├── public/                        # Multi-res favicon.ico & vector favicon.svg
 │   └── src/
-│       ├── state/ConsoleStore.ts      # Reactive single-source-of-truth store & replay buffer
-│       ├── state/AlertEngine.ts       # Hysteresis + minimum-hold debounced annunciator engine
-│       ├── net/SimClient.ts           # Exponential-backoff WebSocket & REST telemetry client
-│       ├── scene/DragonflyScene.ts    # Twill-carbon/titanium/iridescent 3D model & cameras
-│       ├── scene/AirflowVisuals.ts    # Optical vortex ribbons, keep-out wind & Fresnel thermal
-│       ├── ui/TopBar.ts               # 4-mode rocker, live link Hz & transport controls
-│       ├── ui/LeftDock.ts             # Mode-contextual commands, plant scaling, waypoints & rig
-│       ├── ui/RightDock.ts            # OLED KPIs, scopes, collapsible RMA, powertrain & replay
-│       ├── ui/ViewportHud.ts          # Inline wind compass, debounced alerts & layer controls
-│       ├── ui/LogDrawer.ts            # Collapsible bottom event terminal (filter/search/export)
-│       ├── ui/RCCockpit.ts            # Mode-2 dual sticks + keyboard + Gamepad API
-│       ├── ui/HudOverlay.ts           # Toggleable artificial horizon & Click-to-Fly radar
-│       ├── ui/Scopes.ts               # Real-time lift/recoil, residual, RC PWM & UVLM scopes
-│       ├── audio/SoundEngine.ts       # WebAudio wingbeat hum & avionics alert synthesizer
-│       └── main.ts                    # Thin modular application bootstrapper
+│       ├── state/                     # ConsoleStore.ts & hysteresis-debounced AlertEngine.ts
+│       ├── net/SimClient.ts           # Auto-reconnecting WebSocket & REST telemetry client
+│       ├── scene/                     # DragonflyScene.ts (4-wing PBR model) & AirflowVisuals.ts
+│       ├── ui/                        # TopBar, LeftDock, RightDock, ViewportHud, LogDrawer,
+│       │                              #   Mode-2 RCCockpit, Aviation PFD + Zoom Radar, Scopes
+│       └── audio/SoundEngine.ts       # WebAudio wingbeat hum & avionics synthesizer
 ├── experiments/
-│   ├── run_uvlm_and_sysid.py          # 3D UVLM tandem phase sweep + benchtop SysID
-│   ├── run_rma_window_ablation.py     # Controlled TCN-H8 vs TCN-H20 vs GRU-H20 RMA ablation
-│   ├── run_rl_experiments.py          # Asymmetric GRU/TCN-RMA Residual PPO + alpha_RL sweep
-│   ├── generate_figures.py            # 300-DPI IEEE publication figures (PNG + PDF)
-│   ├── reproduce_all.ps1              # End-to-end reproducibility pipeline
-│   ├── checkpoints/                   # Deployed GRU-H20 checkpoint & encoder ablation weights
-│   └── results/                       # Verified UVLM, SysID, ablation & trace JSON artifacts
+│   ├── run_uvlm_and_sysid.py          # Step 1: 3D UVLM sweep + 12-pt load-cell & servo FOPDT SysID
+│   ├── run_base_identification.py     # Step 1/2: 8-airspeed trim schedule & WLS effectiveness tables
+│   ├── run_base_acceptance.py         # Step 2: Standalone classical controller 200-ep/task acceptance
+│   ├── run_ablation_suite.py          # Step 3: Controlled 7-variant 300-update ablation suite (M0-M6)
+│   ├── run_ood_stress.py              # Step 4: 11-condition OOD stress suite (2,200 eps/model)
+│   ├── run_imu_spectral_analysis.py   # Step 4: 4-regime 500 Hz pure-AC IMU anti-aliasing verification
+│   ├── run_flagship_pipeline.py       # Step 5: Asymptotic 300->700 study & full 200-ep diagnostics
+│   ├── run_cloud_pipeline.sh          # Autonomous Linux GPU end-to-end cloud pipeline (Steps 3-5)
+│   ├── generate_figures.py            # Step 6: Publication vector PDF + 300-DPI PNG figures (Fig. 2-8)
+│   ├── reproduce_all.ps1              # End-to-end Windows reproducibility orchestrator
+│   ├── checkpoints/                   # Canonical M0@300 flagship + all M0-M6 compatible checkpoints
+│   └── results/                       # Verified JSON outputs (UVLM, SysID, ablation, OOD, IMU, traces)
 └── paper/
-    ├── odonata_m200_paper.pdf         # Compiled 6-page IEEE journal PDF
-    ├── odonata_m200_paper.tex         # Strict IEEEtran two-column LaTeX source
-    ├── odonata_m200_paper.md          # Complete Markdown technical report
+    ├── odonata_m200_paper.pdf         # Compiled 10-page IEEE journal PDF (zero warnings/overfulls)
+    ├── odonata_m200_paper.tex         # IEEEtran two-column LaTeX source
+    ├── odonata_m200_paper.md          # Complete Markdown manuscript with embedded figures
     ├── bench_sysid_and_flight_test_protocol.md
-    └── figures/                       # TikZ fig1 + fig2..fig5 (.pdf & 300-DPI .png)
+    └── figures/                       # TikZ Fig. 1 + Matplotlib Figs. 2-8 (.pdf & 300-DPI .png)
 ```
 
 ---
 
-## 2. Quick Start (3D Digital Twin & 8-CH RC Lab)
+## 3. Quick Start — 3D Digital Twin & Flight-Test Console V3
 
 ```powershell
-# Recommended one-click launch (builds frontend/dist if absent, serves at http://127.0.0.1:8090)
+# Recommended one-click launch (builds frontend/dist if needed, serves at http://127.0.0.1:8090)
 .\start_console.ps1
 
-# Or manual launch:
+# Or direct Uvicorn launch:
 .\.venv\Scripts\python.exe -m uvicorn backend.api.server:app --host 127.0.0.1 --port 8090
 ```
 
-> **Windows Port Note**: Port `8000` is frequently reserved by Hyper-V / WinNAT (`WinError 10013`). The console defaults to port **`8090`** (`-Port` flag supported).
+> **Windows Port Note**: Port `8000` is often reserved by Hyper-V / WinNAT (`WinError 10013`). The console defaults to port **`8090`** (`-Port` flag supported).
 
-### 8-Channel RC Channel Mapping (Software + SBUS / CRSF HIL)
+### Console V3 Highlights
+- **Live Policy Hot-Swap**: Instantly switch at runtime across all 10 compatible checkpoints (`Classical Base`, `Canonical Flagship M0@300`, `M0–M6` ablation models, and asymptotic continuation checkpoints) with continuous $\alpha_{\mathrm{RL}} \in [0, 1]$ blending.
+- **Ergonomic Mode-2 RC Cockpit & Hardware HIL**: Dual virtual sticks (split-corner or center-docked), keyboard ramping, browser Gamepad API, and standard 8-CH PWM / Futaba SBUS / TBS CRSF-ELRS codecs with failsafe watchdog.
+- **Interactive Aviation PFD & Click-to-Fly Zoom Radar**: Live artificial horizon, `±8/12/18 m` zoomable radar with waypoint queue, automatic IDLE/CRASHED takeoff on waypoint/patrol dispatch, and isolated tethered wind-tunnel bench mode.
+
+### 8-Channel RC Mapping
 | Channel | Function | Range / Positions | Input Mapping |
 | --- | --- | --- | --- |
 | **CH1** | Roll / Aileron | `1000–2000 μs` (`-1..+1`) | `A / D` · Right Stick X · Gamepad |
@@ -86,48 +109,27 @@ D:\WORKSPACE\Flydragon
 | **CH3** | Throttle / Climb | `1000–2000 μs` (`0..1`) | `R / F` (`Shift / Ctrl`) · Left Stick Y |
 | **CH4** | Yaw / Rudder | `1000–2000 μs` (`-1..+1`) | `Q / E` · Left Stick X |
 | **CH5** | Flight Sub-Mode | `POS-HOLD` / `STABILIZE` / `GLIDE (0 Hz)` | 3-pos switch |
-| **CH6** | Residual Blend $\alpha_{\text{RL}}$ | `0.0` (Classical) / `0.5` / `1.0` (Full RL) | 3-pos safety switch |
-| **CH7** | Manual Phase Shift $\Delta\Phi$ | `0°–180°` (active in STABILIZE) | Rotary slider |
+| **CH6** | Residual Blend $\alpha_{\mathrm{RL}}$ | `0.0` (Classical) / `0.5` / `1.0` (Full RL) | 3-pos safety switch |
+| **CH7** | Manual Phase Shift $\Delta\Phi$ | `0°–180°` (active in `STABILIZE`) | Rotary slider |
 | **CH8** | Arm / Return / Kill | `KILL` / `ARMED` / `RTH` | 3-pos safety switch |
 
 ---
 
-## 3. Verification, Build & Reproducing Experiments
+## 4. Testing, Build & Full Reproducibility
 
 ```powershell
-# Run all 20 backend unit, physics, Schmitt-glide, SBUS/CRSF, RL & WebSocket tests
+# 1. Run all 39 backend unit, physics, SBUS/CRSF, classical, RL & Console V3 WebSocket tests
 .\.venv\Scripts\python.exe -m pytest backend/tests -v
 
-# Rebuild TypeScript + Three.js production bundle
+# 2. Rebuild frontend production bundle (Vite + TypeScript + Three.js)
 cd frontend; npm run build; cd ..
 
-# Run full reproducibility pipeline (UVLM + SysID + Encoder Ablation + GRU-H20 RL + Figures)
+# 3. Reproduce physics calibration, tests, figures & LaTeX PDF (add -RunFullRL to retrain all 7 ablation runs)
 .\experiments\reproduce_all.ps1
 ```
 
----
+For autonomous Linux cloud GPU execution of Steps 3–5 (7-variant 300-update ablation + 11-condition OOD + 500 Hz IMU spectral verification + asymptotic continuation):
 
-## 4. Verified Experimental Results (RTX 4070 CUDA)
-
-### 4.1 Multi-Fidelity Aerodynamics & Benchtop SysID
-- **3D UVLM Calibration**: Optimal cruise phase shift $\Delta\Phi^* = 71.3^\circ$ (`wake_downwash_gain = 0.4674`, `swirl_recovery_gain = 0.2512`); counter-stroking ($\Delta\Phi = 180^\circ$) cuts cruise lift oscillation RMS by **68.7%** (`4.958 N -> 1.553 N`).
-- **500 Hz → 50 Hz IMU Anti-Aliasing**: 2nd-order Butterworth LPF (`fc = 12–14 Hz`) slashes above-Nyquist (`>25 Hz`) flapping-recoil accelerometer energy by **66×** (`23.99% -> 0.36%`).
-- **Benchtop SysID**: Servo FOPDT $R^2 = 0.99961$ (`RMSE = 0.247°`); 12-point tethered load-cell $R^2 = 0.9984$ (`Lift RMSE = 0.0219 N`).
-
-### 4.2 Temporal Encoder & Window Ablation (`5.90M` RL Steps, `<40K` Params)
-| Encoder (Window) | Actor Params | 4-Task Surv. | Return ($\alpha=0.5$) | 3D Wind $R^2$ | Lift/Weight $R^2$ | Task-3 Fault $R^2$ |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `TCN-H8` (0.16 s) | 30,153 | 91.1% | +1370.3 | +0.280 | +0.670 | +0.149 |
-| `TCN-H20` (0.40 s) | 37,113 | 94.8% | +1357.2 | +0.300 | +0.665 | -0.013 |
-| **`GRU-H20` (0.40 s)** | **36,809** | **95.8%** | **+1401.9** | **+0.323** | **+0.694** | **+0.302** |
-
-### 4.3 Full-Convergence `GRU-H20` Benchmarks (`23.6M` RL Steps, 48 Eps/Task, Full DR + Noise)
-| Task | Classical Pos Err / Surv | GRU-H20 Pos Err / Surv | Error Reduction | Power / Stall Highlight |
-| --- | :---: | :---: | ---: | --- |
-| **T0: Hover+Gust** | `2.767 m` / `81.3%` | **`0.024 m` / `100.0%`** | **`-99.1%`** | Stall `5.21% -> 0.42%`, Power `15.76 -> 14.73 W` |
-| **T1: Envelope+$\Delta\Phi$** | `0.383 m` / `100.0%` | **`0.128 m` / `100.0%`** | **`-66.7%`** | Power `10.06 -> 9.27 W` (**`-7.9%`**), `g_eff = 0.740` |
-| **T2: AgileTraj** | `3.203 m` / `97.9%` | **`0.032 m` / `100.0%`** | **`-99.0%`** | Stall `19.50% -> 3.23%` |
-| **T3: Stall+Fault** | `3.671 m` / `56.3%` | **`0.061 m` / `100.0%`** | **`-98.3%`** | Stall `5.98% -> 0.22%`, Survival `56.3% -> 100%` |
-
-- **Disentangled RMA Latent Identification (Converged `GRU-H20`)**: Effective lift-to-weight ratio $R^2 = \mathbf{0.868}$ (`RMSE = 0.117`, vertical-wind cross-correlation $r = 0.080$), lateral wind $R^2 = 0.639$, Task-3 fault health mean $R^2 = 0.371$ (`FL: 0.333`, `FR: 0.503`, `HL: 0.302`, `HR: 0.347`).
-- **Continuous Safety-Fade Sweep ($\alpha_{\text{RL}}: 0.00 \to 0.25 \to 0.50 \to 0.75 \to 1.00$)**: Strictly monotonic return gains across all four tasks (`4-Task Mean Return: +291.9 -> +1304.4 -> +1906.4 -> +2099.7 -> +2150.4`), reaching **100.0% survival** across all tasks from $\alpha_{\text{RL}} \ge 0.50$.
+```bash
+bash experiments/run_cloud_pipeline.sh
+```

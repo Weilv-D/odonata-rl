@@ -282,6 +282,15 @@ class LiveDigitalTwinSession:
         )
         self.env.set_curriculum(1.0)
 
+        # Runtime playback, mode & run_mode (initialized BEFORE auto-selecting policy!)
+        self.running: bool = True
+        self.time_scale: float = 1.0
+        self.step_once_requested: bool = False
+        self.control_mode: str = "classical"
+        self.free_flight: bool = True
+        self.task_id: int = 0
+        self.alpha_rl: float = 1.0
+
         # Policy catalog & hot-swap state
         self.policy: Optional[AsymmetricResidualActorCritic] = None
         self.policy_loaded: bool = False
@@ -290,15 +299,8 @@ class LiveDigitalTwinSession:
         self.policy_status_msg: str = ""
         self.available_policies: List[Dict[str, Any]] = []
         self._refresh_policy_catalog(auto_select=True)
-
-        # Runtime playback, mode & run_mode (continuous by default!)
-        self.running: bool = True
-        self.time_scale: float = 1.0
-        self.step_once_requested: bool = False
-        self.control_mode: str = "residual_rl" if self.policy_loaded else "classical"
-        self.free_flight: bool = True
-        self.task_id: int = 0
-        self.alpha_rl: float = 1.0 if self.policy_loaded else 0.0
+        self.control_mode = "residual_rl" if self.policy_loaded else "classical"
+        self.alpha_rl = 1.0 if self.policy_loaded else 0.0
 
         # Continuous vs Timed Benchmark execution
         self.run_mode: str = "continuous"  # "continuous" | "timed"
@@ -411,6 +413,7 @@ class LiveDigitalTwinSession:
             self.policy_id = "classical"
             self.policy_label = "仅经典底座 (α=0)"
             self.policy_status_msg = "手动选择经典控制底座"
+            self.env.base_mode = "residual"
             if self.control_mode == "residual_rl":
                 self.control_mode = "classical"
             return True
@@ -419,6 +422,8 @@ class LiveDigitalTwinSession:
             return False
         try:
             pol = load_policy_checkpoint(Path(entry["path"]), device=self.device)
+            new_base_mode = str(entry.get("base_mode", "residual"))
+            self.env.base_mode = "pure_rl" if new_base_mode == "pure_rl" else "residual"
             if pol.history_len != self.env.history_len:
                 # Rebuild history tensor shape seamlessly when hot-swapping H=1 / H=8 / H=20 policies
                 self.env.history_len = pol.history_len

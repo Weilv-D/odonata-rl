@@ -10,7 +10,13 @@
       "ood_mean_err_m": 0.0471,
       "gust_4p0_surv_pct": 100.0,
       "gust_4p5_surv_pct": 99.5,
-      "dr_ood_t0_surv_pct": 100.0
+      "dr_ood_t0_surv_pct": 100.0,
+      "bench200_return_mean": 2196.4,
+      "bench200_pos_err_m": 0.0488,
+      "bench200_power4_W": 10.65,
+      "bench200_t1_power_W": 8.34,
+      "bench200_surv_pct": 100.0,
+      "action_std_mean": 0.189
     },
     {
       "update": 350,
@@ -20,7 +26,13 @@
       "ood_mean_err_m": 0.0457,
       "gust_4p0_surv_pct": 98.5,
       "gust_4p5_surv_pct": 99.0,
-      "dr_ood_t0_surv_pct": 99.5
+      "dr_ood_t0_surv_pct": 99.5,
+      "bench200_return_mean": 2198.4,
+      "bench200_pos_err_m": 0.05,
+      "bench200_power4_W": 10.58,
+      "bench200_t1_power_W": 8.35,
+      "bench200_surv_pct": 100.0,
+      "action_std_mean": 0.18
     },
     {
       "update": 450,
@@ -30,7 +42,13 @@
       "ood_mean_err_m": 0.0434,
       "gust_4p0_surv_pct": 99.5,
       "gust_4p5_surv_pct": 99.5,
-      "dr_ood_t0_surv_pct": 100.0
+      "dr_ood_t0_surv_pct": 100.0,
+      "bench200_return_mean": 2215.9,
+      "bench200_pos_err_m": 0.0478,
+      "bench200_power4_W": 10.52,
+      "bench200_t1_power_W": 8.21,
+      "bench200_surv_pct": 100.0,
+      "action_std_mean": 0.168
     },
     {
       "update": 500,
@@ -40,7 +58,13 @@
       "ood_mean_err_m": 0.0441,
       "gust_4p0_surv_pct": 98.0,
       "gust_4p5_surv_pct": 99.5,
-      "dr_ood_t0_surv_pct": 100.0
+      "dr_ood_t0_surv_pct": 100.0,
+      "bench200_return_mean": 2222.1,
+      "bench200_pos_err_m": 0.047,
+      "bench200_power4_W": 10.38,
+      "bench200_t1_power_W": 8.13,
+      "bench200_surv_pct": 100.0,
+      "action_std_mean": 0.165
     },
     {
       "update": 550,
@@ -50,7 +74,13 @@
       "ood_mean_err_m": 0.0439,
       "gust_4p0_surv_pct": 97.0,
       "gust_4p5_surv_pct": 97.5,
-      "dr_ood_t0_surv_pct": 99.5
+      "dr_ood_t0_surv_pct": 99.5,
+      "bench200_return_mean": 2225.9,
+      "bench200_pos_err_m": 0.0466,
+      "bench200_power4_W": 10.31,
+      "bench200_t1_power_W": 8.07,
+      "bench200_surv_pct": 99.88,
+      "action_std_mean": 0.16
     },
     {
       "update": 600,
@@ -60,7 +90,13 @@
       "ood_mean_err_m": 0.0423,
       "gust_4p0_surv_pct": 96.5,
       "gust_4p5_surv_pct": 94.0,
-      "dr_ood_t0_surv_pct": 99.5
+      "dr_ood_t0_surv_pct": 99.5,
+      "bench200_return_mean": 2226.8,
+      "bench200_pos_err_m": 0.0484,
+      "bench200_power4_W": 10.3,
+      "bench200_t1_power_W": 7.85,
+      "bench200_surv_pct": 99.75,
+      "action_std_mean": 0.156
     },
     {
       "update": 700,
@@ -70,7 +106,55 @@
       "ood_mean_err_m": 0.0406,
       "gust_4p0_surv_pct": 97.0,
       "gust_4p5_surv_pct": 97.5,
-      "dr_ood_t0_surv_pct": 99.5
+      "dr_ood_t0_surv_pct": 99.5,
+      "bench200_return_mean": 2238.2,
+      "bench200_pos_err_m": 0.046,
+      "bench200_power4_W": 10.24,
+      "bench200_t1_power_W": 7.87,
+      "bench200_surv_pct": 99.88,
+      "action_std_mean": 0.151
     }
-  ]
+  ],
+  "t1_glide_all_variants": {
+    "Classical Base": {
+      "glide_req_mean_f_hz": 5.19,
+      "glide_req_zero_pct": 34.1,
+      "glide_req_cmd_zero_pct": 51.4
+    },
+    "M0_proposed_gru_h20": {
+      "glide_req_mean_f_hz": 4.03,
+      "glide_req_zero_pct": 47.5,
+      "glide_req_cmd_zero_pct": 72.3
+    },
+    "M2_no_estimator": {
+      "glide_req_mean_f_hz": 3.71,
+      "glide_req_zero_pct": 53.6,
+      "glide_req_cmd_zero_pct": 73.3
+    },
+    "M3_sym_critic": {
+      "glide_req_mean_f_hz": 3.37,
+      "glide_req_zero_pct": 55.4,
+      "glide_req_cmd_zero_pct": 74.6
+    },
+    "M4_mlp_h1": {
+      "glide_req_mean_f_hz": 3.93,
+      "glide_req_zero_pct": 50.4,
+      "glide_req_cmd_zero_pct": 72.3
+    },
+    "M5_tcn_h20": {
+      "glide_req_mean_f_hz": 4.08,
+      "glide_req_zero_pct": 49.4,
+      "glide_req_cmd_zero_pct": 70.9
+    },
+    "M6_tcn_h8": {
+      "glide_req_mean_f_hz": 3.91,
+      "glide_req_zero_pct": 50.4,
+      "glide_req_cmd_zero_pct": 72.1
+    },
+    "M1_pure_rl_gru_h20": {
+      "glide_req_mean_f_hz": 9.79,
+      "glide_req_zero_pct": 0.0,
+      "glide_req_cmd_zero_pct": 0.0
+    }
+  }
 }
