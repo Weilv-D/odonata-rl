@@ -54,18 +54,17 @@ def test_ablation_modes_construct_cleanly() -> None:
 
 def test_orthogonal_ablation_switches_and_param_alignment(tmp_path: Path) -> None:
     cfg = OdonataConfig()
-    # Parameter alignment across all 4 encoders (~36-37k deployable actor params)
+    # Parameter alignment across all 7 controlled variants (36,004 - 36,808 deployable actor params)
     encoder_specs = [
-        ("gru", 20, "residual", True, 0.35, "asymmetric"),
-        ("gru", 20, "residual", False, 0.35, "asymmetric"),
-        ("gru", 20, "pure_rl", False, 0.35, "asymmetric"),
-        ("gru", 20, "residual", False, 0.0, "asymmetric"),
-        ("gru", 20, "residual", False, 0.35, "symmetric"),
-        ("tcn", 20, "residual", False, 0.35, "asymmetric"),
-        ("tcn", 8, "residual", False, 0.35, "asymmetric"),
-        ("mlp", 1, "residual", False, 0.35, "asymmetric"),
+        ("gru", 20, "residual", 0.35, "asymmetric", 36_456),
+        ("gru", 20, "pure_rl", 0.35, "asymmetric", 36_456),
+        ("gru", 20, "residual", 0.0, "asymmetric", 36_456),
+        ("gru", 20, "residual", 0.35, "symmetric", 36_456),
+        ("mlp", 1, "residual", 0.35, "asymmetric", 36_020),
+        ("tcn", 20, "residual", 0.35, "asymmetric", 36_808),
+        ("tcn", 8, "residual", 0.35, "asymmetric", 36_004),
     ]
-    for enc, hlen, bmode, gate, est_c, cmode in encoder_specs:
+    for enc, hlen, bmode, est_c, cmode, expected_params in encoder_specs:
         ppo_cfg = PPOConfig(
             seed=13,
             num_envs=4,
@@ -76,28 +75,25 @@ def test_orthogonal_ablation_switches_and_param_alignment(tmp_path: Path) -> Non
             history_len=hlen,
             encoder_type=enc,
             base_mode=bmode,
-            use_gate=gate,
             est_coef=est_c,
             critic_mode=cmode,
             device="cpu",
         )
         trainer = ResidualPPOTrainer(cfg, ppo_cfg)
         n_params = trainer.policy.count_actor_parameters()
-        assert 35_500 <= n_params <= 37_500, f"{enc}-H{hlen} params={n_params}"
-        assert trainer.env.action_dim == (9 if (gate and bmode == "residual") else 8)
-        sub = tmp_path / f"{enc}_H{hlen}_{bmode}_g{int(gate)}_e{int(est_c > 0)}_{cmode}"
+        assert n_params == expected_params, f"{enc}-H{hlen} params={n_params}, expected={expected_params}"
+        assert trainer.env.action_dim == 8
+        assert trainer.env.frame_dim == 41
+        sub = tmp_path / f"{enc}_H{hlen}_{bmode}_e{int(est_c > 0)}_{cmode}"
         res = trainer.train(save_dir=sub, verbose=False)
         assert len(res["history"]) == 1
         rec = res["history"][0]
         assert "action_std_mean" in rec
         if est_c == 0.0:
             assert rec["est_loss"] == 0.0
-        if not gate:
-            assert rec["mean_base_gate"] == 1.0
-        # Checkpoint roundtrip preserves base_mode, use_gate, encoder_type, history_len
+        # Checkpoint roundtrip preserves base_mode, encoder_type, history_len
         loaded = load_policy_checkpoint(sub / "final_policy.pt", device="cpu")
         assert loaded.base_mode == bmode
-        assert loaded.use_gate == (gate and bmode == "residual")
         assert loaded.encoder_type == enc
         assert loaded.history_len == hlen
         x = torch.randn(3, trainer.env.actor_obs_dim)
@@ -109,8 +105,7 @@ def test_orthogonal_ablation_switches_and_param_alignment(tmp_path: Path) -> Non
         cfg,
         PPOConfig(seed=1, num_envs=2, rollout_steps=2, total_updates=1, base_mode="pure_rl", device="cpu"),
     )
-    u_lo, _, g_lo = pure_trainer.env.decode_pure_rl(torch.full((2, 8), -1.0))
-    u_hi, _, g_hi = pure_trainer.env.decode_pure_rl(torch.full((2, 8), +1.0))
+    u_lo, _ = pure_trainer.env.decode_pure_rl(torch.full((2, 8), -1.0))
+    u_hi, _ = pure_trainer.env.decode_pure_rl(torch.full((2, 8), +1.0))
     assert float(u_lo[0, 0]) == 0.0 and float(u_hi[0, 0]) == cfg.freq_max
     assert float(u_lo[0, 1]) == 0.0 and float(u_hi[0, 1]) == 180.0
-    assert float(g_lo[0]) == 1.0 and float(g_hi[0]) == 1.0

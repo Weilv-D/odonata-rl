@@ -1,10 +1,17 @@
-"""Stage B: Complete 8-Variant Single-Variable Scientific Ablation Matrix (seed 42, 300 updates).
+"""Controlled 7-Variant Single-Variable Scientific Comparison Suite (seed 42, 300 updates).
 
 Resumable queue: skips any variant whose evaluation JSON already exists, and skips training if
 its checkpoint + run_meta.json already exist. Writes every checkpoint and evaluation JSON
 incrementally upon completion.
 
-Canonical M0 (locked in Stage A): GRU-H20, residual, No-Gate (8-DoF), est_coef=0.35, asymmetric Critic.
+7 controlled variants (pure 8-DoF residual architecture, parameter-matched ~36.0-36.8K Actor params):
+  M0: Proposed (Asymmetric GRU-H20 Residual, est_coef=0.35)
+  M1: Pure-RL (GRU-H20, direct full-range 8-DoF mapping, no classical base)
+  M2: No-Estimator (est_coef=0.0, with frozen-feature Linear Probe on z_hist)
+  M3: Sym-Critic (symmetric Critic without 31-dim privileged vector)
+  M4: MLP-H1 (single-frame H=1, parameter-matched 36,020 params)
+  M5: TCN-H20 (dilated 1D-TCN, 0.40 s window, 36,808 params)
+  M6: TCN-H8 (short-window 1D-TCN, 0.16 s window, 36,004 params)
 """
 from __future__ import annotations
 
@@ -24,44 +31,39 @@ SEED = 42
 
 VARIANTS: List[Dict[str, object]] = [
     dict(
-        name="M0_canonical_s42", run_dir=RUNS_DIR / "gru_h20_nogate_s42",
-        encoder="gru", history_len=20, base_mode="residual", use_gate=False,
-        est_coef=0.35, critic_mode="asymmetric", linear_probe=True,
+        name="M0_proposed_gru_h20", run_dir=RUNS_DIR / "M0_proposed_gru_h20_s42",
+        encoder="gru", history_len=20, base_mode="residual",
+        est_coef=0.35, critic_mode="asymmetric", linear_probe=True, switch_back=True,
     ),
     dict(
-        name="M1_pure_rl_s42", run_dir=RUNS_DIR / "pure_rl_gru_h20_s42",
-        encoder="gru", history_len=20, base_mode="pure_rl", use_gate=False,
-        est_coef=0.35, critic_mode="asymmetric", linear_probe=False,
+        name="M1_pure_rl_gru_h20", run_dir=RUNS_DIR / "M1_pure_rl_gru_h20_s42",
+        encoder="gru", history_len=20, base_mode="pure_rl",
+        est_coef=0.35, critic_mode="asymmetric", linear_probe=False, switch_back=False,
     ),
     dict(
-        name="M2_with_gate_s42", run_dir=RUNS_DIR / "gru_h20_gated_s42",
-        encoder="gru", history_len=20, base_mode="residual", use_gate=True,
-        est_coef=0.35, critic_mode="asymmetric", linear_probe=True,
+        name="M2_no_estimator", run_dir=RUNS_DIR / "M2_no_estimator_s42",
+        encoder="gru", history_len=20, base_mode="residual",
+        est_coef=0.0, critic_mode="asymmetric", linear_probe=True, switch_back=True,
     ),
     dict(
-        name="M3_no_estimator_s42", run_dir=RUNS_DIR / "gru_h20_noest_s42",
-        encoder="gru", history_len=20, base_mode="residual", use_gate=False,
-        est_coef=0.0, critic_mode="asymmetric", linear_probe=True,
+        name="M3_sym_critic", run_dir=RUNS_DIR / "M3_sym_critic_s42",
+        encoder="gru", history_len=20, base_mode="residual",
+        est_coef=0.35, critic_mode="symmetric", linear_probe=False, switch_back=True,
     ),
     dict(
-        name="M4_sym_critic_s42", run_dir=RUNS_DIR / "gru_h20_symcritic_s42",
-        encoder="gru", history_len=20, base_mode="residual", use_gate=False,
-        est_coef=0.35, critic_mode="symmetric", linear_probe=False,
+        name="M4_mlp_h1", run_dir=RUNS_DIR / "M4_mlp_h1_s42",
+        encoder="mlp", history_len=1, base_mode="residual",
+        est_coef=0.35, critic_mode="asymmetric", linear_probe=False, switch_back=True,
     ),
     dict(
-        name="M5_mlp_h1_s42", run_dir=RUNS_DIR / "mlp_h1_nogate_s42",
-        encoder="mlp", history_len=1, base_mode="residual", use_gate=False,
-        est_coef=0.35, critic_mode="asymmetric", linear_probe=False,
+        name="M5_tcn_h20", run_dir=RUNS_DIR / "M5_tcn_h20_s42",
+        encoder="tcn", history_len=20, base_mode="residual",
+        est_coef=0.35, critic_mode="asymmetric", linear_probe=False, switch_back=True,
     ),
     dict(
-        name="M6_tcn_h20_s42", run_dir=RUNS_DIR / "tcn_h20_nogate_s42",
-        encoder="tcn", history_len=20, base_mode="residual", use_gate=False,
-        est_coef=0.35, critic_mode="asymmetric", linear_probe=False,
-    ),
-    dict(
-        name="M7_tcn_h8_s42", run_dir=RUNS_DIR / "tcn_h8_nogate_s42",
-        encoder="tcn", history_len=8, base_mode="residual", use_gate=False,
-        est_coef=0.35, critic_mode="asymmetric", linear_probe=False,
+        name="M6_tcn_h8", run_dir=RUNS_DIR / "M6_tcn_h8_s42",
+        encoder="tcn", history_len=8, base_mode="residual",
+        est_coef=0.35, critic_mode="asymmetric", linear_probe=False, switch_back=True,
     ),
 ]
 
@@ -94,7 +96,6 @@ def main() -> None:
                 "--encoder", str(v["encoder"]),
                 "--history-len", str(v["history_len"]),
                 "--base-mode", str(v["base_mode"]),
-                "--use-gate" if v["use_gate"] else "--no-gate",
                 "--est-coef", str(v["est_coef"]),
                 "--critic-mode", str(v["critic_mode"]),
                 "--eval-interval", "15",
@@ -113,9 +114,11 @@ def main() -> None:
         ]
         if v["linear_probe"]:
             eval_cmd.append("--linear-probe")
+        if v["switch_back"]:
+            eval_cmd.append("--switch-back")
         run_cmd(eval_cmd)
 
-    # Aggregate full 8-variant matrix into a single summary JSON
+    # Aggregate full 7-variant matrix into a single summary JSON
     matrix = {}
     for v in VARIANTS:
         name = str(v["name"])
@@ -125,7 +128,7 @@ def main() -> None:
         json.dumps({"seed_train": SEED, "updates": UPDATES, "seed_eval": 999, "episodes_per_task": 200, "variants": matrix}, indent=2),
         encoding="utf-8",
     )
-    print(f"=== Stage B Complete in {(time.perf_counter()-t_all)/60.0:.1f} min -> {summary_path} ===", flush=True)
+    print(f"=== Controlled 7-Variant Comparison Complete in {(time.perf_counter()-t_all)/60.0:.1f} min -> {summary_path} ===", flush=True)
 
 
 if __name__ == "__main__":

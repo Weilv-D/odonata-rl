@@ -799,17 +799,15 @@ class LiveDigitalTwinSession:
             sensed.pos, sensed.vel, sensed.quat, sensed.omega, goal,
             integ_scale=1.0 - env.alpha_rl_env, flap_freq=sensed.f_act,
         )
-        env.last_base_trim = env.base_ctrl.last_trim
         if eff_alpha > 1e-6 and self.policy is not None:
             raw_act = torch.clamp(self.policy.act_deterministic(obs_a), -1.0, 1.0)
         else:
             raw_act = torch.zeros((1, env.action_dim), device=self.device)
 
-        u_total, res_8, g_base = env.combine_base_and_residual(u_base, raw_act)
+        u_total, res_8 = env.combine_base_and_residual(u_base, raw_act)
 
         env.last_base_cmd = u_base
         env.prev_res_action = res_8
-        env.prev_base_gate = g_base
         self.last_cmd = u_total
         self.last_base_cmd = u_base
         self.last_res_action = res_8
@@ -980,12 +978,12 @@ class LiveDigitalTwinSession:
 
                     if self._ctrl_sub_idx >= self.env.substeps:
                         self._ctrl_sub_idx = 0
-                        goal_c, u_tot_c, u_base_c, res_clip_c, g_base_c = self._auto_step_ctx
+                        goal_c, u_tot_c, u_base_c, res_clip_c = self._auto_step_ctx
                         mean_p = torch.tensor([self._power_acc / self.env.substeps], dtype=torch.float32, device=self.device)
                         mean_s = torch.tensor([self._stall_acc / self.env.substeps], dtype=torch.float32, device=self.device)
                         self.obs_a, _, _, done, _ = self.env.finish_control_step(
                             goal_c, u_tot_c, u_base_c, res_clip_c, mean_p, mean_s,
-                            base_gate=g_base_c, auto_reset=True, forced_task_on_reset=self.task_id,
+                            auto_reset=True, forced_task_on_reset=self.task_id,
                         )
                         self._auto_step_ctx = None
                         if bool(done[0].item()):
@@ -1068,11 +1066,6 @@ class LiveDigitalTwinSession:
 
         glide_latch_tensor = self.env.base_ctrl._glide_latched
         glide_latched = bool(glide_latch_tensor is not None and glide_latch_tensor.numel() > 0 and glide_latch_tensor[0].item())
-        base_gate_now = (
-            round(float(self.env.prev_base_gate[0].item()), 3)
-            if (eff_alpha_report > 1e-6 and self.control_mode != "manual")
-            else 1.0
-        )
 
         pos_err_val = math.sqrt(
             (self.last_goal_pos[0] - float(sim.pos[0, 0])) ** 2
@@ -1118,7 +1111,6 @@ class LiveDigitalTwinSession:
             "wind_world": [round(float(x), 3) for x in wind_tot.tolist()],
             "session": {
                 "alpha_rl_setting": round(self.alpha_rl, 2),
-                "base_gate": base_gate_now,
                 "glide_latched": glide_latched,
                 "wind_base": [round(float(x), 2) for x in self.wind_base_vec],
                 "turb_sigma": round(float(self.turb_sigma), 2),

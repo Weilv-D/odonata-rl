@@ -7,7 +7,7 @@ Cascaded, batch-vectorized controller built on the identified plant model
                 acceleration feedforward from lookahead_pos (when supplied by the goal), lightly
                 filtered velocity feedback, and a heading-rotated per-axis integrator with
                 conditional integration and back-calculation anti-windup
-  trim          bilinear lookup of the free-flight-corrected level-flight trim over (airspeed,
+  trim          bilinear lookup of the identified level-flight trim over (airspeed,
                 flap frequency), blending into the minimum-drag glide trim once the Schmitt-trigger
                 glide latch is set
   forces        hover: lift by flap frequency, forward force by body pitch;
@@ -23,8 +23,8 @@ All per-environment state (glide latch, glide blend, filters, integrators) lives
 and is cleared per environment by reset(env_ids). compute_action is pure tensor algebra over the
 batch: no per-environment loops.
 
-Also serves as the base policy u_base(s) of the residual control law
-  u(t) = clip(u_base_gated(s_t) + alpha_RL * delta_u_RL(o_{t-H:t}))
+Also serves as the base policy u_base(s) of the 8-DoF residual control law
+  u(t) = clip(u_base(s_t) + alpha_RL * (s_res * a_res(o_{t-H:t})))
 with alpha_RL = 0 giving strictly u_base. While alpha_RL > 0 the integrators run at rate
 (1 - alpha_RL) and relax to zero, so an inactive base does not wind up before mid-flight fallback.
 
@@ -44,7 +44,7 @@ from backend.control.base_model import IdentifiedPlant
 
 # Checkpoint compatibility: a policy trained on another base controller or sensor front-end
 # must not be loaded on this one (see backend/rl/ppo.py).
-CONTROLLER_TAG = "identified_model_base"
+CONTROLLER_TAG = "identified_model_base_c1"
 SENSING_TAG = "filtered_unified_sensing"
 
 
@@ -124,7 +124,7 @@ class FlightGoal:
 
 
 class ClassicalDragonflyController:
-    """Vectorized model-based base controller: free-flight trim tables + decoupled 6-servo allocation."""
+    """Vectorized model-based base controller: identified trim tables + decoupled 6-servo allocation."""
 
     def __init__(
         self,
@@ -140,14 +140,14 @@ class ClassicalDragonflyController:
         self.model = IdentifiedPlant(cfg, results_dir).to(self.device)
 
         # Outer loop: position -> velocity -> acceleration, per heading axis [left, up, forward]
-        self.k_pos = (1.60, 2.00, 2.00)              # [1/s]
-        self.k_vel = (2.80, 3.60, 3.20)              # [1/s]
+        self.k_pos = (1.40, 2.00, 2.00)              # [1/s]
+        self.k_vel = (2.30, 3.60, 3.20)              # [1/s]
         self.k_ff_acc = 1.0                          # quadratic lookahead acceleration feedforward gain
         self.lookahead_dt = 0.35                     # preview horizon of FlightGoal.lookahead_pos [s]
         self.a_ff_max = 6.0                          # [m/s^2] clamp on reference acceleration feedforward
         self.a_lo = (-7.5, -8.5, -7.5)               # [m/s^2] left, up, forward
         self.a_hi = (7.5, 10.5, 7.5)                 # [m/s^2]
-        self.t_vel_lpf = 0.02                        # light velocity LPF [s] (attenuates white velocity noise)
+        self.t_vel_lpf = 0.025                       # light velocity LPF [s] (attenuates white velocity noise)
         self.t_sched = 0.06                          # airspeed scheduling filter [s]
 
         # Velocity & pitch integrators with conditional integration + sign-safe back-calculation
@@ -157,10 +157,9 @@ class ClassicalDragonflyController:
         self.t_relax = 0.8                           # relaxation of stored integrals when alpha_RL > 0 [s]
         self.enable_anti_windup = True               # conditional integration + sign-safe back-calculation
 
-        # Inner loop: decoupled pitch (crisp bandwidth to outrun hover U=0..0.5 m/s negative damping)
-        # and phase-safe roll (higher roll effectiveness / lower Izz requires lower crossover)
+        # Inner loop: decoupled pitch & roll with clean 3:1 inner/outer time-scale separation
         self.kp_pitch, self.kd_pitch = 110.0, 13.0
-        self.kp_roll, self.kd_roll = 42.0, 10.5
+        self.kp_roll, self.kd_roll = 95.0, 14.5
         self.kp_yaw, self.kd_yaw = 32.0, 7.5
         self.pitch_rate_max = 3.2                    # [rad/s] cascaded rate cap prevents step overshoot into pitch limit
         self.roll_rate_max = 4.5                     # [rad/s]
@@ -185,7 +184,7 @@ class ClassicalDragonflyController:
         self.enable_notch = True
 
         # Attitude authority limits (preserve >= 17 deg pitch margin and >= 46 deg roll margin below crash limits)
-        self.k_roll = 0.11                           # bank angle per lateral acceleration [rad per m/s^2]
+        self.k_roll = 0.10                           # bank angle per lateral acceleration [rad per m/s^2]
         self.roll_max = 0.58                         # [rad] (~33.2 deg)
         self.pitch_min, self.pitch_max = -0.28, 1.02 # [rad] (-16 deg to +58.4 deg)
         self.roll_barrier_rad = 0.67                 # [rad] (~38.4 deg) envelope-protection onset
@@ -504,8 +503,8 @@ class ClassicalDragonflyController:
         # 2) Glide envelope guard: Schmitt trigger with 0.5 s sink lookahead
         y_pred = pos[:, 1] + 0.5 * torch.clamp(v_filt[:, 1], max=0.0)
         glide_req = goal.glide_flag > 0.5
-        enter_glide = glide_req & (y_pred > 1.55) & (u_fwd > 5.3)
-        exit_glide = (~glide_req) | (y_pred < 1.15) | (u_fwd < 4.7) | (vel_err[:, 1] > 2.4 / self.k_vel[1])
+        enter_glide = glide_req & (y_pred > 1.50) & (u_h > 4.9)
+        exit_glide = (~glide_req) | (y_pred < 1.15) | (u_h < 4.2) | (vel_err[:, 1] > 2.4 / self.k_vel[1])
         k_blend = min(1.0, dt / self.glide_blend_tau)
         w_prev = self._glide_w[rows]
         is_glide = torch.where(self._glide_latched[rows], ~exit_glide, enter_glide)
@@ -524,8 +523,8 @@ class ClassicalDragonflyController:
         c = mdl.cruise_blend(u_s)
         h = 1.0 - c
         f_opt = mdl.interp_u(mdl.f_opt, u_s)
-        coll_opt = mdl.interp_u(mdl.coll_ff_opt, u_s)
-        pitch_opt = mdl.interp_u(mdl.pitch_ff_opt, u_s)
+        coll_opt = mdl.interp_u(mdl.coll_opt, u_s)
+        pitch_opt = mdl.interp_u(mdl.pitch_opt, u_s)
         sched = mdl.sample(u_s, f_opt, w_g)
         dLdf = sched.dLdf.clamp(min=0.02)
         dTdf = sched.dTdf.clamp(min=0.02)
@@ -569,10 +568,10 @@ class ClassicalDragonflyController:
         clipped = df_dem_tot.abs() > 1e-6
         served = torch.where(clipped, df / torch.where(clipped, df_dem_tot, torch.ones_like(df_dem_tot)), torch.ones_like(df_dem_tot))
 
-        # 6) Free-flight-corrected trim & effectiveness at current operating point
+        # 6) Identified trim & effectiveness at current operating point
         plant = mdl.sample(u_s, f_flap, w_g)
         dFdp = plant.dFdp.clamp(max=-0.3)
-        coll_g, dp_t, pitch_g = mdl.lookup_free_trim(u_s, f_flap)
+        coll_g, dp_t, pitch_g = mdl.lookup_trim(u_s, f_flap)
         pitch_fix = -plant.dTdc * (coll_opt - coll_g) / dFdp
         coll_f = h * coll_opt + c * coll_g
         pitch_f = h * (pitch_g + pitch_fix) + c * pitch_opt
@@ -636,7 +635,7 @@ class ClassicalDragonflyController:
         tau_p_ff = self.k_ff_pitch_aero * (plant.dMdp * pitch_off + (1.0 - w_g) * plant.dMdf * df)
         y = torch.stack([y_L, ixx * alpha_x - tau_p_ff, tau_y_cmd, izz * alpha_z - plant.roll0], dim=-1)
 
-        # 9) Allocation over the six servos around the free-flight trim
+        # 9) Allocation over the six servos around the identified trim
         trim6 = torch.stack(
             [coll_t + dp_trim, coll_t + dp_trim, coll_t - dp_trim, coll_t - dp_trim, zero, zero], dim=-1
         )
@@ -730,7 +729,7 @@ class ClassicalDragonflyController:
             cy, sy = torch.cos(yaw_left), torch.sin(yaw_left)
             u_h = torch.clamp(vel[:, 0] * sy + vel[:, 2] * cy, min=0.0)
         f_lo, f_hi = mdl.freq_bounds(u_h)
-        coll_t, dp_trim, pitch_t = mdl.lookup_free_trim(u_h, torch.minimum(torch.maximum(f_cmd, f_lo), f_hi))
+        coll_t, dp_trim, pitch_t = mdl.lookup_trim(u_h, torch.minimum(torch.maximum(f_cmd, f_lo), f_hi))
         if glide:
             coll_t = torch.full_like(coll_t, mdl.glide_coll)
             dp_trim = torch.full_like(dp_trim, mdl.glide_dp)

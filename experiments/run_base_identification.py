@@ -35,7 +35,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from backend.aero.config import OdonataConfig, DEG2RAD
-from backend.aero.ubet_sim import VectorizedDragonflySim, euler_to_quat_yxz
+from backend.aero.ubet_sim import VectorizedDragonflySim, euler_to_quat_yxz, quat_to_rotmat
 
 OUT_DIR = ROOT / "experiments" / "results"
 
@@ -97,28 +97,33 @@ def tether_batch(
     detected from the forewing crank phase; envs at 0 Hz use a plain time average.
     """
     n = quat.shape[0]
-    dev = torch.device(device)
+    dev = torch.device("cpu" if n <= 128 else device)
     sim = VectorizedDragonflySim(cfg, num_envs=n, dt=0.002, device=dev)
     sim.reset()
-    sim.quat[:] = quat.to(dev)
+    q_dev = quat.to(dev)
+    w_dev = wind_base.to(dev)
+    th_dev = theta4.to(dev)
+    sim.quat[:] = q_dev
     sim.f_act[:] = f_cmd.to(dev)
     sim.psi_h[:] = dphi_deg.to(dev) * DEG2RAD
-    sim.theta_act[:] = theta4.to(dev)
+    sim.theta_act[:] = th_dev
+    sim.cmd_delay_buf[:, :, 0:4] = th_dev.unsqueeze(1)
     sim.abd_act[:] = abd2.to(dev)
-    sim.set_wind(wind_base=wind_base.to(dev))
+    sim.set_wind(wind_base=w_dev, snap_feath_filter=True)
     cmd = torch.cat([f_cmd.unsqueeze(1), dphi_deg.unsqueeze(1), theta4, abd2], dim=1).to(dev)
 
-    # Complete-cycle sums, the number of steps they cover, and plain time sums
+    # Complete-cycle sums (skipping the first partial cycle after half), step counts, and plain time sums
     acc = torch.zeros((n, 7), device=dev)
     csum = torch.zeros((n, 7), device=dev)
     csteps = torch.zeros((n,), device=dev)
     steps_cyc = torch.zeros((n,), device=dev)
     ncyc = torch.zeros((n,), device=dev)
+    seen_wrap = torch.zeros((n,), dtype=torch.bool, device=dev)
     tsum = torch.zeros((n, 7), device=dev)
     half, tcnt = n_steps // 2, 0
     prev = sim.psi_f.clone()
     for k in range(n_steps):
-        out = sim.step(cmd, free_flight=False)
+        out = sim.step(cmd, free_flight=False, compute_telemetry=False, update_battery=False)
         psi = sim.psi_f
         if k < half:
             prev = psi.clone()
@@ -126,9 +131,12 @@ def tether_batch(
         vals = torch.cat([out["force_world"], out["torque_body"], sim.last_power.unsqueeze(1)], dim=1)
         wrapped = psi < prev
         if torch.any(wrapped):
-            acc[wrapped] += csum[wrapped]
-            steps_cyc[wrapped] += csteps[wrapped]
-            ncyc[wrapped] += 1.0
+            complete = wrapped & seen_wrap
+            if torch.any(complete):
+                acc[complete] += csum[complete]
+                steps_cyc[complete] += csteps[complete]
+                ncyc[complete] += 1.0
+            seen_wrap |= wrapped
             csum[wrapped] = 0.0
             csteps[wrapped] = 0.0
         csum += vals
@@ -461,10 +469,13 @@ def solve_trims(
     The tethered plant is deterministic, so the cache is exact for the same aero parameters, grids,
     bounds and step counts. Returns (grid, glide, seconds, from_cache).
     """
+    ubet_sha = hashlib.sha256((ROOT / "backend" / "aero" / "ubet_sim.py").read_bytes()).hexdigest()[:16]
+    cfg_sha = hashlib.sha256((ROOT / "backend" / "aero" / "config.py").read_bytes()).hexdigest()[:16]
     key = hashlib.sha1(
         json.dumps(
-            {"aero": asdict(cfg.aero), "mass": cfg.mass, "u": AIRSPEED_GRID, "f": FREQ_CANDIDATES,
-             "n": [n_flap, n_glide], "lo": TRIM_LO.tolist(), "hi": TRIM_HI.tolist()},
+            {"ubet_sha": ubet_sha, "cfg_sha": cfg_sha, "aero": asdict(cfg.aero), "mass": cfg.mass,
+             "u": AIRSPEED_GRID, "f": FREQ_CANDIDATES, "n": [n_flap, n_glide],
+             "lo": TRIM_LO.tolist(), "hi": TRIM_HI.tolist()},
             sort_keys=True,
         ).encode()
     ).hexdigest()[:12]
@@ -483,184 +494,12 @@ def solve_trims(
     return grid, glide, time.perf_counter() - t0, False
 
 
-def solve_free_flight_trims(
-    cfg: OdonataConfig, flapping: List[Dict[str, object]], device: str, n_steps: int
-) -> Dict[str, List[float]]:
-    """Free-flight periodic-orbit trim correction around the tethered selected operating points.
-
-    In untethered flight, intra-stroke heave/surge fuselage oscillation rectifies through the
-    nonlinear blade-element aerodynamics (especially near hover U = 0, shifting forward force by
-    ~+0.12 N and lift by ~+0.08 N). This fast batched Levenberg-Marquardt solve runs free 3-DoF
-    translation at fixed trim attitude while re-centering the cycle-mean velocity to [0, 0, U]
-    at each stroke wrap, yielding exact zero-force / zero-pitch-moment free-flight trims.
-    """
-    us = np.array([float(p["airspeed"]) for p in flapping], dtype=np.float64)
-    fs = np.array([float(p["f_hz"]) for p in flapping], dtype=np.float64)
-    dphis = np.array([float(p["dphi_deg"]) for p in flapping], dtype=np.float64)
-    x0 = np.stack(
-        [
-            [float(p["theta_coll"]) for p in flapping],
-            [float(p["theta_dp"]) for p in flapping],
-            [float(p["pitch"]) for p in flapping],
-        ],
-        axis=1,
-    ).astype(np.float64)
-    # Small batch (n <= 32) executes faster on CPU than launching thousands of tiny GPU kernels
-    dev = torch.device("cpu")
-    half = n_steps // 2
-
-    @torch.no_grad()
-    def eval_ff(x: np.ndarray, idx: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        n = x.shape[0]
-        u_t = torch.tensor(us[idx], dtype=torch.float32, device=dev)
-        f_t = torch.tensor(fs[idx], dtype=torch.float32, device=dev)
-        dp_deg = torch.tensor(dphis[idx], dtype=torch.float32, device=dev)
-        coll = torch.tensor(x[:, 0], dtype=torch.float32, device=dev)
-        dp = torch.tensor(x[:, 1], dtype=torch.float32, device=dev)
-        pitch = torch.tensor(x[:, 2], dtype=torch.float32, device=dev)
-        th4 = torch.stack([coll + dp, coll + dp, coll - dp, coll - dp], dim=-1)
-        abd2 = torch.zeros((n, 2), dtype=torch.float32, device=dev)
-        cmd = torch.cat([f_t.unsqueeze(1), dp_deg.unsqueeze(1), th4, abd2], dim=-1)
-
-        sim = VectorizedDragonflySim(cfg, num_envs=n, dt=0.002, device=dev)
-        sim.reset()
-        q0 = euler_to_quat_yxz(pitch, torch.zeros(n, device=dev), torch.zeros(n, device=dev))
-        sim.quat[:] = q0
-        sim.pos[:] = torch.tensor([0.0, 4.0, 0.0], device=dev)
-        sim.vel[:, 2] = u_t
-        sim.f_act[:] = f_t
-        sim.psi_h[:] = dp_deg * DEG2RAD
-        sim.theta_act[:] = th4
-        sim.cmd_delay_buf[:, :, 0:4] = th4.unsqueeze(1)
-
-        prev = sim.psi_f.clone()
-        v_cyc_sum = torch.zeros((n, 3), device=dev)
-        v_cyc_n = torch.zeros((n,), device=dev)
-        v_target = torch.stack([torch.zeros_like(u_t), torch.zeros_like(u_t), u_t], dim=-1)
-        acc = torch.zeros((n, 7), device=dev)
-        csum = torch.zeros((n, 7), device=dev)
-        csteps = torch.zeros((n,), device=dev)
-        steps_cyc = torch.zeros((n,), device=dev)
-        for k in range(n_steps):
-            out = sim.step(cmd, free_flight=True)
-            sim.quat[:] = q0
-            sim.omega[:] = 0.0
-            sim.pos[:, 1] = 4.0
-            psi = sim.psi_f
-            v_cyc_sum += sim.vel
-            v_cyc_n += 1.0
-            wrapped = psi < prev
-            if torch.any(wrapped):
-                v_mean = v_cyc_sum[wrapped] / v_cyc_n[wrapped].clamp(min=1.0).unsqueeze(-1)
-                sim.vel[wrapped] -= (v_mean - v_target[wrapped])
-                v_cyc_sum[wrapped] = 0.0
-                v_cyc_n[wrapped] = 0.0
-                if k >= half:
-                    acc[wrapped] += csum[wrapped]
-                    steps_cyc[wrapped] += csteps[wrapped]
-                    csum[wrapped] = 0.0
-                    csteps[wrapped] = 0.0
-            if k >= half:
-                vals = torch.cat([out["force_world"], out["torque_body"], sim.last_power.unsqueeze(1)], dim=1)
-                csum += vals
-                csteps += 1.0
-            prev = psi.clone()
-        mean = acc / steps_cyc.clamp(min=1.0).unsqueeze(1)
-        fw = mean[:, 0:3].cpu().numpy()
-        tau = mean[:, 3:6].cpu().numpy()
-        pwr = mean[:, 6].cpu().numpy()
-        res = np.stack([(fw[:, 1] - cfg.weight) / SCALE[0], fw[:, 2] / SCALE[1], tau[:, 0] / SCALE[2]], axis=1)
-        return res, fw, tau, pwr
-
-    m = us.size
-    x = x0.copy()
-    res, fw, tau, pwr = eval_ff(x, np.arange(m))
-    fd = np.full(3, 2.0 * DEG2RAD)
-    lam = np.full(m, 1e-2)
-    eye = np.eye(3)
-    idx_all = np.arange(m)
-    for _ in range(8):
-        if np.max(np.abs(res)) < 0.05:
-            break
-        xs = [x]
-        for j in range(3):
-            xp = x.copy()
-            xp[:, j] += fd[j]
-            xs.append(xp)
-        rs, _, _, _ = eval_ff(np.concatenate(xs, axis=0), np.tile(idx_all, 4))
-        rs = rs.reshape(4, m, 3)
-        jac = np.stack([(rs[j + 1] - rs[0]) / fd[j] for j in range(3)], axis=2)
-        hess = np.einsum("mji,mjk->mik", jac, jac)
-        grad = np.einsum("mji,mj->mi", jac, res)
-        hess += lam[:, None, None] * (np.trace(hess, axis1=1, axis2=2)[:, None, None] + 1e-9) * eye
-        step = -np.linalg.solve(hess, grad[..., None])[..., 0]
-        cand = np.clip(x + step, TRIM_LO, TRIM_HI)
-        rc, fwc, tauc, pwrc = eval_ff(cand, idx_all)
-        better = np.linalg.norm(rc, axis=1) < np.linalg.norm(res, axis=1)
-        x[better] = cand[better]
-        res[better] = rc[better]
-        fw[better] = fwc[better]
-        tau[better] = tauc[better]
-        pwr[better] = pwrc[better]
-        lam[better] = np.maximum(lam[better] / 3.0, 1e-6)
-        lam[~better] *= 6.0
-
-    return {
-        "airspeed_mps": [float(u) for u in us],
-        "f_hz": [_r(v, 3) for v in fs],
-        "theta_coll_rad": [_r(v) for v in x[:, 0]],
-        "theta_dp_rad": [_r(v) for v in x[:, 1]],
-        "pitch_rad": [_r(v) for v in x[:, 2]],
-        "delta_coll_rad": [_r(v) for v in (x[:, 0] - x0[:, 0])],
-        "delta_dp_rad": [_r(v) for v in (x[:, 1] - x0[:, 1])],
-        "delta_pitch_rad": [_r(v) for v in (x[:, 2] - x0[:, 2])],
-        "lift_N": [_r(v, 5) for v in fw[:, 1]],
-        "fwd_force_N": [_r(v, 5) for v in fw[:, 2]],
-        "pitch_moment_Nm": [_r(v, 6) for v in tau[:, 0]],
-        "power_W": [_r(v, 4) for v in pwr],
-    }
-
-
 def main() -> None:
-    import argparse
-
-    parser = argparse.ArgumentParser(description="Identify ODONATA-M200 trim schedule and control effectiveness.")
-    parser.add_argument(
-        "--free-flight-only",
-        action="store_true",
-        help="Reuse existing tethered trim_schedule.json and only compute/update free_flight_trim offsets.",
-    )
-    args = parser.parse_args()
-
     device = "cuda" if torch.cuda.is_available() else "cpu"
     cfg = load_calibrated_config()
     print(f"=== ODONATA-M200 Base Identification on {device.upper()} ===")
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     n_flap, n_glide = FLAP_STEPS, GLIDE_STEPS
-
-    if args.free_flight_only:
-        trim_path = OUT_DIR / "trim_schedule.json"
-        if not trim_path.exists():
-            raise FileNotFoundError(f"{trim_path} does not exist; run without --free-flight-only first.")
-        trim_json = json.loads(trim_path.read_text(encoding="utf-8"))
-        fl = trim_json["flapping"]
-        flapping_pts = [
-            {
-                "airspeed": float(u),
-                "f_hz": float(fl["f_hz"][i]),
-                "theta_coll": float(fl["theta_coll_rad"][i]),
-                "theta_dp": float(fl["theta_dp_rad"][i]),
-                "pitch": float(fl["pitch_rad"][i]),
-                "dphi_deg": float(fl["dphi_deg"][i]),
-            }
-            for i, u in enumerate(trim_json["airspeed_grid_mps"])
-        ]
-        t_ff = time.perf_counter()
-        ff_trim = solve_free_flight_trims(cfg, flapping_pts, device, n_flap)
-        trim_json["free_flight_trim"] = ff_trim
-        trim_path.write_text(json.dumps(trim_json, indent=2), encoding="utf-8")
-        print(f"Updated free_flight_trim in {trim_path} ({time.perf_counter() - t_ff:.1f}s)")
-        return
 
     t0 = time.perf_counter()
     grid, glide, t_trims, from_cache = solve_trims(cfg, device, n_flap, n_glide)
@@ -725,10 +564,6 @@ def main() -> None:
     def grid_of(col: int, nd: int) -> List[List[float]]:
         return [[_r(v, nd) for v in grid["x"][i_u * n_f:(i_u + 1) * n_f, col]] for i_u in range(n_u)]
 
-    t_ff = time.perf_counter()
-    ff_trim = solve_free_flight_trims(cfg, flapping, device, n_flap)
-    print(f"\n[2.5/3] Free-flight periodic-orbit trim correction ({time.perf_counter() - t_ff:.1f}s)")
-
     trim_json = {
         "source": "experiments/run_base_identification.py",
         "mass_kg": _r(cfg.mass),
@@ -761,7 +596,6 @@ def main() -> None:
             "selection_rule": "lowest power among converged candidates with fore pitch <= %.0f deg and hind pitch >= %.0f deg"
             % (FORE_PITCH_MAX_DEG, HIND_PITCH_MIN_DEG),
         },
-        "free_flight_trim": ff_trim,
         "glide": {k: _r(v, 6) if isinstance(v, float) else v for k, v in glide.items()},
     }
     (OUT_DIR / "trim_schedule.json").write_text(json.dumps(trim_json, indent=2), encoding="utf-8")

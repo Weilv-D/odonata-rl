@@ -235,7 +235,7 @@ def _capture_comparison_traces(cfg: OdonataConfig, policy, device: str) -> Dict[
             trace = {
                 "t": [], "pos": [], "target_pos": [], "vel_z": [], "target_speed": [],
                 "pitch_deg": [], "roll_deg": [], "power_W": [], "dphi_deg": [], "freq_Hz": [],
-                "pos_err": [], "wind_mag": [], "stall_ratio": [], "base_gate": [],
+                "pos_err": [], "wind_mag": [], "stall_ratio": [],
             }
             for _ in range(env.max_steps):
                 goal = env._compute_goal()
@@ -256,7 +256,6 @@ def _capture_comparison_traces(cfg: OdonataConfig, policy, device: str) -> Dict[
                 trace["pos_err"].append(round(float(info["pos_err"][0].item()), 4))
                 trace["wind_mag"].append(round(float(torch.linalg.norm(wind[0]).item()), 3))
                 trace["stall_ratio"].append(round(float(info["stall_ratio"][0].item()), 4))
-                trace["base_gate"].append(round(float(info["base_gate"][0].item()), 3))
                 if bool(done[0].item()):
                     break
             out[tname][mode_name] = trace

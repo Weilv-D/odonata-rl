@@ -118,7 +118,6 @@ class IdentifiedPlant:
         filled, valid = _complete_grids(raw, valid)
         f_lo, f_hi = _valid_bounds(f_grid, valid)
         opt, glide, ds = trim["flapping"], trim["glide"], trim["dphi_schedule"]
-        ff = trim.get("free_flight_trim")
         t = lambda a: torch.as_tensor(np.asarray(a, dtype=np.float32))  # noqa: E731
         self.u_grid, self.f_grid = t(u_grid), t(f_grid)
         self.f_lo, self.f_hi = t(f_lo), t(f_hi)
@@ -128,16 +127,6 @@ class IdentifiedPlant:
         self.f_opt, self.coll_opt, self.dp_opt, self.pitch_opt = (
             t(opt["f_hz"]), t(opt["theta_coll_rad"]), t(opt["theta_dp_rad"]), t(opt["pitch_rad"])
         )
-        if ff is not None:
-            self.dcoll_ff = t(ff["delta_coll_rad"])
-            self.ddp_ff = t(ff["delta_dp_rad"])
-            self.dpitch_ff = t(ff["delta_pitch_rad"])
-        else:
-            z_u = torch.zeros_like(self.f_opt)
-            self.dcoll_ff, self.ddp_ff, self.dpitch_ff = z_u, z_u.clone(), z_u.clone()
-        self.coll_ff_opt = self.coll_opt + self.dcoll_ff
-        self.dp_ff_opt = self.dp_opt + self.ddp_ff
-        self.pitch_ff_opt = self.pitch_opt + self.dpitch_ff
         self.B_glide = t(eff["B_glide"])
         self.y0_glide = t(eff["trim_outputs_glide"])
         self.glide_coll, self.glide_dp, self.glide_pitch = (
@@ -209,15 +198,6 @@ class IdentifiedPlant:
             self._bilinear(self.coll_grid, iu, wu, jf, wf),
             self._bilinear(self.dp_grid, iu, wu, jf, wf),
             self._bilinear(self.pitch_grid, iu, wu, jf, wf),
-        )
-
-    def lookup_free_trim(self, airspeed: torch.Tensor, freq_hz: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Free-flight periodic-orbit corrected trim (collective, fore-hind offset, body pitch)."""
-        coll, dp, pitch = self.lookup_trim(airspeed, freq_hz)
-        return (
-            coll + self.interp_u(self.dcoll_ff, airspeed),
-            dp + self.interp_u(self.ddp_ff, airspeed),
-            pitch + self.interp_u(self.dpitch_ff, airspeed),
         )
 
     def sample(self, airspeed: torch.Tensor, freq_hz: torch.Tensor, glide_w: torch.Tensor) -> PlantSample:

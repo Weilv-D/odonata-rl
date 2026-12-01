@@ -112,7 +112,7 @@ export class RightDock {
             <details class="diag-drawer" id="rd-res-drawer" open>
               <summary class="diag-summary">
                 <span class="sec-title">8-DoF 残差增量 Δu_RL</span>
-                <span class="sec-meta" id="rd-gate-tag">g_eff 1.00</span>
+                <span class="sec-meta" id="rd-alpha-tag">α 1.00</span>
               </summary>
               <div class="scope-box short oled-cavity" style="margin-top:7px"><canvas id="sc-res-cv"></canvas></div>
             </details>
@@ -302,12 +302,12 @@ export class RightDock {
     this.q('#lab-exp-csv').addEventListener('click', () => {
       const frames = this.store.recordedFrames;
       if (frames.length === 0) return;
-      const hdr = 't,mode,x,y,z,vx,vy,vz,pitch_deg,roll_deg,yaw_deg,freq_hz,dphi_deg,lift_N,thrust_N,power_W,elec_W,soc_pct,pos_err_m,stall_ratio,base_gate';
+      const hdr = 't,mode,x,y,z,vx,vy,vz,pitch_deg,roll_deg,yaw_deg,freq_hz,dphi_deg,lift_N,thrust_N,power_W,elec_W,soc_pct,pos_err_m,stall_ratio,alpha_rl';
       const rows = frames.map((f) => [
         f.t, f.control_mode, ...f.pos, ...f.vel, ...f.euler_deg, f.f_act_hz, f.dphi_actual_deg,
         f.telemetry.lift_total_N, f.telemetry.thrust_N, f.telemetry.power_W,
         f.powertrain.elec_power_W, f.powertrain.soc_pct, f.telemetry.pos_err_m, f.telemetry.stall_ratio,
-        f.session?.base_gate ?? 1.0,
+        f.alpha_rl,
       ].join(','));
       downloadBlob(`odonata_m200_${Date.now()}.csv`, [hdr, ...rows].join('\n'), 'text/csv');
       this.sound.click(true);
@@ -475,8 +475,7 @@ export class RightDock {
     this.q('#rd-rec').textContent = fmtSigned(f.physics.recoil_y_N, 2);
     this.q('#rd-st').textContent = `${Math.round(f.telemetry.stall_ratio * 100)}%`;
 
-    const gate = f.session?.base_gate ?? 1.0;
-    this.q('#rd-gate-tag').textContent = `g_eff ${gate.toFixed(2)} · α ${f.alpha_rl.toFixed(2)}`;
+    this.q('#rd-alpha-tag').textContent = `α_RL ${f.alpha_rl.toFixed(2)}`;
 
     // Live RMA Estimator (updates both collapsed 1-line summary AND expanded table)
     if (f.rma) {

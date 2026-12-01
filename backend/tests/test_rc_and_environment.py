@@ -261,7 +261,7 @@ def test_session_authoritative_state_rma_and_nan_sanitization() -> None:
     f_rl = sess.step_and_pack()
     assert len(f_rl["rma"]["wind_est_mps"]) == 3
     assert len(f_rl["rma"]["health_est"]) == 4
-    assert 0.15 <= f_rl["session"]["base_gate"] <= 1.0
+    assert "base_gate" not in f_rl["session"]
     assert len(f_rl["sensors"]["gyro_filt"]) == 3
     assert len(f_rl["sensors"]["accel_filt"]) == 3
 

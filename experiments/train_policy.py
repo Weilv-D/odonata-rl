@@ -2,7 +2,6 @@
 
 Supports orthogonal single-variable configurations:
   --base-mode   {residual, pure_rl}
-  --use-gate    / --no-gate
   --est-coef    float (0.0 disables auxiliary privileged estimation supervision)
   --critic-mode {asymmetric, symmetric}
   --encoder     {gru, tcn, mlp}
@@ -40,8 +39,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--encoder", type=str, choices=("gru", "tcn", "mlp"), default="gru")
     p.add_argument("--history-len", type=int, default=20)
     p.add_argument("--base-mode", type=str, choices=("residual", "pure_rl"), default="residual")
-    p.add_argument("--use-gate", dest="use_gate", action="store_true", default=True)
-    p.add_argument("--no-gate", dest="use_gate", action="store_false")
     p.add_argument("--est-coef", type=float, default=0.35)
     p.add_argument("--critic-mode", type=str, choices=("asymmetric", "symmetric"), default="asymmetric")
     p.add_argument("--eval-interval", type=int, default=15)
@@ -64,7 +61,6 @@ def main() -> None:
         history_len=args.history_len,
         encoder_type=args.encoder,
         base_mode=args.base_mode,
-        use_gate=args.use_gate,
         randomize_alpha=(args.base_mode == "residual"),
         est_coef=args.est_coef,
         critic_mode=args.critic_mode,
@@ -73,7 +69,7 @@ def main() -> None:
     )
     print(
         f"=== Training {args.name} | device={device} | seed={args.seed} | updates={args.updates} | "
-        f"enc={args.encoder}-H{args.history_len} | base={args.base_mode} | gate={ppo_cfg.use_gate} | "
+        f"enc={args.encoder}-H{args.history_len} | base={args.base_mode} | "
         f"est={args.est_coef} | critic={ppo_cfg.critic_mode} ===",
         flush=True,
     )

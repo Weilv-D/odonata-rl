@@ -9,19 +9,18 @@ Covers all 4 benchmark flight tasks in one unified goal-conditioned POMDP:
 Observation space (Asymmetric Actor-Critic + Identifiable RMA Estimator):
   - Actor obs  : H stacked frames (default H=20 -> 0.40 s @ 50 Hz) of 500 Hz anti-aliased
                  onboard IMU/VIO sensors + slow CPG envelope state + alpha_RL + causal prev action
-                 (H * 42 dims; strictly hardware deployable, zero high-freq psi_f aliasing)
+                 (H * 41 dims; strictly hardware deployable, zero high-freq psi_f aliasing)
   - Critic obs : Actor history + 31-dim privileged simulator ground truth (wind, wake downwash,
                  servo health/stuck state, DR physics params, task one-hot, base action)
   - Est target : 8-dim physically identifiable latent target (3D wind, effective lift-to-weight
                  ratio aero_scale/mass_scale, 4-wing servo health)
 
-Action space (Dynamic-Gated Residual Policy Learning, 9-DoF):
+Action space (Pure 8-DoF Residual Policy Learning):
   - a[0:8] in [-1, 1]^8 : 8-DoF cycle-envelope residual commands (smoothly realized by 500 Hz CPG)
-  - a[8]   in [-1, 1]   : dynamic base-mixer attenuation gate g_base in [0.15, 1.0]
-  - eff_gate = 1 - alpha_RL * (1 - g_base) (strictly 1.0 when alpha_RL = 0.0!)
-  - u_total  = clip(u_base_gated + alpha_RL * (scale_res * a[0:8]))
-  - the gate scales only the feedback part (servo increments) of the classical base; the trim part of
-    the servo commands is never scaled
+  - u_total  = clip(u_base + alpha_RL * (scale_res * a[0:8]))
+  - exact fallback: alpha_RL = 0.0 -> u_total == u_base
+  - unpowered glide integrity: when u_base[:, 0] <= 1e-4 (0 Hz glide latch), frequency residual
+    delta_f is masked to 0.0 so glide remains strictly unpowered while RL optimizes wing/abdomen servos
 
 Sensing: the onboard sample (anti-aliased 12 Hz gyro / accel, noisy velocity, position and attitude
 truth) is drawn once per control step by sense() and read by both the network frame and the classical
@@ -88,7 +87,6 @@ class OdonataResidualEnv:
         sensor_noise: bool = True,
         randomize_alpha: bool = False,
         base_mode: str = "residual",   # "residual" | "pure_rl"
-        use_gate: bool = True,         # False -> 8-DoF pure residual (g_eff == 1.0)
     ) -> None:
         if base_mode not in ("residual", "pure_rl"):
             raise ValueError(f"Unsupported base_mode '{base_mode}', expected 'residual' or 'pure_rl'")
@@ -101,7 +99,6 @@ class OdonataResidualEnv:
         self.history_len = history_len
         self.max_steps = int(round(episode_length_s / control_dt))
         self.base_mode = base_mode
-        self.use_gate = bool(use_gate) and (base_mode == "residual")
         eff_alpha_init = 1.0 if base_mode == "pure_rl" else float(alpha_rl)
         self._alpha_rl = eff_alpha_init
         self.alpha_rl_env = torch.full((num_envs,), eff_alpha_init, dtype=torch.float32, device=self.device)
@@ -152,12 +149,12 @@ class OdonataResidualEnv:
         )
 
         # Observation & action dimensions
-        self.frame_dim = 42
+        self.frame_dim = 41
         self.actor_obs_dim = self.frame_dim * self.history_len
         self.priv_dim = 31
         self.est_dim = 8  # [wind_x, wind_y, wind_z, lift_to_weight_ratio, h_FL, h_FR, h_HL, h_HR]
         self.critic_obs_dim = self.actor_obs_dim + self.priv_dim
-        self.action_dim = 9 if self.use_gate else 8
+        self.action_dim = 8
 
         # Per-env task & episode buffers
         self.curriculum_level = 1.0
@@ -165,9 +162,7 @@ class OdonataResidualEnv:
         self.step_count = torch.zeros((num_envs,), dtype=torch.long, device=self.device)
         self.ep_time = torch.zeros((num_envs,), dtype=torch.float32, device=self.device)
         self.prev_res_action = torch.zeros((num_envs, 8), dtype=torch.float32, device=self.device)
-        self.prev_base_gate = torch.ones((num_envs,), dtype=torch.float32, device=self.device)
         self.last_base_cmd = torch.zeros((num_envs, 8), dtype=torch.float32, device=self.device)
-        self.last_base_trim = torch.zeros((num_envs, 8), dtype=torch.float32, device=self.device)
         self.obs_history = torch.zeros((num_envs, history_len, self.frame_dim), dtype=torch.float32, device=self.device)
 
         # Onboard sensor sample of the current control step (written by sense())
@@ -358,7 +353,6 @@ class OdonataResidualEnv:
         self.step_count[env_ids] = 0
         self.ep_time[env_ids] = 0.0
         self.prev_res_action[env_ids] = 0.0
-        self.prev_base_gate[env_ids] = 1.0
         self.fault_applied[env_ids] = False
         self.base_ctrl.reset(env_ids)
 
@@ -452,7 +446,6 @@ class OdonataResidualEnv:
         self.sense(env_ids)
         if self.base_mode == "pure_rl":
             self.last_base_cmd[env_ids] = 0.0
-            self.last_base_trim[env_ids] = 0.0
         else:
             sensed = self.sensed
             self.last_base_cmd[env_ids] = self.base_ctrl.compute_action(
@@ -466,7 +459,6 @@ class OdonataResidualEnv:
                 state_ids=env_ids,
                 flap_freq=sensed.f_act[env_ids],
             )
-            self.last_base_trim[env_ids] = self.base_ctrl.last_trim
         frame = self._build_sensor_frame(goal)
         self.obs_history[env_ids] = frame[env_ids].unsqueeze(1).expand(-1, self.history_len, -1).clone()
         return self._get_obs(goal)
@@ -500,7 +492,7 @@ class OdonataResidualEnv:
         return self.sensed
 
     def _build_sensor_frame(self, goal: FlightGoal) -> torch.Tensor:
-        """Build 42-dim anti-aliased onboard sensor + envelope + causal action frame from the last sample."""
+        """Build 41-dim anti-aliased onboard sensor + envelope + causal action frame from the last sample."""
         R = quat_to_rotmat(self.sim.quat)
         Rt = R.transpose(-1, -2)
 
@@ -562,7 +554,7 @@ class OdonataResidualEnv:
         dphi_rad = self.sim.psi_h - self.sim.psi_f
         f_obs = (self.sim.f_act / self.cfg.freq_max).unsqueeze(-1)
 
-        # Compact 42-dim closed-loop envelope frame (omits high-freq psi_f to avoid intra-stroke aliasing)
+        # Compact 41-dim closed-loop envelope frame (omits high-freq psi_f to avoid intra-stroke aliasing)
         frame = torch.cat(
             [
                 g_body,                                            # 3
@@ -583,7 +575,6 @@ class OdonataResidualEnv:
                 f_obs,                                             # 1 (slow envelope freq)
                 self.alpha_rl_env.unsqueeze(-1),                   # 1 (known CH6 safety gain)
                 self.prev_res_action,                              # 8 (causal prev 8-DoF residual)
-                self.prev_base_gate.unsqueeze(-1),                 # 1 (causal prev base gate)
             ],
             dim=-1,
         )
@@ -661,58 +652,44 @@ class OdonataResidualEnv:
             dim=-1,
         )
 
-    @staticmethod
-    def decode_base_gate(action: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Split 9-DoF policy action into (res_8 in [-1, 1]^8, g_base in [0.15, 1.0]).
-
-        Accepts legacy 8-DoF tensors cleanly (defaults g_base = 1.0).
-        """
-        res_8 = torch.clamp(action[:, :8], -1.0, 1.0)
-        if action.shape[-1] >= 9:
-            a_gate = torch.clamp(action[:, 8], -1.0, 1.0)
-            g_base = 1.0 - 0.85 * torch.sigmoid(2.5 * a_gate - 0.6)
-        else:
-            g_base = torch.ones((action.shape[0],), dtype=action.dtype, device=action.device)
-        return res_8, g_base
-
-    def decode_pure_rl(self, action: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def decode_pure_rl(self, action: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """Map full-range normalized 8-DoF action in [-1, 1]^8 directly to physical actuator limits."""
         a8 = torch.clamp(action[:, :8], -1.0, 1.0)
         u_total = self.clamp_command(self.pure_center.unsqueeze(0) + a8 * self.pure_half.unsqueeze(0))
-        g_one = torch.ones((action.shape[0],), dtype=action.dtype, device=action.device)
-        return u_total, a8, g_one
+        return u_total, a8
 
     def combine_base_and_residual(
         self,
         u_base: torch.Tensor,
         action: torch.Tensor,
         alpha_env: Optional[torch.Tensor] = None,
-        u_trim: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Blend classical base with optional dynamic base-mixer gate and 8-DoF residual.
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Blend classical base with pure 8-DoF residual action.
 
-        Guarantees exact u_total == u_base whenever alpha_env == 0.0. When `use_gate=False`,
-        `eff_gate == 1.0` strictly and only the 8-DoF residual is added.
+        Guarantees exact u_total == u_base whenever alpha_env == 0.0, and enforces unpowered glide
+        integrity by masking frequency residual delta_f = 0 whenever the classical Schmitt-trigger
+        glide latch commands 0 Hz (u_base[:, 0] <= 1e-4) while allowing RL to optimize servos 2..7.
         """
-        if self.use_gate:
-            res_8, g_base = self.decode_base_gate(action)
-        else:
-            res_8 = torch.clamp(action[:, :8], -1.0, 1.0)
-            g_base = torch.ones((action.shape[0],), dtype=action.dtype, device=action.device)
+        res_8 = torch.clamp(action[:, :8], -1.0, 1.0)
         a_vec = self.alpha_rl_env if alpha_env is None else alpha_env
-        eff_gate = 1.0 - a_vec * (1.0 - g_base)
-        trim = self.last_base_trim if u_trim is None else u_trim
-        u_base_gated = u_base.clone()
-        u_base_gated[:, 2:8] = trim[:, 2:8] + eff_gate.unsqueeze(-1) * (u_base[:, 2:8] - trim[:, 2:8])
-        u_total = self.clamp_command(u_base_gated + a_vec.unsqueeze(-1) * (res_8 * self.res_scale.unsqueeze(0)))
-        return u_total, res_8, eff_gate
+        res_phys = res_8 * self.res_scale.unsqueeze(0)
+        in_glide_zero = u_base[:, 0] <= 1e-4
+        res_phys = torch.cat(
+            [
+                torch.where(in_glide_zero, torch.zeros_like(res_phys[:, 0]), res_phys[:, 0]).unsqueeze(-1),
+                res_phys[:, 1:],
+            ],
+            dim=-1,
+        )
+        u_total = self.clamp_command(u_base + a_vec.unsqueeze(-1) * res_phys)
+        return u_total, res_8
 
     @torch.no_grad()
     def begin_control_step(
         self,
         res_action: torch.Tensor,
-    ) -> Tuple[FlightGoal, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Prepare one 50 Hz RL step: goal, scheduled gust/fault, base action, and gated command.
+    ) -> Tuple[FlightGoal, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Prepare one 50 Hz RL step: goal, scheduled gust/fault, base action, and total command.
 
         Reads the onboard sample of sense(); call sense() once per control step beforehand.
         """
@@ -734,13 +711,12 @@ class OdonataResidualEnv:
             self.sim.servo_stuck_val[idx_f, w_idx] = self.fault_stuck_rad[idx_f]
             self.fault_applied[idx_f] = True
 
-        # 3) Control law: pure RL direct envelope vs classical base + residual
+        # 3) Control law: pure RL direct envelope vs classical base + pure 8-DoF residual
         if self.base_mode == "pure_rl":
             u_base = torch.zeros((self.num_envs, 8), dtype=torch.float32, device=self.device)
             self.last_base_cmd = u_base
-            self.last_base_trim = u_base
-            u_total, res_8, g_base = self.decode_pure_rl(res_action)
-            return goal, u_total, u_base, res_8, g_base
+            u_total, res_8 = self.decode_pure_rl(res_action)
+            return goal, u_total, u_base, res_8
 
         sensed = self.sensed
         u_base = self.base_ctrl.compute_action(
@@ -748,9 +724,8 @@ class OdonataResidualEnv:
             integ_scale=1.0 - self.alpha_rl_env, flap_freq=sensed.f_act,
         )
         self.last_base_cmd = u_base
-        self.last_base_trim = self.base_ctrl.last_trim
-        u_total, res_8, g_base = self.combine_base_and_residual(u_base, res_action)
-        return goal, u_total, u_base, res_8, g_base
+        u_total, res_8 = self.combine_base_and_residual(u_base, res_action)
+        return goal, u_total, u_base, res_8
 
     @torch.no_grad()
     def finish_control_step(
@@ -761,14 +736,12 @@ class OdonataResidualEnv:
         res_clipped: torch.Tensor,
         mean_power: torch.Tensor,
         mean_stall: torch.Tensor,
-        base_gate: Optional[torch.Tensor] = None,
         auto_reset: bool = True,
         forced_task_on_reset: Optional[int] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Dict[str, torch.Tensor]]:
         """Finalize one 50 Hz RL step: reward, termination, history shift, and auto-reset."""
         self.step_count += 1
         self.ep_time += self.control_dt
-        g_base = base_gate if base_gate is not None else torch.ones(self.num_envs, device=self.device)
 
         # 5) Compute Multi-Scale Dense Tracking + Regime-Aware Efficiency Reward
         pitch_up, roll_right, yaw_left = quat_to_euler_yxz(self.sim.quat)
@@ -803,16 +776,15 @@ class OdonataResidualEnv:
         power_coef = 0.010 + 0.022 * is_cruise
         r_power = -power_coef * mean_power
 
-        # Stall avoidance, smooth envelope residuals & gentle gate parsimony
+        # Stall avoidance & smooth envelope residuals
         r_stall = -1.1 * mean_stall
         r_rate = -0.016 * torch.clamp(rate_sq, max=40.0)
         act_diff = torch.sum((res_clipped - self.prev_res_action) ** 2, dim=-1)
-        gate_diff = (g_base - self.prev_base_gate) ** 2
         if self.base_mode == "pure_rl":
             # Do not penalize non-zero nominal flapping frequency / phase offset in direct full-range control
             r_smooth = -0.032 * act_diff - 0.008 * torch.sum(res_clipped[:, 2:8] ** 2, dim=-1)
         else:
-            r_smooth = -0.032 * act_diff - 0.008 * torch.sum(res_clipped ** 2, dim=-1) - 0.002 * (1.0 - g_base) ** 2 - 0.01 * gate_diff
+            r_smooth = -0.032 * act_diff - 0.008 * torch.sum(res_clipped ** 2, dim=-1)
 
         reward = r_pos + r_vel + r_yaw + r_att + r_power + r_stall + r_rate + r_smooth + 0.10
 
@@ -831,7 +803,6 @@ class OdonataResidualEnv:
 
         reward = torch.where(crashed, reward - 15.0, reward)
         self.prev_res_action = res_clipped.clone()
-        self.prev_base_gate = g_base.clone()
 
         # Shift history and append new sensor frame of the post-physics onboard sample
         next_goal = self._compute_goal()
@@ -854,7 +825,6 @@ class OdonataResidualEnv:
             "task_id": self.task_id.clone(),
             "u_total": u_total,
             "u_base": u_base,
-            "base_gate": g_base,
             "final_actor_obs": final_actor_obs,
             "final_critic_obs": final_critic_obs,
         }
@@ -874,13 +844,20 @@ class OdonataResidualEnv:
         forced_task_on_reset: Optional[int] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Dict[str, torch.Tensor]]:
         """Execute one 50 Hz RL step (= 10 x 500 Hz continuous CPG unsteady physics substeps)."""
-        goal, u_total, u_base, res_clipped, g_base = self.begin_control_step(res_action)
+        goal, u_total, u_base, res_clipped = self.begin_control_step(res_action)
 
         # Step 500 Hz physics substeps & accumulate cycle power/stall metrics
+        # Skip heavy per-strip/structural HBM telemetry on intermediate substeps (exact physics/reward equivalence)
         power_acc = torch.zeros(self.num_envs, device=self.device)
         stall_acc = torch.zeros(self.num_envs, device=self.device)
-        for _ in range(self.substeps):
-            self.sim.step(u_total, free_flight=True)
+        last_sub = self.substeps - 1
+        for sub_i in range(self.substeps):
+            self.sim.step(
+                u_total,
+                free_flight=True,
+                compute_telemetry=(sub_i == last_sub),
+                update_battery=False,
+            )
             power_acc += self.sim.last_power
             stall_acc += self.sim.last_stall_ratio
 
@@ -888,5 +865,5 @@ class OdonataResidualEnv:
         mean_stall = stall_acc / self.substeps
         return self.finish_control_step(
             goal, u_total, u_base, res_clipped, mean_power, mean_stall,
-            base_gate=g_base, auto_reset=auto_reset, forced_task_on_reset=forced_task_on_reset,
+            auto_reset=auto_reset, forced_task_on_reset=forced_task_on_reset,
         )

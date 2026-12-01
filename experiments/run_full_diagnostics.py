@@ -40,7 +40,7 @@ CKPT_OUT = ROOT / "experiments" / "checkpoints" / "best_asymmetric_residual.pt"
 
 SWITCH_TIMES = {0: 2.8, 1: 3.5, 2: 5.0, 3: 4.0}
 ALPHA_GRID = (0.0, 0.25, 0.5, 0.75, 1.0)
-SUFFICIENCY_UPDATES = (90, 150, 200, 250, 300)
+SUFFICIENCY_UPDATES = (90, 150, 200, 250, 300, 350, 400, 450, 500, 550, 600)
 
 
 @torch.no_grad()
@@ -59,7 +59,7 @@ def evaluate_pooled_estimator(
     env = OdonataResidualEnv(
         cfg, num_envs=n_tot, device=dev, history_len=policy.history_len,
         alpha_rl=1.0, sensor_noise=True, randomize_alpha=False,
-        base_mode=policy.base_mode, use_gate=policy.use_gate,
+        base_mode=policy.base_mode,
     )
     env.set_curriculum(1.0)
     for tid in TASK_IDS:
@@ -182,10 +182,9 @@ def generate_comparison_traces(
         np.random.seed(seed)
         hist_len = pol.history_len if pol is not None else 20
         bmode = pol.base_mode if pol is not None else "residual"
-        ugate = pol.use_gate if pol is not None else True
         env = OdonataResidualEnv(
             cfg, num_envs=4, device=dev, history_len=hist_len, alpha_rl=alpha,
-            sensor_noise=True, randomize_alpha=False, base_mode=bmode, use_gate=ugate,
+            sensor_noise=True, randomize_alpha=False, base_mode=bmode,
         )
         env.set_curriculum(1.0)
         for tid in TASK_IDS:
@@ -199,7 +198,7 @@ def generate_comparison_traces(
             tname: {
                 "t": [], "pos_err_m": [], "speed_mps": [], "target_speed_mps": [],
                 "alt_m": [], "target_alt_m": [], "power_W": [], "stall_pct": [],
-                "freq_hz": [], "dphi_deg": [], "base_gate": [], "pitch_deg": [], "roll_deg": [],
+                "freq_hz": [], "dphi_deg": [], "pitch_deg": [], "roll_deg": [],
                 "pos_x": [], "pos_z": [], "target_x": [], "target_z": [],
             }
             for tname in TASK_NAMES.values()
@@ -225,7 +224,6 @@ def generate_comparison_traces(
                 d["stall_pct"].append(round(float(info["stall_ratio"][tid].item() * 100.0), 2))
                 d["freq_hz"].append(round(float(info["u_total"][tid, 0].item()), 2))
                 d["dphi_deg"].append(round(float(info["u_total"][tid, 1].item()), 1))
-                d["base_gate"].append(round(float(info["base_gate"][tid].item()), 3))
                 d["pitch_deg"].append(round(float(p_up[tid].item() * RAD2DEG), 2))
                 d["roll_deg"].append(round(float(r_rt[tid].item() * RAD2DEG), 2))
                 d["pos_x"].append(round(float(env.sim.pos[tid, 0].item()), 3))
@@ -309,7 +307,6 @@ def main() -> None:
         "encoder_type": policy.encoder_type,
         "history_len": policy.history_len,
         "base_mode": policy.base_mode,
-        "use_gate": policy.use_gate,
         "actor_params": policy.count_actor_parameters(),
         "seed_eval": args.seed,
         "episodes_per_task": args.episodes,
@@ -343,7 +340,6 @@ def main() -> None:
             "encoder_type": policy.encoder_type,
             "history_len": policy.history_len,
             "base_mode": policy.base_mode,
-            "use_gate": policy.use_gate,
             "classical_base": base_bm,
             "asymmetric_residual": pol_bm,
             "alpha_sweep": alpha_sweep,

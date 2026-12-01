@@ -60,13 +60,12 @@ def evaluate_ood_suite(
     n_tot = n_cond * n_episodes
     hist_len = policy.history_len if policy is not None else 20
     bmode = policy.base_mode if policy is not None else "residual"
-    ugate = policy.use_gate if policy is not None else True
     alpha = 1.0 if policy is not None else 0.0
 
     env = OdonataResidualEnv(
         cfg, num_envs=n_tot, device=dev, history_len=hist_len,
         alpha_rl=alpha, sensor_noise=True, randomize_alpha=False,
-        base_mode=bmode, use_gate=ugate,
+        base_mode=bmode,
     )
     env.set_curriculum(1.0)
 

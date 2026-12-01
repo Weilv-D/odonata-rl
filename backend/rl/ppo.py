@@ -1,13 +1,13 @@
-"""Asymmetric TCN/GRU-RMA Dynamic-Gated Residual PPO Trainer & Compact Deployable Network.
+"""Asymmetric Recurrent/TCN Residual PPO Trainer & Compact Deployable Network.
 
 Architecture & Algorithmic Design:
-  - Supports both multi-scale dilated 1D-TCN and lightweight 1-layer GRU history encoders
-    (<40K deployable Actor parameters) operating strictly on 500 Hz anti-aliased onboard
+  - Supports multi-scale dilated 1D-TCN, lightweight 1-layer GRU, and single-frame MLP encoders
+    (~36-37K deployable Actor parameters) operating strictly on 500 Hz anti-aliased onboard
     IMU/VIO + slow CPG envelope + alpha_RL + causal previous-action history
-  - Joint RMA Privileged Estimator Head supervised on 8 physically identifiable targets:
+  - Joint Auxiliary Physical Estimator Head supervised on 8 physically identifiable targets:
     3D wind, effective lift-to-weight ratio (aero_scale/mass_scale), and fault-weighted
     4-wing servo health
-  - 9-DoF action output: 8-DoF cycle-envelope residuals + 1 dynamic base-mixer attenuation gate
+  - Pure 8-DoF residual action output: u_total = clip(u_base + alpha_RL * (s_res * a_res))
   - Asymmetric Privileged Critic with LayerNorm and unclipped value regression
   - Infinite-horizon timeout value bootstrapping + alpha_RL safety-fade domain randomization
   - Adaptive KL learning-rate scheduling + deterministic 4-task checkpoint selection
@@ -79,17 +79,16 @@ class AsymmetricResidualActorCritic(nn.Module):
         self,
         actor_obs_dim: int,
         critic_obs_dim: int,
-        action_dim: int = 9,
+        action_dim: int = 8,
         actor_hidden: int = 96,
         critic_hidden: int = 256,
         symmetric_critic: bool = False,
         no_history_actor: bool = False,
-        frame_dim: int = 42,
+        frame_dim: int = 41,
         history_len: int = 20,
         est_dim: int = 8,
         encoder_type: EncoderType = "gru",
         base_mode: BaseMode = "residual",
-        use_gate: bool = True,
     ) -> None:
         super().__init__()
         self.actor_obs_dim = actor_obs_dim
@@ -102,7 +101,6 @@ class AsymmetricResidualActorCritic(nn.Module):
         self.est_dim = est_dim
         self.encoder_type: EncoderType = encoder_type
         self.base_mode: BaseMode = base_mode
-        self.use_gate: bool = bool(use_gate) and (base_mode == "residual") and (action_dim >= 9)
         self.latent_dim = 32
 
         self.actor_rms = RunningMeanStd(actor_obs_dim)
@@ -160,7 +158,7 @@ class AsymmetricResidualActorCritic(nn.Module):
         # Auxiliary RMA Privileged Estimator Head (supervised on 8 identifiable physical targets)
         self.estimator_head = _ortho_init(nn.Linear(self.latent_dim, est_dim), gain=0.5)
 
-        # Compact Deployable Actor Head: [current_frame (42), z_hist (32)] -> 96 -> 64 -> action_dim
+        # Compact Deployable Actor Head: [current_frame (41), z_hist (32)] -> 96 -> 64 -> action_dim
         self.actor_head = nn.Sequential(
             _ortho_init(nn.Linear(frame_dim + self.latent_dim, actor_hidden)),
             nn.ELU(),
@@ -171,10 +169,7 @@ class AsymmetricResidualActorCritic(nn.Module):
         with torch.no_grad():
             last_lin = self.actor_head[-1]
             assert isinstance(last_lin, nn.Linear)
-            if self.use_gate and action_dim >= 9:
-                # Initialize gate bias in active high-gradient region (g_base ~ 0.77, freely adaptable by PPO)
-                last_lin.bias[8] = -0.15
-            elif self.base_mode == "pure_rl":
+            if self.base_mode == "pure_rl":
                 # Center initial pure-RL output near hover flight trim (~11.7 Hz, ~135 deg) so early
                 # exploration is not handicapped by a zero-centered frequency mapping
                 last_lin.bias[0] = 0.42
@@ -282,7 +277,6 @@ class PPOConfig:
     history_len: int = 20
     encoder_type: EncoderType = "gru"
     base_mode: BaseMode = "residual"
-    use_gate: bool = True
     randomize_alpha: bool = True
     lr: float = 5.0e-4
     lr_min: float = 2.0e-5
@@ -299,7 +293,7 @@ class PPOConfig:
     eval_interval: int = 15
     curriculum_ramp_steps: int = 8_500_000
     rms_freeze_steps: int = 60_000_000
-    checkpoint_updates: Tuple[int, ...] = (90, 150, 200, 250, 300, 350, 400)
+    checkpoint_updates: Tuple[int, ...] = (90, 150, 200, 250, 300, 350, 400, 450, 500, 550, 600)
     symmetric_critic: bool = False
     critic_mode: Optional[CriticMode] = None
     no_history_actor: bool = False
@@ -311,7 +305,6 @@ class PPOConfig:
         else:
             self.critic_mode = "symmetric" if self.symmetric_critic else "asymmetric"
         if self.base_mode == "pure_rl":
-            self.use_gate = False
             self.randomize_alpha = False
 
 
@@ -337,7 +330,6 @@ class ResidualPPOTrainer:
             sensor_noise=True,
             randomize_alpha=ppo_cfg.randomize_alpha,
             base_mode=ppo_cfg.base_mode,
-            use_gate=ppo_cfg.use_gate,
         )
         self.policy = AsymmetricResidualActorCritic(
             actor_obs_dim=self.env.actor_obs_dim,
@@ -350,7 +342,6 @@ class ResidualPPOTrainer:
             est_dim=self.env.est_dim,
             encoder_type=ppo_cfg.encoder_type,
             base_mode=ppo_cfg.base_mode,
-            use_gate=self.env.use_gate,
         ).to(self.device)
 
         self.optimizer = torch.optim.Adam(self.policy.parameters(), lr=ppo_cfg.lr, eps=1e-5)
@@ -420,7 +411,7 @@ class ResidualPPOTrainer:
             frac = (update - 1) / max(1, cfg.total_updates - 1)
             freeze_rms = (env_steps_prev >= cfg.rms_freeze_steps) if cfg.total_updates >= 50 else (frac >= 0.78)
 
-            pos_errs, powers, stalls, crashes, gates = [], [], [], [], []
+            pos_errs, powers, stalls, crashes = [], [], [], []
 
             for step in range(t_steps):
                 obs_a_buf[step] = next_obs_a
@@ -459,7 +450,6 @@ class ResidualPPOTrainer:
                 powers.append(float(info["power_W"].mean().item()))
                 stalls.append(float(info["stall_ratio"].mean().item()))
                 crashes.append(float(info["crashed"].float().mean().item()))
-                gates.append(float(info["base_gate"].mean().item()))
 
             # Compute GAE advantages & returns
             with torch.no_grad():
@@ -577,7 +567,6 @@ class ResidualPPOTrainer:
                 "mean_pos_err_m": round(float(np.mean(pos_errs)), 4),
                 "mean_power_W": round(float(np.mean(powers)), 3),
                 "mean_stall_ratio": round(float(np.mean(stalls)), 4),
-                "mean_base_gate": round(float(np.mean(gates)), 3),
                 "crash_rate": round(float(np.mean(crashes)), 5),
                 "pg_loss": round(float(np.mean(pg_losses)), 5),
                 "vf_loss": round(float(np.mean(vf_losses)), 4),
@@ -648,7 +637,7 @@ class ResidualPPOTrainer:
                 print(
                     f"[Upd {update:3d}/{cfg.total_updates}] steps={total_env_steps/1e6:5.2f}M "
                     f"curr={curr:.2f} rew={mean_rew:+.3f} posErr={rec['mean_pos_err_m']:.3f}m "
-                    f"gate={rec['mean_base_gate']:.2f} st={rec['mean_stall_ratio']:.3f} "
+                    f"st={rec['mean_stall_ratio']:.3f} "
                     f"crash={rec['crash_rate']:.4f} est={rec['est_loss']:.4f} std={std_mean:.3f} kl={mean_kl:.4f} lr={lr_now:.1e} fps={rec['fps']:.0f}",
                     flush=True,
                 )
@@ -683,10 +672,9 @@ class ResidualPPOTrainer:
         path.parent.mkdir(parents=True, exist_ok=True)
         torch.save(
             {
-                "arch": f"{self.cfg.encoder_type}_{self.cfg.base_mode}_{'gated' if self.env.use_gate else 'nogate'}",
+                "arch": f"{self.cfg.encoder_type}_{self.cfg.base_mode}",
                 "encoder_type": self.cfg.encoder_type,
                 "base_mode": self.cfg.base_mode,
-                "use_gate": self.env.use_gate,
                 "est_coef": float(self.cfg.est_coef),
                 "critic_mode": self.cfg.critic_mode,
                 "policy_state_dict": self.policy.state_dict(),
@@ -719,12 +707,11 @@ def load_policy_checkpoint(path: Path, device: str | torch.device = "cpu") -> As
             f"but this code runs '{expected_ctrl}' / '{SENSING_TAG}'. Refusing to load: retrain the "
             f"policy on the current setup."
         )
-    frame_dim = int(ckpt.get("frame_dim", 42))
+    frame_dim = int(ckpt.get("frame_dim", 41))
     actor_obs_dim = int(ckpt["actor_obs_dim"])
     history_len = int(ckpt.get("history_len", max(1, actor_obs_dim // frame_dim)))
-    encoder_type: EncoderType = ckpt.get("encoder_type", "tcn")  # type: ignore[assignment]
+    encoder_type: EncoderType = ckpt.get("encoder_type", "gru")  # type: ignore[assignment]
     action_dim = int(ckpt["action_dim"])
-    use_gate = bool(ckpt.get("use_gate", action_dim >= 9 and base_mode == "residual"))
     policy = AsymmetricResidualActorCritic(
         actor_obs_dim=actor_obs_dim,
         critic_obs_dim=int(ckpt["critic_obs_dim"]),
@@ -736,7 +723,6 @@ def load_policy_checkpoint(path: Path, device: str | torch.device = "cpu") -> As
         est_dim=int(ckpt.get("est_dim", 8)),
         encoder_type=encoder_type,
         base_mode=base_mode,
-        use_gate=use_gate,
     ).to(device)
     policy.load_state_dict(ckpt["policy_state_dict"])
     policy.eval()
@@ -761,7 +747,6 @@ def evaluate_policy_across_tasks(
     n_tot = 4 * n_per
     hist_len = policy.history_len if policy is not None else 20
     base_mode = policy.base_mode if policy is not None else "residual"
-    use_gate = policy.use_gate if policy is not None else True
     env = OdonataResidualEnv(
         aero_cfg,
         num_envs=n_tot,
@@ -771,7 +756,6 @@ def evaluate_policy_across_tasks(
         sensor_noise=True,
         randomize_alpha=False,
         base_mode=base_mode,
-        use_gate=use_gate,
     )
     env.set_curriculum(1.0)
 
@@ -790,7 +774,6 @@ def evaluate_policy_across_tasks(
     power_sum = torch.zeros(n_tot, device=dev)
     stall_sum = torch.zeros(n_tot, device=dev)
     dphi_sum = torch.zeros(n_tot, device=dev)
-    gate_sum = torch.zeros(n_tot, device=dev)
     steps_alive = torch.zeros(n_tot, device=dev)
     crashed_ever = torch.zeros(n_tot, dtype=torch.bool, device=dev)
 
@@ -807,7 +790,6 @@ def evaluate_policy_across_tasks(
         power_sum += info["power_W"] * m
         stall_sum += info["stall_ratio"] * m
         dphi_sum += info["u_total"][:, 1] * m
-        gate_sum += info["base_gate"] * m
         steps_alive += m
         crashed_ever |= (info["crashed"] & alive)
         alive &= (~done)
@@ -826,7 +808,6 @@ def evaluate_policy_across_tasks(
             "power_W": round(float((power_sum[s0:s1] / denom[s0:s1]).mean().item()), 3),
             "stall_pct": round(float((stall_sum[s0:s1] / denom[s0:s1]).mean().item() * 100.0), 2),
             "mean_dphi_deg": round(float((dphi_sum[s0:s1] / denom[s0:s1]).mean().item()), 2),
-            "mean_base_gate": round(float((gate_sum[s0:s1] / denom[s0:s1]).mean().item()), 3),
             "survival_rate": round(float((~crashed_ever[s0:s1]).float().mean().item() * 100.0), 2),
         }
     return results

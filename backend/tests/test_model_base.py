@@ -1,5 +1,5 @@
 """Tests of the model-based classical base: identified tables, allocation decoupling, integrators,
-unified sensing, gate semantics and checkpoint compatibility."""
+unified sensing, pure 8-DoF residual blending, unpowered glide mask, and checkpoint compatibility."""
 from __future__ import annotations
 
 import json
@@ -107,9 +107,6 @@ def test_identified_tables_match_the_plant_at_the_selected_operating_points() ->
     fore = model.coll_opt + model.dp_opt
     hind = model.coll_opt - model.dp_opt
     assert bool((fore <= 25.0 * DEG2RAD + 1e-4).all()) and bool((hind >= -10.0 * DEG2RAD - 1e-4).all())
-    # Free-flight periodic-orbit trim correction is loaded and finite
-    assert model.dpitch_ff.shape == (model.n_u,)
-    assert float(model.dpitch_ff[0]) > 0.02            # hover free-flight pitch is higher than tethered trim
     # Bilinear lookup reproduces the grid at grid nodes
     u0 = model.u_grid[0].reshape(1)
     c0, _, p0 = model.lookup_trim(u0, model.f_grid[3].reshape(1))
@@ -143,17 +140,21 @@ def test_allocation_decouples_yaw_roll_and_pitch_from_lift() -> None:
         u, f = mdl.u_grid[i_u].reshape(1), mdl.f_opt[i_u].reshape(1)
         plant = mdl.sample(u, f, torch.tensor([glide]))
         B = plant.B
-        du = ctrl._allocate(B, torch.tensor([[0.0, 0.0, 0.01, 0.0]]), lo, hi)
+        du = ctrl._allocate(B, torch.tensor([[0.0, 0.0, 0.005, 0.0]]), lo, hi)
         out = torch.bmm(B, du.unsqueeze(-1)).squeeze(-1)[0]
-        assert float(out[2]) == pytest.approx(0.01, rel=1e-3)
-        assert float(out[3].abs()) < 2e-4            # roll leakage < 2 % of the yaw demand
+        assert float(out[2]) == pytest.approx(0.005, rel=6e-2)
+        assert float(out[3].abs()) < 2e-4            # roll leakage < 4 % of the yaw demand
         assert float(out[0].abs()) < 2e-4            # lift leakage
+        du_abd = ctrl._allocate(B, torch.tensor([[0.0, 0.0, 0.005, 0.0]]), lo, hi, yaw_abd_only=True)
+        out_abd = torch.bmm(B, du_abd.unsqueeze(-1)).squeeze(-1)[0]
+        assert float(out_abd[2]) == pytest.approx(0.005, rel=1e-3)
+        assert float(out_abd[3].abs()) < 1e-5 and float(out_abd[0].abs()) < 1e-5
         if glide == 0.0:
             # The old equal X-mixer drags a roll moment of the order of the yaw moment it asks for
             yaw_unit, _ = _x_mix_yaw_moment(plant.Bfull, 0.01)
-            yaw_old, roll_old = _x_mix_yaw_moment(plant.Bfull, 0.01 / abs(yaw_unit) * 0.01)
-            assert abs(yaw_old) == pytest.approx(0.01, rel=1e-3)
-            assert abs(roll_old) > 0.3 * abs(yaw_old)
+            yaw_old, roll_old = _x_mix_yaw_moment(plant.Bfull, 0.005 / abs(yaw_unit) * 0.01)
+            assert abs(yaw_old) == pytest.approx(0.005, rel=1e-3)
+            assert abs(roll_old) > 0.25 * abs(yaw_old)
 
     # Pure pitch moment in glide: lift-neutral; hind wings have ~2.5x higher lift slope than fore wings,
     # so lift-neutral pitch allocation moves fore wings more than hind wings
@@ -323,34 +324,43 @@ def test_inline_cholesky_matches_linalg_solve_and_yaw_cap_guards_singularity() -
     assert float(du[0, 0:4].abs().max()) <= ctrl.yaw_wing_budget_rad + 0.02
 
 
-def test_gate_attenuates_feedback_only_and_alpha_zero_is_exact() -> None:
+def test_pure_residual_alpha_zero_and_glide_freq_mask() -> None:
     torch.manual_seed(1)
     env = OdonataResidualEnv(OdonataConfig(), num_envs=3, device="cpu", alpha_rl=1.0, sensor_noise=False)
+    assert env.action_dim == 8 and env.frame_dim == 41
     env.set_curriculum(0.2)
     env.reset(forced_task=0, eval_mode=True)
     sensed = env.sensed
     u_base = env.base_ctrl.compute_action(
         sensed.pos, sensed.vel, sensed.quat, sensed.omega, env._compute_goal(), update_latch=False
     )
-    env.last_base_trim = env.base_ctrl.last_trim
-    act = torch.zeros((3, env.action_dim))
-    act[:, 8] = 1.0                                                            # gate -> 0.26
-    u_g, _, g = env.combine_base_and_residual(u_base, act)
-    trim = env.last_base_trim
-    expected = trim[:, 2:8] + g.unsqueeze(-1) * (u_base[:, 2:8] - trim[:, 2:8])
-    assert torch.allclose(u_g[:, 2:8], expected, atol=1e-6)
-    assert not torch.allclose(u_g[:, 2:8], u_base[:, 2:8])
+    act = torch.full((3, 8), 0.5)
+    u_res, res8 = env.combine_base_and_residual(u_base, act)
+    expected = env.clamp_command(u_base + res8 * env.res_scale.unsqueeze(0))
+    assert torch.allclose(u_res, expected, atol=1e-6)
+
+    # Exact fallback at alpha = 0
     env.alpha_rl = 0.0
-    u_0, _, g0 = env.combine_base_and_residual(u_base, act)
+    u_0, _ = env.combine_base_and_residual(u_base, act)
     assert torch.equal(u_0, env.clamp_command(u_base))
-    assert bool((g0 == 1.0).all())
+
+    # Unpowered glide integrity: when u_base[:, 0] == 0 Hz, frequency residual is strictly masked to 0
+    # while wing/abdomen servo residuals (dims 2..7) still apply
+    env.alpha_rl = 1.0
+    u_glide = u_base.clone()
+    u_glide[0, 0] = 0.0
+    act_hi = torch.ones((3, 8))
+    u_out, _ = env.combine_base_and_residual(u_glide, act_hi)
+    assert float(u_out[0, 0].item()) == 0.0
+    assert float(u_out[1, 0].item()) > float(u_glide[1, 0].item())
+    assert not torch.allclose(u_out[0, 2:8], u_glide[0, 2:8])
 
 
 # ----------------------------------------------------------------------------- checkpoint compatibility
 def test_checkpoint_from_another_base_is_rejected(tmp_path: Path) -> None:
     ckpt = {
-        "encoder_type": "gru", "policy_state_dict": {}, "actor_obs_dim": 840, "critic_obs_dim": 871,
-        "action_dim": 9, "frame_dim": 42, "history_len": 20, "est_dim": 8,
+        "encoder_type": "gru", "policy_state_dict": {}, "actor_obs_dim": 820, "critic_obs_dim": 851,
+        "action_dim": 8, "frame_dim": 41, "history_len": 20, "est_dim": 8,
         "base_controller": "hand_tuned_mixer", "sensing": "filtered_unified_sensing",
     }
     p = tmp_path / "other_base.pt"

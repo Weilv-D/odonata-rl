@@ -6,8 +6,8 @@ evaluate_policy_across_tasks in backend/rl/ppo.py) or the nominal no-wind settin
 all wind removed).
 
 Per task it returns survival with a Clopper-Pearson interval, time-averaged 3D position error,
-return, aerodynamic power and stall ratio, and the accumulators needed for the residual / gate and
-estimator diagnostics.
+return, aerodynamic power and stall ratio, hardware feasibility metrics (wing-servo slew rate RMS,
+servo saturation %, T1 glide actual flapping frequency), and residual/estimator diagnostics.
 """
 from __future__ import annotations
 
@@ -23,8 +23,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from backend.aero.config import OdonataConfig
-from backend.rl.env import TASK_NAMES, TASK_STALL_FAULT, OdonataResidualEnv
+from backend.aero.config import OdonataConfig, RAD2DEG
+from backend.rl.env import TASK_ENVELOPE_TRANS, TASK_NAMES, TASK_STALL_FAULT, OdonataResidualEnv
 from backend.rl.ppo import AsymmetricResidualActorCritic
 
 TASK_IDS = tuple(TASK_NAMES.keys())
@@ -84,10 +84,9 @@ def evaluate_tasks(
     n_per, n_tot = n_episodes, 4 * n_episodes
     hist_len = policy.history_len if policy is not None else 20
     base_mode = policy.base_mode if policy is not None else "residual"
-    use_gate = policy.use_gate if policy is not None else True
     env = OdonataResidualEnv(
         cfg, num_envs=n_tot, device=dev, history_len=hist_len, alpha_rl=alpha_rl,
-        sensor_noise=sensor_noise, randomize_alpha=False, base_mode=base_mode, use_gate=use_gate,
+        sensor_noise=sensor_noise, randomize_alpha=False, base_mode=base_mode,
     )
     env.set_curriculum(1.0)
     slices = {}
@@ -118,13 +117,19 @@ def evaluate_tasks(
     power_sum = torch.zeros(n_tot, device=dev)
     stall_sum = torch.zeros(n_tot, device=dev)
     rate_sq_sum = torch.zeros(n_tot, device=dev)
-    gate_sum = torch.zeros(n_tot, device=dev)
-    gate_pre = torch.zeros(n_tot, device=dev)
-    gate_pre_n = torch.zeros(n_tot, device=dev)
-    gate_post = torch.zeros(n_tot, device=dev)
-    gate_post_n = torch.zeros(n_tot, device=dev)
+    pre_n = torch.zeros(n_tot, device=dev)
+    post_n = torch.zeros(n_tot, device=dev)
     rate_pre = torch.zeros(n_tot, device=dev)
     rate_post = torch.zeros(n_tot, device=dev)
+    # Hardware feasibility accumulators: wing-root servo slew rate RMS, saturation %, glide f_act
+    prev_u_wing: Optional[torch.Tensor] = None
+    slew_sq_sum = torch.zeros(n_tot, device=dev)
+    slew_n = torch.zeros(n_tot, device=dev)
+    sat_sum = torch.zeros(n_tot, device=dev)
+    glide_f_act_sum = torch.zeros(n_tot, device=dev)
+    glide_f_cmd_sum = torch.zeros(n_tot, device=dev)
+    glide_n = torch.zeros(n_tot, device=dev)
+    sat_thresh = 0.98 * cfg.pitch_servo_max
     # Residual / base-feedback diagnostics
     res_abs = torch.zeros((n_tot, 8), device=dev)
     fb_abs = torch.zeros((n_tot, 8), device=dev)
@@ -150,7 +155,6 @@ def evaluate_tasks(
     tr_err = np.zeros((steps, n_tot), dtype=np.float32) if keep_traces else None
     tr_alt = np.zeros((steps, n_tot), dtype=np.float32) if keep_traces else None
     tr_rate = np.zeros((steps, n_tot), dtype=np.float32) if keep_traces else None
-    tr_gate = np.zeros((steps, n_tot), dtype=np.float32) if keep_traces else None
 
     for k in range(steps):
         t_now = k * dt
@@ -181,25 +185,38 @@ def evaluate_tasks(
         stall_sum += info["stall_ratio"] * m
         rate_sq = (env.sim.omega * env.sim.omega).sum(dim=-1)
         rate_sq_sum += rate_sq * m
-        gate = info["base_gate"]
-        gate_sum += gate * m
+
+        # Hardware feasibility: wing-root servo slew rate & saturation + T1 glide f_act
+        u_wing = info["u_total"][:, 2:6]
+        if prev_u_wing is not None:
+            du_deg_s = (u_wing - prev_u_wing) * (RAD2DEG / dt)
+            slew_sq_sum += (du_deg_s * du_deg_s).mean(dim=-1) * m
+            slew_n += m
+        prev_u_wing = u_wing.clone()
+        sat_sum += (u_wing.abs() >= sat_thresh).float().mean(dim=-1) * m
+        in_glide_win = alive & (goal_now.glide_flag > 0.5)
+        if torch.any(in_glide_win):
+            gm = in_glide_win.float()
+            glide_f_act_sum += env.sim.f_act * gm
+            glide_f_cmd_sum += info["u_total"][:, 0] * gm
+            glide_n += gm
+
         if k >= final_from:
             final_err_sum += err * m
             final_err_n += m
         # Fault-relative windows for Stall+Fault (exact pre-fault vs post-fault via fault_applied)
         pre = alive & (~env.fault_applied)
         post = alive & env.fault_applied
-        gate_pre += gate * pre.float()
-        gate_pre_n += pre.float()
-        gate_post += gate * post.float()
-        gate_post_n += post.float()
+        pre_n += pre.float()
+        post_n += post.float()
         rate_pre += rate_sq.sqrt() * pre.float()
         rate_post += rate_sq.sqrt() * post.float()
 
         if has_policy:
             mu = m.unsqueeze(-1)
             res = env.alpha_rl_env.unsqueeze(-1) * (env.prev_res_action * env.res_scale)
-            fb = info["u_base"][:, 2:8] - env.last_base_trim[:, 2:8]
+            base_trim = env.base_ctrl.last_trim if (base_mode == "residual" and env.base_ctrl.last_trim is not None) else torch.zeros_like(info["u_base"])
+            fb = info["u_base"][:, 2:8] - base_trim[:, 2:8]
             res_abs[:, 2:8] += res.abs()[:, 2:8] * mu
             res_abs[:, 0:2] += res[:, 0:2].abs() * mu
             fb_abs[:, 2:8] += fb.abs() * mu
@@ -221,7 +238,6 @@ def evaluate_tasks(
             tr_err[k] = err.cpu().numpy()
             tr_alt[k] = alt_err.cpu().numpy()
             tr_rate[k] = rate_sq.sqrt().cpu().numpy()
-            tr_gate[k] = gate.cpu().numpy()
         crashed_ever |= info["crashed"] & alive
         alive &= ~done
         if not torch.any(alive):
@@ -234,6 +250,7 @@ def evaluate_tasks(
     traces: Dict[str, Dict[str, np.ndarray]] = {}
     denom = torch.clamp(steps_alive, min=1.0)
     ep_mean_err = err_sum / denom
+    ep_slew_rms = (slew_sq_sum / torch.clamp(slew_n, min=1.0)).sqrt()
     for tid, tname in TASK_NAMES.items():
         sl = slice(tid * n_per, (tid + 1) * n_per)
         s0, s1 = tid * n_per, (tid + 1) * n_per
@@ -257,24 +274,24 @@ def evaluate_tasks(
             "power_W": round(mean_of(power_sum / denom, sl), 3),
             "stall_pct": round(mean_of(stall_sum / denom, sl) * 100.0, 2),
             "mean_rate_rad_s": round(float((rate_sq_sum[s0:s1] / denom[s0:s1]).sqrt().mean().item()), 3),
+            "wing_servo_slew_rms_deg_s": round(float(ep_slew_rms[s0:s1].mean().item()), 1),
+            "wing_servo_sat_pct": round(float((sat_sum[s0:s1] / denom[s0:s1]).mean().item() * 100.0), 2),
             "steps_alive_mean": round(mean_of(steps_alive, sl), 1),
         }
-        if has_policy:
-            rec["mean_base_gate"] = round(float((gate_sum[s0:s1] / denom[s0:s1]).mean().item()), 4)
-            if tid == TASK_STALL_FAULT:
-                gp = gate_pre[s0:s1] / torch.clamp(gate_pre_n[s0:s1], min=1.0)
-                gq = gate_post[s0:s1] / torch.clamp(gate_post_n[s0:s1], min=1.0)
-                rec["gate_pre_fault"] = round(float(gp.mean().item()), 4)
-                rec["gate_post_fault"] = round(float(gq.mean().item()), 4)
-                rec["gate_pre_fault_std"] = round(float(gp.std().item()), 4)
-                rec["gate_post_fault_std"] = round(float(gq.std().item()), 4)
-                rec["rate_norm_pre_fault"] = round(float((rate_pre[s0:s1] / torch.clamp(gate_pre_n[s0:s1], min=1.0)).mean().item()), 3)
-                rec["rate_norm_post_fault"] = round(float((rate_post[s0:s1] / torch.clamp(gate_post_n[s0:s1], min=1.0)).mean().item()), 3)
+        if tid == TASK_ENVELOPE_TRANS:
+            gn = glide_n[s0:s1]
+            has_g = gn > 0.5
+            if torch.any(has_g):
+                rec["glide_mean_f_act_hz"] = round(float((glide_f_act_sum[s0:s1][has_g] / gn[has_g]).mean().item()), 3)
+                rec["glide_mean_f_cmd_hz"] = round(float((glide_f_cmd_sum[s0:s1][has_g] / gn[has_g]).mean().item()), 3)
+        if tid == TASK_STALL_FAULT:
+            rec["rate_norm_pre_fault"] = round(float((rate_pre[s0:s1] / torch.clamp(pre_n[s0:s1], min=1.0)).mean().item()), 3)
+            rec["rate_norm_post_fault"] = round(float((rate_post[s0:s1] / torch.clamp(post_n[s0:s1], min=1.0)).mean().item()), 3)
         summary[tname] = rec
         if keep_traces:
             traces[tname] = {
                 "pos_err": tr_err[:, s0:s1], "alt_err": tr_alt[:, s0:s1],
-                "rate_norm": tr_rate[:, s0:s1], "gate": tr_gate[:, s0:s1],
+                "rate_norm": tr_rate[:, s0:s1],
             }
 
     if has_policy:
@@ -294,7 +311,6 @@ def evaluate_tasks(
             rec["residual_base_direction_cosine"] = round(float(cos[s0:s1].mean()), 4)
             rec["residual_opposite_step_fraction"] = round(float(opp[s0:s1].mean()), 4)
             rec["estimator"] = est_acc[tid]
-            rec["mean_base_gate_std"] = round(float((gate_sum[s0:s1] / denom[s0:s1]).std().item()), 4)
     return summary, traces
 
 

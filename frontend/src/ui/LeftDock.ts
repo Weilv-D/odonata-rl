@@ -98,13 +98,6 @@ export class LeftDock {
                 </div>
                 <input class="flat-range" type="range" id="ld-alpha-sl" min="0" max="1" step="0.05" value="1" />
               </div>
-              <div class="inline-meter" style="margin-top:8px">
-                <div class="ctrl-hdr">
-                  <span>动态底座门控 g_eff</span>
-                  <span class="mono-val" id="ld-gate-val">1.00</span>
-                </div>
-                <div class="meter-track"><div class="meter-fill accent" id="ld-gate-bar" style="width:100%"></div></div>
-              </div>
             </section>
 
             <section class="panel-sec">
@@ -794,10 +787,6 @@ export class LeftDock {
         : (target === 1 ? effAlpha > 0.97 : (effAlpha >= 0.35 && effAlpha <= 0.65));
       b.classList.toggle('active', match);
     });
-
-    const gate = sess?.base_gate ?? 1.0;
-    this.q('#ld-gate-val').textContent = gate.toFixed(2);
-    this.q('#ld-gate-bar').style.width = `${Math.round(gate * 100)}%`;
 
     // Episode progress & live run score
     const epPct = Math.min(100, (f.ep_t / 10.0) * 100);

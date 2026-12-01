@@ -25,7 +25,7 @@ if str(ROOT) not in sys.path:
 from backend.rl.env import OdonataResidualEnv
 from backend.rl.ppo import AsymmetricResidualActorCritic, load_policy_checkpoint
 from experiments.flight_eval import ESTIMATOR_NAMES, TASK_IDS, evaluate_tasks, load_calibrated_config
-from experiments.run_full_diagnostics import evaluate_pooled_estimator
+from experiments.run_full_diagnostics import analyze_switch_back, evaluate_pooled_estimator
 
 
 @torch.no_grad()
@@ -49,7 +49,7 @@ def run_linear_probe(
     env = OdonataResidualEnv(
         cfg, num_envs=n_tot, device=dev, history_len=policy.history_len,
         alpha_rl=1.0, sensor_noise=True, randomize_alpha=False,
-        base_mode=policy.base_mode, use_gate=policy.use_gate,
+        base_mode=policy.base_mode,
     )
     env.set_curriculum(1.0)
     for tid in TASK_IDS:
@@ -130,6 +130,7 @@ def main() -> None:
     p.add_argument("--seed", type=int, default=999)
     p.add_argument("--device", type=str, default="cuda")
     p.add_argument("--linear-probe", action="store_true", help="Also run frozen-feature linear probe on z_hist.")
+    p.add_argument("--switch-back", action="store_true", help="Also run mid-flight alpha 1->0 switch-back audit.")
     args = p.parse_args()
 
     device = args.device if (args.device == "cuda" and torch.cuda.is_available()) else "cpu"
@@ -140,8 +141,11 @@ def main() -> None:
 
     bm, _ = evaluate_tasks(cfg, policy, 1.0, args.episodes, args.seed, device, nominal=False, sensor_noise=True)
     alpha05 = None
+    switch_back = None
     if policy.base_mode == "residual":
         alpha05, _ = evaluate_tasks(cfg, policy, 0.5, args.episodes, args.seed, device, nominal=False, sensor_noise=True)
+        if args.switch_back:
+            switch_back = analyze_switch_back(cfg, policy, args.episodes, args.seed, device)
 
     est = evaluate_pooled_estimator(cfg, policy, args.episodes, args.seed, device)
     probe = run_linear_probe(cfg, policy, device=device, seed=args.seed) if args.linear_probe else None
@@ -175,7 +179,6 @@ def main() -> None:
         "encoder_type": policy.encoder_type,
         "history_len": policy.history_len,
         "base_mode": policy.base_mode,
-        "use_gate": policy.use_gate,
         "symmetric_critic": policy.symmetric_critic,
         "actor_params": policy.count_actor_parameters(),
         "train_wall_s": meta.get("wall_s"),
@@ -185,6 +188,7 @@ def main() -> None:
         "eval_wall_s": round(time.perf_counter() - t0, 1),
         "benchmark": bm,
         "alpha_050": alpha05,
+        "switch_back_1_to_0": switch_back,
         "estimator_accuracy": est,
         "linear_probe": probe,
         "learning_curve": eval_curve,

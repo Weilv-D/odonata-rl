@@ -143,7 +143,6 @@ export class AlertEngine {
   private states = new Map<AlertId, AlertRuntime>();
   private lastMode: string | null = null;
   private lastTaskId: number | null = null;
-  private lastGateLow = false;
 
   constructor() {
     for (const r of RULES) {
@@ -155,7 +154,6 @@ export class AlertEngine {
     for (const r of RULES) {
       this.states.set(r.id, { active: false, pendingSince: null, activatedAt: 0 });
     }
-    this.lastGateLow = false;
   }
 
   public update(
@@ -177,15 +175,6 @@ export class AlertEngine {
       onLog('info', 'CTRL', `基准任务切换至 T${frame.task_id} (${frame.task_name})`, frame.t);
     }
     this.lastTaskId = frame.task_id;
-
-    // Track strong dynamic base-gate attenuation (RL taking authority)
-    const gate = frame.session?.base_gate ?? 1.0;
-    if (!this.lastGateLow && gate < 0.65 && frame.alpha_rl > 0.1) {
-      this.lastGateLow = true;
-      onLog('info', 'CTRL', `动态底座门控主动衰减至 g_eff=${gate.toFixed(2)}，残差策略接管主导权限`, frame.t);
-    } else if (this.lastGateLow && gate > 0.80) {
-      this.lastGateLow = false;
-    }
 
     const out: ActiveAlert[] = [];
     for (const rule of RULES) {

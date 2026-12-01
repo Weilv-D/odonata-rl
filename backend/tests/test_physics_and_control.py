@@ -101,19 +101,19 @@ def test_classical_controller_hover_stability() -> None:
 
 
 def test_asymmetric_actor_param_budget_and_zero_init() -> None:
-    for enc, h_len in [("tcn", 20), ("gru", 20), ("tcn", 8)]:
-        obs_dim = 42 * h_len
+    for enc, h_len in [("tcn", 20), ("gru", 20), ("tcn", 8), ("mlp", 1)]:
+        obs_dim = 41 * h_len
         net = AsymmetricResidualActorCritic(
-            actor_obs_dim=obs_dim, critic_obs_dim=obs_dim + 31, action_dim=9,
-            frame_dim=42, history_len=h_len, est_dim=8, encoder_type=enc,
+            actor_obs_dim=obs_dim, critic_obs_dim=obs_dim + 31, action_dim=8,
+            frame_dim=41, history_len=h_len, est_dim=8, encoder_type=enc,
         )
-        assert net.count_actor_parameters() < 50_000
+        assert 35_500 <= net.count_actor_parameters() <= 37_500
         x = torch.randn(16, obs_dim)
         a = net.act_deterministic(x)
         est = net.estimate_privileged(x)
-        assert a.shape == (16, 9)
+        assert a.shape == (16, 8)
         assert est.shape == (16, 8)
-        assert float(a[:, :8].abs().max().item()) < 0.15  # Near-zero residual initialization!
+        assert float(a.abs().max().item()) < 0.15  # Near-zero residual initialization!
 
 
 def test_servo_fopdt_sysid_recovery() -> None:
@@ -204,8 +204,9 @@ def test_ubet_c1_smoothness_across_zero_airspeed() -> None:
 def test_ubet_free_hover_matches_tethered_trim() -> None:
     """Free-flight frozen hover trim must match tethered cycle-averaged forces within 0.03 N."""
     cfg = OdonataConfig()
-    pitch = 0.695
-    th4 = torch.tensor([[-0.041 + 0.115, -0.041 + 0.115, -0.041 - 0.115, -0.041 - 0.115]], dtype=torch.float32)
+    pitch = 25.1 * DEG2RAD
+    coll, dp = 1.6 * DEG2RAD, 5.0 * DEG2RAD
+    th4 = torch.tensor([[coll + dp, coll + dp, coll - dp, coll - dp]], dtype=torch.float32)
     cmd = torch.cat([torch.tensor([[12.0, 180.0]]), th4, torch.zeros((1, 2))], dim=1)
 
     def _run(free_flight: bool) -> np.ndarray:
@@ -222,6 +223,7 @@ def test_ubet_free_hover_matches_tethered_trim() -> None:
             if free_flight:
                 sim.quat[:] = euler_to_quat_yxz(torch.tensor([pitch]), torch.zeros(1), torch.zeros(1))
                 sim.omega[:] = 0.0
+                sim.pos[:, 1] = 2.0
             psi = float(sim.psi_f[0])
             if k >= 700:
                 if psi < prev:
@@ -240,6 +242,38 @@ def test_ubet_free_hover_matches_tethered_trim() -> None:
     fw_f = _run(True)
     assert abs(float(fw_f[2] - fw_t[2])) <= 0.03
     assert abs(float(fw_f[1] - fw_t[1])) <= 0.03
+
+
+def test_ubet_telemetry_flag_equivalence_and_singularity_free_gear() -> None:
+    """compute_telemetry=False & update_battery=False must produce exact trajectories (<1e-6)
+    and landing-gear righting torque must remain finite and well-behaved at +-90 deg / inverted."""
+    cfg = OdonataConfig()
+    torch.manual_seed(7)
+    s1 = VectorizedDragonflySim(cfg, num_envs=8, dt=0.002, device="cpu")
+    s1.reset(randomize_domain=True)
+    torch.manual_seed(7)
+    s2 = VectorizedDragonflySim(cfg, num_envs=8, dt=0.002, device="cpu")
+    s2.reset(randomize_domain=True)
+    # Include exact gimbal-lock pitches (+-90 deg) and inverted (180 deg roll) while touching ground
+    p0 = torch.tensor([0.08, 1.57, -1.57, 0.0, 0.3, -0.4, 0.9, -0.9])
+    r0 = torch.tensor([0.0, 0.0, 0.0, math.pi, 0.5, -0.7, 1.2, -1.4])
+    q0 = euler_to_quat_yxz(p0, r0, torch.zeros(8))
+    wind = torch.randn(8, 3)
+    for s in (s1, s2):
+        s.quat[:] = q0
+        s.pos[:, 1] = 0.11
+        s.set_wind(wind_base=wind.clone(), turb_sigma=torch.zeros(8), snap_feath_filter=True)
+    cmd = torch.tensor([[12.0, 150.0, 0.1, -0.1, 0.05, -0.05, 0.1, -0.1]] * 8)
+    for k in range(50):
+        s1.step(cmd, free_flight=True, compute_telemetry=True, update_battery=True)
+        s2.step(cmd, free_flight=True, compute_telemetry=(k == 49), update_battery=False)
+    assert float((s1.pos - s2.pos).abs().max()) < 1e-6
+    assert float((s1.vel - s2.vel).abs().max()) < 1e-6
+    assert float((s1.quat - s2.quat).abs().max()) < 1e-6
+    assert float((s1.omega - s2.omega).abs().max()) < 1e-6
+    assert float((s1.imu_omega_filt - s2.imu_omega_filt).abs().max()) < 1e-6
+    assert float((s1.last_stall_ratio - s2.last_stall_ratio).abs().max()) < 1e-6
+    assert bool(torch.isfinite(s1.pos).all() and torch.isfinite(s1.quat).all() and torch.isfinite(s1.omega).all())
 
 
 def test_ubet_static_glide_frame_s_equals_body_frame() -> None:

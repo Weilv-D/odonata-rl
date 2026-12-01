@@ -49,7 +49,6 @@ export interface ManualCmd {
 
 export interface SessionState {
   alpha_rl_setting: number;
-  base_gate: number;
   glide_latched: boolean;
   wind_base: [number, number, number];
   turb_sigma: number;

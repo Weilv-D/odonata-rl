@@ -86,7 +86,7 @@ def evaluate_estimator_and_synergy(
     c_wy_tw = float(np.corrcoef(P[:, 1], T[:, 3])[0, 1]) if (np.std(P[:, 1]) > 1e-6 and np.std(T[:, 3]) > 1e-6) else 0.0
     c_tw_wy = float(np.corrcoef(P[:, 3], T[:, 1])[0, 1]) if (np.std(P[:, 3]) > 1e-6 and np.std(T[:, 1]) > 1e-6) else 0.0
 
-    # 2) Dedicated Task-3 (Stall+Fault) servo-health R^2, base-gate activation & conflict audit
+    # 2) Dedicated Task-3 (Stall+Fault) servo-health R^2 & residual conflict audit
     env3 = OdonataResidualEnv(
         cfg, num_envs=96, device=device, history_len=policy.history_len,
         alpha_rl=1.0, sensor_noise=True, randomize_alpha=False,
@@ -95,7 +95,6 @@ def evaluate_estimator_and_synergy(
     obs3, _ = env3.reset(forced_task=3, eval_mode=False)
 
     p3_h, t3_h = [], []
-    pre_gate, post_gate = [], []
     pre_cos, post_cos = [], []
 
     for step in range(300):
@@ -114,14 +113,11 @@ def evaluate_estimator_and_synergy(
         nb = torch.linalg.norm(u_base_w, dim=-1) + 1e-6
         nr = torch.linalg.norm(du_rl_w, dim=-1) + 1e-6
         cos_sim = (dot / (nb * nr)).cpu().numpy()
-        g_val = info["base_gate"].cpu().numpy()
         faulted = env3.fault_applied.cpu().numpy()
 
         if np.any(~faulted):
-            pre_gate.append(g_val[~faulted])
             pre_cos.append(cos_sim[~faulted])
         if np.any(faulted):
-            post_gate.append(g_val[faulted])
             post_cos.append(cos_sim[faulted])
 
     P3 = np.concatenate(p3_h, axis=0)
@@ -140,8 +136,6 @@ def evaluate_estimator_and_synergy(
         "task3_fault_health_per_wing_r2": [round(x, 4) for x in fault_r2s],
         "confound_corr_pred_wy_vs_true_tw": round(c_wy_tw, 4),
         "confound_corr_pred_tw_vs_true_wy": round(c_tw_wy, 4),
-        "pre_fault_gate_mean": round(float(np.mean(np.concatenate(pre_gate))), 4) if pre_gate else 1.0,
-        "post_fault_gate_mean": round(float(np.mean(np.concatenate(post_gate))), 4) if post_gate else 1.0,
         "pre_fault_opposing_pct": round(float(np.mean(np.concatenate(pre_cos) < -0.2) * 100.0), 1) if pre_cos else 0.0,
         "post_fault_opposing_pct": round(float(np.mean(np.concatenate(post_cos) < -0.2) * 100.0), 1) if post_cos else 0.0,
     }
@@ -199,8 +193,7 @@ def main() -> None:
         print(
             f"  SUMMARY [{name}] time={time.perf_counter()-t0:.1f}s | params={tr['actor_params']} | "
             f"ret(1.0)={mean_ret:+.1f} ret(0.5)={half_ret:+.1f} | posErr={mean_err:.3f}m | surv={mean_surv:.1f}% | "
-            f"windR2={diag['mean_wind_r2']:+.3f} twR2={diag['tw_ratio_r2']:+.3f} faultR2={diag['task3_fault_health_mean_r2']:+.3f} | "
-            f"gate(pre/post)={diag['pre_fault_gate_mean']:.2f}/{diag['post_fault_gate_mean']:.2f}"
+            f"windR2={diag['mean_wind_r2']:+.3f} twR2={diag['tw_ratio_r2']:+.3f} faultR2={diag['task3_fault_health_mean_r2']:+.3f}"
         )
 
         summary["models"][name] = {  # type: ignore[index]
