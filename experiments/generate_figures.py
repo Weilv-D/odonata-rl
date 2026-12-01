@@ -719,8 +719,8 @@ def plot_fig5_flight_traces() -> None:
 def plot_fig8_imu_antialiasing() -> None:
     imu = json.loads((RESULTS_DIR / "imu_spectral_analysis.json").read_text(encoding="utf-8"))
     regimes = [
-        ("hover_12hz_antiphase", "Hover 12 Hz\nAnti-Phase"),
-        ("gust_high_thrust_15hz", "Gust 15 Hz\nHigh-Thrust"),
+        ("hover_12hz_antiphase", "Hover Anti-Ph.\n(14.0 Hz)"),
+        ("gust_high_thrust_15hz", "Gust Thrust\n(13.8 Hz avg.)"),
         ("quadrature_15p5hz_dphi90", "Quadrature\n15.5 Hz ΔΦ90°"),
         ("inphase_15p5hz_dphi0", "In-Phase\n15.5 Hz ΔΦ0°"),
     ]

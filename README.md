@@ -2,7 +2,7 @@
 
 An end-to-end multi-fidelity aerodynamic simulation, benchtop system identification, pure 8-DoF asymmetric recurrent residual reinforcement learning, 8-channel RC teleoperation, and real-time Three.js 3D digital-twin platform for a **$0.66\,\mathrm{m}$ wingspan, $200\,\mathrm{g}$, 8-DoF** bionic four-wing dragonfly ornithopter.
 
-> **Manuscript**: [IEEE Journal PDF](paper/odonata_m200_paper.pdf) · [LaTeX Source](paper/odonata_m200_paper.tex) · [Markdown Manuscript](paper/odonata_m200_paper.md) · [Hardware SysID & First-Flight Protocol](paper/bench_sysid_and_flight_test_protocol.md)
+> **Manuscript**: [English IEEE PDF](paper/odonata_m200_paper.pdf) · [中文版 IEEE PDF](paper/odonata_m200_paper_zh.pdf) · [LaTeX (EN)](paper/odonata_m200_paper.tex) · [LaTeX (ZH)](paper/odonata_m200_paper_zh.tex) · [Markdown Manuscript](paper/odonata_m200_paper.md) · [Hardware SysID & First-Flight Protocol](paper/bench_sysid_and_flight_test_protocol.md)
 
 ---
 
@@ -75,11 +75,13 @@ D:\WORKSPACE\Flydragon
 │   ├── checkpoints/                   # Canonical M0@300 flagship + all M0-M6 compatible checkpoints
 │   └── results/                       # Verified JSON outputs (UVLM, SysID, ablation, OOD, IMU, traces)
 └── paper/
-    ├── odonata_m200_paper.pdf         # Compiled 10-page IEEE journal PDF (zero warnings/overfulls)
-    ├── odonata_m200_paper.tex         # IEEEtran two-column LaTeX source
+    ├── odonata_m200_paper.pdf         # Compiled 10-page English IEEE journal PDF
+    ├── odonata_m200_paper_zh.pdf      # Compiled 9-page Chinese IEEE journal PDF (XeLaTeX)
+    ├── odonata_m200_paper.tex         # English IEEEtran two-column LaTeX source
+    ├── odonata_m200_paper_zh.tex      # Chinese IEEEtran two-column XeLaTeX source
     ├── odonata_m200_paper.md          # Complete Markdown manuscript with embedded figures
     ├── bench_sysid_and_flight_test_protocol.md
-    └── figures/                       # TikZ Fig. 1 + Matplotlib Figs. 2-8 (.pdf & 300-DPI .png)
+    └── figures/                       # Strict Fig. 1–8 vector PDF + 300-DPI PNG suite
 ```
 
 ---

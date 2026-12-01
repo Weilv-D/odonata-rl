@@ -273,8 +273,8 @@ $0.50$ & $0.034$ & $0.137$/$8.80$ & $0.021$ & $0.072$/$100$ & $2124.6$ \\
 $0.75$ & $0.020$ & $0.126$/$8.51$ & $0.016$ & $0.051$/$100$ & $2174.4$ \\
 \textbf{1.00} & \textbf{0.016} & \textbf{0.122/8.36} & \textbf{0.014} & \textbf{0.043/100} & \textbf{2195.6} \\
 \bottomrule
-\multicolumn{6}{@{}l@{}}{\scriptsize T0, T1, T2 survival is $100.0\%$ for all $\alpha_{\mathrm{RL}} \ge 0.25$ ($99.0\%$ on T1 at $\alpha_{\mathrm{RL}}=0$).}
-\end{tabular}
+\end{tabular}\\[2pt]
+\parbox{\columnwidth}{\scriptsize T0 and T2 maintain $100.0\%$ survival across all $\alpha_{\mathrm{RL}} \in [0, 1]$; T1 improves from $99.0\%$ at $\alpha_{\mathrm{RL}}{=}0$ to $100.0\%$ for all $\alpha_{\mathrm{RL}} \ge 0.25$.}
 \end{table}
 
 Figure~\ref{fig:traces} compares representative 4-task time-series trajectories of the standalone classical controller against $\mathrm{M0}$: sub-$2\,\mathrm{cm}$ gust rejection in T0 (Fig.~\ref{fig:traces}(a)), clean crank spin-down to $0\,\mathrm{Hz}$ inside the $t \in [5.0, 7.2)\,\mathrm{s}$ glide-request interval in T1 (Fig.~\ref{fig:traces}(b)), elimination of classical corner overshoot in T2 banked figure-eight turns (Fig.~\ref{fig:traces}(c)), and sub-$0.06\,\mathrm{m}$ tracking recovery within $\sim 0.4\,\mathrm{s}$ of the $70\%$ single-servo failure at $t = 1.5\,\mathrm{s}$ in T3 (Fig.~\ref{fig:traces}(d)).
@@ -371,17 +371,17 @@ Comparing quadrature phasing ($\Delta\Phi = 90^\circ$) against in-phase flapping
 \setlength{\tabcolsep}{5.2pt}
 \begin{tabular}{@{}lcccccc@{}}
 \toprule
-Flight Regime$^\dagger$ & \multicolumn{3}{c}{Gyroscope ($>25\,\mathrm{Hz}$, $\mathrm{rad/s}$)} & \multicolumn{3}{c}{Accelerometer ($>25\,\mathrm{Hz}$, $\mathrm{m/s^2}$)} \\
+Flight Regime & \multicolumn{3}{c}{Gyroscope ($>25\,\mathrm{Hz}$, $\mathrm{rad/s}$)} & \multicolumn{3}{c}{Accelerometer ($>25\,\mathrm{Hz}$, $\mathrm{m/s^2}$)} \\
 \cmidrule(lr){2-4}\cmidrule(lr){5-7}
  & Raw Energy Share / RMS & Filtered RMS & PSD Atten.$^*$ & Raw Energy Share / RMS & Filtered RMS & PSD Atten.$^*$ \\
 \midrule
-Hover $12\,\mathrm{Hz}$ Anti-Phase & $1.07\%$ / $0.119$ & $0.013$ & $87.5\times$ ($19.4\,\mathrm{dB}$) & $77.37\%$ / $9.76$ & $1.67$ & $34.3\times$ ($15.3\,\mathrm{dB}$) \\
-Gust High-Thrust $15\,\mathrm{Hz}$ & $7.59\%$ / $0.317$ & $0.056$ & $32.5\times$ ($15.1\,\mathrm{dB}$) & $29.75\%$ / $6.44$ & $0.98$ & $43.4\times$ ($16.4\,\mathrm{dB}$) \\
+Hover Anti-Phase ($14.0\,\mathrm{Hz}$) & $1.07\%$ / $0.119$ & $0.013$ & $87.5\times$ ($19.4\,\mathrm{dB}$) & $77.37\%$ / $9.76$ & $1.67$ & $34.3\times$ ($15.3\,\mathrm{dB}$) \\
+Gust High-Thrust ($13.8\,\mathrm{Hz}$ avg.) & $7.59\%$ / $0.317$ & $0.056$ & $32.5\times$ ($15.1\,\mathrm{dB}$) & $29.75\%$ / $6.44$ & $0.98$ & $43.4\times$ ($16.4\,\mathrm{dB}$) \\
 Quadrature $15.5\,\mathrm{Hz}$ ($\Delta\Phi{=}90^\circ$) & $1.52\%$ / $0.170$ & $0.021$ & $64.8\times$ ($18.1\,\mathrm{dB}$) & $6.81\%$ / $5.30$ & \textbf{0.33} & \textbf{255.9$\times$ (24.1\,dB)} \\
 In-Phase $15.5\,\mathrm{Hz}$ ($\Delta\Phi{=}0^\circ$) & $93.93\%$ / $0.441$ & $0.061$ & $52.5\times$ ($17.2\,\mathrm{dB}$) & $17.20\%$ / $11.09$ & $1.31$ & $71.6\times$ ($18.6\,\mathrm{dB}$) \\
 \bottomrule
 \end{tabular}\\[2pt]
-\parbox{0.92\textwidth}{\scriptsize $^*$Ratio of absolute $>25\,\mathrm{Hz}$ power spectral density integrals ($\int_{25}^{250} S_{\mathrm{raw}}(f)\,df / \int_{25}^{250} S_{\mathrm{filt}}(f)\,df$). Raw Energy Share denotes the $>25\,\mathrm{Hz}$ fraction of raw AC PSD. $^\dagger$Closed-loop mean flapping frequencies: $14.0\,\mathrm{Hz}$ (Hover $12\,\mathrm{Hz}$ Anti-Phase), $13.8\,\mathrm{Hz}$ (Gust High-Thrust $15\,\mathrm{Hz}$), and $15.5\,\mathrm{Hz}$ (Quadrature and In-Phase).}
+\parbox{0.92\textwidth}{\scriptsize $^*$Ratio of absolute $>25\,\mathrm{Hz}$ power spectral density integrals ($\int_{25}^{250} S_{\mathrm{raw}}(f)\,df / \int_{25}^{250} S_{\mathrm{filt}}(f)\,df$). Raw Energy Share denotes the $>25\,\mathrm{Hz}$ fraction of raw AC PSD. In anti-phase hover ($14.0\,\mathrm{Hz}$), the $2f = 28.0\,\mathrm{Hz}$ second harmonic lies directly above the $25\,\mathrm{Hz}$ Nyquist limit, accounting for the $77.37\%$ raw above-Nyquist accelerometer energy share.}
 \end{table*}
 
 \section{Discussion, Limitations, and Deployment Footprint}

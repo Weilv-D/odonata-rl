@@ -91,7 +91,7 @@ Four-wing reciprocating inertia and unsteady lift inject strong second-harmonic 
 2. **Time-Scale-Separated Attitude Loop & Adaptive Notch Filter**: Decoupled outer-loop lateral/longitudinal acceleration tracking and inner-loop pitch/roll PD control preserve a 3:1 inner-to-outer time-scale separation ($k_{p,\mathrm{pitch}} = 110$, $k_{d,\mathrm{pitch}} = 13$; $k_{p,\mathrm{roll}} = 95$, $k_{d,\mathrm{roll}} = 14.5$; rate clamps $3.2$ and $4.5\,\mathrm{rad/s}$), maintaining $\ge 17^\circ$ pitch and $\ge 46^\circ$ roll safety margin below crash limits. Body Euler rates pass through an adaptive 2nd-order Direct Form I digital notch filter ($Q = 2.5$) tuned online to active flapping frequency $f \in [6, 18]\,\mathrm{Hz}$ and smoothly bypassed below $5\,\mathrm{Hz}$ during gliding.
 3. **Cholesky WLS Allocation & Hysteresis Glide Latch**: Linearized effectiveness Jacobians map desired wrench increments $(\Delta F_y, \Delta M_x, \Delta M_y, \Delta M_z)$ to the four wing-pitch servos and two abdomen actuators with abdomen-routed yaw (avoiding wing-differential yaw sign reversal near $U \approx 0.8\,\mathrm{m/s}$) and $(1 - \alpha_{\mathrm{RL}})$-relaxed anti-windup integrators. A Schmitt-trigger hysteresis latch engages $f = 0\,\mathrm{Hz}$ gliding cleanly without chatter.
 
-Under evaluation seed 999 ($200$ episodes/task), this standalone controller achieves **100.0%** survival on all four tasks under nominal sensor noise (`0.032, 0.194, 0.203, 0.760 m` on T0–T3) and **100.0% / 99.0% / 100.0% / 90.5%** survival under full domain randomization and gusts.
+Under evaluation seed 999 ($200$ episodes/task), this standalone controller achieves **100.0%** survival on all four tasks under nominal sensor noise ($0.032, 0.194, 0.203, 0.760\,\mathrm{m}$ on T0–T3) and **100.0% / 99.0% / 100.0% / 90.5%** survival under full domain randomization and gusts.
 
 ### 3.3 Pure 8-DoF Asymmetric Recurrent Residual Architecture
 
@@ -154,6 +154,8 @@ Fitting an identical offline Ridge linear probe ($\lambda = 0.1$, $13{,}824$ tra
 | $0.75$ | $0.020$ | $0.126 / 8.51$ | $0.016$ | $0.051 / 100.0$ | $2174.4$ |
 | **$1.00$** | **$0.016$** | **$0.122 / 8.36$** | **$0.014$** | **$0.043 / 100.0$** | **$2195.6$** |
 
+*Note*: T0 and T2 maintain $100.0\%$ survival across all $\alpha_{\mathrm{RL}} \in [0, 1]$; T1 improves from $99.0\%$ at $\alpha_{\mathrm{RL}} = 0$ to $100.0\%$ for all $\alpha_{\mathrm{RL}} \ge 0.25$.
+
 Sudden mid-flight authority disengagement ($\alpha_{\mathrm{RL}}: 1 \to 0$ at $t_{\mathrm{sw}} = 2.8, 3.5, 5.0, 4.0\,\mathrm{s}$ for T0–T3, evaluated over the $[-1\,\mathrm{s}, +2\,\mathrm{s}]$ transient window) achieves **100.0%** survival on T0, T1, and T2 ($95\%$ CI $[98.17, 100.0]\%$, peak altitude excursions $0.18, 0.29, 0.12\,\mathrm{m}$) and **92.5%** on T3 under active $70\%$ servo failure ($95\%$ CI $[87.93, 95.74]\%$, $0.18\,\mathrm{m}$ excursion)—**98.1% overall** ($785/800$ episodes).
 
 ![Figure 4: Continuous authority blending and mid-flight fallback](figures/fig4_safety_fallback.png)
@@ -203,14 +205,14 @@ $^\star$Pre-specified standard 300-update budget (matches Section 4.1 row $\math
 
 ### 4.6 $500\,\mathrm{Hz}$ Pure-AC IMU Anti-Aliasing Verification
 
-| Flight Regime$^\dagger$ | Gyro Raw $>25\,\mathrm{Hz}$ Share / RMS | Gyro Filt. RMS | Gyro PSD Atten.$^*$ | Accel Raw $>25\,\mathrm{Hz}$ Share / RMS | Accel Filt. RMS | Accel PSD Atten.$^*$ |
+| Flight Regime | Gyro Raw $>25\,\mathrm{Hz}$ Share / RMS | Gyro Filt. RMS | Gyro PSD Atten.$^*$ | Accel Raw $>25\,\mathrm{Hz}$ Share / RMS | Accel Filt. RMS | Accel PSD Atten.$^*$ |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Hover $12\,\mathrm{Hz}$ Anti-Phase | $1.07\%$ / $0.119$ | $0.013$ | $87.5\times$ ($19.4\,\mathrm{dB}$) | $77.37\%$ / $9.76$ | $1.67$ | $34.3\times$ ($15.3\,\mathrm{dB}$) |
-| Gust High-Thrust $15\,\mathrm{Hz}$ | $7.59\%$ / $0.317$ | $0.056$ | $32.5\times$ ($15.1\,\mathrm{dB}$) | $29.75\%$ / $6.44$ | $0.98$ | $43.4\times$ ($16.4\,\mathrm{dB}$) |
+| Hover Anti-Phase ($14.0\,\mathrm{Hz}$) | $1.07\%$ / $0.119$ | $0.013$ | $87.5\times$ ($19.4\,\mathrm{dB}$) | $77.37\%$ / $9.76$ | $1.67$ | $34.3\times$ ($15.3\,\mathrm{dB}$) |
+| Gust High-Thrust ($13.8\,\mathrm{Hz}$ avg.) | $7.59\%$ / $0.317$ | $0.056$ | $32.5\times$ ($15.1\,\mathrm{dB}$) | $29.75\%$ / $6.44$ | $0.98$ | $43.4\times$ ($16.4\,\mathrm{dB}$) |
 | Quadrature $15.5\,\mathrm{Hz}$ ($\Delta\Phi{=}90^\circ$) | $1.52\%$ / $0.170$ | $0.021$ | $64.8\times$ ($18.1\,\mathrm{dB}$) | $6.81\%$ / $5.30$ | **$0.33$** | **$255.9\times$ ($24.1\,\mathrm{dB}$)** |
 | In-Phase $15.5\,\mathrm{Hz}$ ($\Delta\Phi{=}0^\circ$) | $93.93\%$ / $0.441$ | $0.061$ | $52.5\times$ ($17.2\,\mathrm{dB}$) | $17.20\%$ / $11.09$ | $1.31$ | $71.6\times$ ($18.6\,\mathrm{dB}$) |
 
-*Notes*: Gyro RMS in $\mathrm{rad/s}$, Accel RMS in $\mathrm{m/s^2}$; Raw Share is the $>25\,\mathrm{Hz}$ fraction of raw AC PSD. $^*$Ratio of absolute $>25\,\mathrm{Hz}$ PSD integrals ($\int_{25}^{250} S_{\mathrm{raw}}(f)\,df / \int_{25}^{250} S_{\mathrm{filt}}(f)\,df$). $^\dagger$Closed-loop mean flapping frequencies: $14.0\,\mathrm{Hz}$ (row 1), $13.8\,\mathrm{Hz}$ (row 2), and $15.5\,\mathrm{Hz}$ (rows 3–4). Quadrature phasing ($\Delta\Phi = 90^\circ$) cancels the $2f = 31\,\mathrm{Hz}$ vertical recoil harmonic, cutting post-filter $>25\,\mathrm{Hz}$ acceleration RMS by **$4.0\times$** ($1.31 \to 0.33\,\mathrm{m/s^2}$).
+*Notes*: Gyro RMS in $\mathrm{rad/s}$, Accel RMS in $\mathrm{m/s^2}$; Raw Share is the $>25\,\mathrm{Hz}$ fraction of raw AC PSD. $^*$Ratio of absolute $>25\,\mathrm{Hz}$ PSD integrals ($\int_{25}^{250} S_{\mathrm{raw}}(f)\,df / \int_{25}^{250} S_{\mathrm{filt}}(f)\,df$). In anti-phase hover ($14.0\,\mathrm{Hz}$), the $2f = 28.0\,\mathrm{Hz}$ second harmonic lies directly above the $25\,\mathrm{Hz}$ Nyquist limit, explaining the $77.37\%$ raw above-Nyquist accelerometer energy share. Quadrature phasing ($\Delta\Phi = 90^\circ$) cancels the $2f = 31\,\mathrm{Hz}$ vertical recoil harmonic, cutting post-filter $>25\,\mathrm{Hz}$ acceleration RMS by **$4.0\times$** ($1.31 \to 0.33\,\mathrm{m/s^2}$).
 
 ![Figure 8: 500 Hz pure-AC IMU anti-aliasing verification](figures/fig8_imu_antialiasing.png)
 *Figure 8: Four-regime $500\,\mathrm{Hz}$ pure-AC IMU anti-aliasing PSD attenuation ($32.5\times\text{--}255.9\times$) and quadrature $4.0\times$ recoil cancellation.*

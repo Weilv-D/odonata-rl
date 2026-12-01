@@ -1,0 +1,431 @@
+\documentclass[letterpaper, 10pt, journal]{IEEEtran}
+
+\usepackage[UTF8, scheme=plain, fontset=windows]{ctex}
+\setmainfont{Times New Roman}
+\usepackage{amsmath,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{cite}
+\usepackage{placeins}
+\usepackage[hidelinks]{hyperref}
+
+% 中文期刊排版细节：中文化标题名与双栏浮动体平衡控制
+\renewcommand{\abstractname}{摘要}
+\renewcommand{\IEEEkeywordsname}{关键词}
+\renewcommand{\figurename}{图}
+\renewcommand{\tablename}{表}
+\renewcommand{\refname}{参考文献}
+
+\renewcommand{\topfraction}{0.75}
+\renewcommand{\bottomfraction}{0.45}
+\renewcommand{\dbltopfraction}{0.68}
+\renewcommand{\textfraction}{0.18}
+\renewcommand{\floatpagefraction}{0.80}
+\renewcommand{\dblfloatpagefraction}{0.80}
+\setcounter{topnumber}{2}
+\setcounter{bottomnumber}{1}
+\setcounter{dbltopnumber}{2}
+\setlength{\dblfloatsep}{8pt plus 2pt minus 2pt}
+\setlength{\dbltextfloatsep}{9pt plus 2pt minus 2pt}
+\setlength{\floatsep}{8pt plus 2pt minus 2pt}
+\setlength{\textfloatsep}{9pt plus 2pt minus 2pt}
+
+\markboth{ODONATA-M200 技术论文（中文版）}%
+{ODONATA-M200：面向 8 自由度仿生四翼蜻蜓扑翼机的物理先验非对称循环残差控制}
+
+\title{ODONATA-M200：面向 8 自由度仿生四翼蜻蜓扑翼机的物理先验非对称循环残差控制}
+
+\author{ODONATA-M200 自主飞行机器人研究组%
+\thanks{本文所述多保真空气动力学仿真、台架系统辨识、GPU 向量化强化学习、基准评测与三维数字孪生控制台全部源码均包含于 ODONATA-M200 开源代码仓库。}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+仿生四翼蜻蜓扑翼机能够在单一 $200\,\mathrm{g}$ 机体上统一实现敏捷悬停、反相扑翼减振、串列尾涡旋涡回收与无动力滑翔，但其强耦合非定常气动力、扑翼惯性反冲以及 8 自由度欠定/过驱动混合执行机制对传统模型自驾仪与端到端学习控制均构成严峻挑战。本文提出 \textbf{ODONATA-M200}——一套面向 $0.66\,\mathrm{m}$ 翼展四翼扑翼机的物理先验建模、台架辨识与非对称循环残差强化学习一体化框架。首先，基于离线三维非定常涡格法（UVLM）标定串列前后翼尾涡下洗与最优巡航相位差（$\Delta\Phi^* = 71.3^\circ$），构建 GPU 向量化 $500\,\mathrm{Hz}$ 六自由度 $C^\infty$ 非定常叶素理论（UBET）仿真器，完整耦合倾斜拍动平面气动投影、Berman--Wang $C^\infty$ 翻翼波形、前缘涡升力、附加质量与旋转环量项、分数延迟尾涡平流、四翼惯性反冲、地面效应与 2S 锂电池电热动力学，并配套 12 点台架测力与舵机系统辨识基准验证（升力拟合 $R^2 = 0.9990$，均方根误差 $0.020\,\mathrm{N}$）。其次，基于辨识动力学综合独立运行的模型经典控制器，集成 8 速配平表、Cholesky 加权最小二乘（WLS）控制分配、扑频自适应二阶数字陷波器与施密特滞环滑翔锁存，并与强化学习策略共享同一 $500\,\mathrm{Hz}$ Butterworth 抗混叠传感流（超奈奎斯特频段功率衰减 $32.5\times\text{--}255.9\times$）。再次，在既定 300 轮更新（$78.6\,\mathrm{M}$ 控制步）标准预算下，训练 $36{,}456$ 参数的非对称循环（\textsc{GRU-H20}）纯 8 自由度残差策略，以 $50\,\mathrm{Hz}$ 摄入 $0.40\,\mathrm{s}$ 机载历史窗口（$\mathbb{R}^{820}$），配合仅用于训练的特权 Critic（$\mathbb{R}^{851}$）、离线联合监督辅助物理估计头、滑翔零频残差掩码及连续权限混合增益 $\alpha_{\mathrm{RL}} \in [0, 1]$。在独立测试种子（seed 999、每任务 200 局）覆盖强阵风悬停、全包线过渡滑翔、三维敏捷八字机动及失速叠加 70\% 单舵机故障的四任务基准中，所提残差控制器取得 \textbf{全四任务 100.0\% 存活率}（95\% Clopper--Pearson 置信区间 $[98.17, 100.0]\%$），三维均位置误差较经典控制器降低 \textbf{7.2 倍}（$0.3535 \to 0.0488\,\mathrm{m}$），四任务均功耗由 $12.20$ 降至 $10.67\,\mathrm{W}$，T1 全包线功耗降低 \textbf{16.4\%}（$10.00 \to 8.36\,\mathrm{W}$），且翼根舵机变化率均方根在全部学习策略中最低（$291.2^\circ/\mathrm{s}$）。在 11 项分布外（OOD）极限压力测试（2,200 局）中，其平均存活率达 \textbf{99.95\%}（10/11 项 100\%，最差 99.5\%），显著优于经典底座（85.32\%）与端到端纯强化学习参照（98.86\%，未见 $4.5\,\mathrm{m/s}$ 阵风跌至 92.5\%），同时支持向经典底座的无级连续回退（中段瞬间切回总存活率 98.1\%）。
+\end{abstract}
+
+\begin{IEEEkeywords}
+仿生飞行机器人，扑翼微小型飞行器，残差强化学习，非定常空气动力学，容错飞行控制，系统辨识。
+\end{IEEEkeywords}
+
+\section{引言}
+四翼蜻蜓目昆虫在生物飞行器中占据独特生态位。通过独立调节串列前后翼相位差（$\Delta\Phi \in [0^\circ, 180^\circ]$），单一 $200\,\mathrm{g}$ 机体即可在同相高推力机动（$\Delta\Phi \approx 0^\circ$）、反相低振悬停（$\Delta\Phi \approx 180^\circ$）、尾涡辅助前飞巡航（$\Delta\Phi \approx 70^\circ\text{--}90^\circ$）与零频无动力滑翔（$f = 0\,\mathrm{Hz}$）之间连续切换~\cite{usherwood2008,wang2004,berman2007}。将这种跨模态飞行能力转化为自主机器人飞行控制~\cite{karasek2018,ma2013}，必须同时破解四项紧耦合难题：
+\begin{enumerate}
+    \item \emph{跨包线非定常串列气动建模}：四翼飞行横跨零空速前缘涡（LEV）悬停、前翼尾涡周期冲击后翼的前飞过渡以及固定翼滑翔（升阻比 $L/D = 6.20$），要求翻翼运动学具备 $C^\infty$ 光滑性并在 $U \to 0$ 处保持严格帧一致。
+    \item \emph{扑翼惯性反冲与 IMU 混叠}：在 $f \in [12, 16.5]\,\mathrm{Hz}$ 扑动频率下，往复翅面注入强烈的一阶与二阶谐波加速度（$24\text{--}33\,\mathrm{Hz}$）。若 $50\,\mathrm{Hz}$ 控制律（奈奎斯特频率 $25\,\mathrm{Hz}$）直接采样，二阶谐波能量将直接折叠混叠进入低频姿态控制带，必须在 $500\,\mathrm{Hz}$ 底层传感速率执行抗混叠滤波。
+    \item \emph{外部扰动与执行器故障的部分可观性}：轻量机载航电无法直接测量三维阵风、质量/气动效率漂移或单翼舵机效能退化，需依托紧凑时序编码器从机载传感历史中隐式辨识潜在物理状态~\cite{kumar2021}。
+    \item \emph{安全性与标称最优性的帕累托权衡}：端到端纯强化学习虽可压低标称跟踪误差，却缺乏向物理自驾仪的连续回退能力，易违背被动滑翔节能纪律，并在未见极限阵风与舵机高频摆速方面暴露短板~\cite{johannink2019,silver2018}。
+\end{enumerate}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.95\textwidth]{figures/fig1_system_architecture.pdf}
+\caption{ODONATA-M200 端到端物理建模、抗混叠传感与残差控制架构。离线三维 Katz--Plotkin UVLM 与 12 点台架系统辨识（$R^2 = 0.9990$）标定 $500\,\mathrm{Hz}$ 六自由度 $C^\infty$ UBET 动力学模型；机载 IMU 经 $500\,\mathrm{Hz}$ 二阶 Butterworth 抗混叠滤波（$f_c = 12\,\mathrm{Hz}$）后，以完全相同的 $50\,\mathrm{Hz}$ 采样流同时输入辨识经典控制底座与 $36{,}456$ 参数的 \textsc{GRU-H20} 纯 8 自由度残差执行器。虚线框内辅助物理估计头与特权 Critic 仅参与离线训练，部署时剔除；连续权限混合增益 $\alpha_{\mathrm{RL}} \in [0, 1]$ 与滑翔零频掩码保证在 $\alpha_{\mathrm{RL}} = 0$ 时精确恢复经典控制。}
+\label{fig:arch}
+\end{figure*}
+
+针对上述挑战，本文构建了一套端到端可复现的 \textbf{ODONATA-M200} 技术栈（图~\ref{fig:arch}），核心贡献归纳如下：
+\begin{itemize}
+    \item \emph{多保真 $C^\infty$ 串列气动仿真与台架系统辨识}：结合离线三维自由尾涡 UVLM 求解器~\cite{katz2001} 与 GPU 向量化 $500\,\mathrm{Hz}$ 六自由度 UBET 引擎，引入倾斜拍动平面投影、Berman--Wang $C^\infty$ 翻翼波形~\cite{berman2007}、解析附加质量俯仰加速度项、分数延迟尾涡环缓与 2S 锂电池电热模型，并建立 12 点测力与舵机 FOPDT 台架辨识基准（$R^2 = 0.9990$）。
+    \item \emph{共享滤波传感上的辨识模型经典控制器}：由 8 速配平表、Cholesky WLS 分配器、扑频自适应 Direct Form~I 数字陷波器与施密特滞环滑翔锁存构成独立飞控底座，在全 DR 含噪基准下 T0--T2 存活率达 $99.0\%\text{--}100.0\%$、70\% 故障任务达 $90.5\%$，并与学习策略严格共享同一滤波传感样本。
+    \item \emph{纯 8 自由度非对称循环残差控制架构}：紧凑的 $36{,}456$ 参数 \textsc{GRU-H20} 执行器输出零初始化有界残差，按 $\mathbf{u}_{\mathrm{tot}} = \mathrm{clip}(\mathbf{u}_{\mathrm{base}} + \alpha_{\mathrm{RL}}(\mathbf{m}_g \odot \mathbf{s}_{\mathrm{res}} \odot \mathbf{a}_{\mathrm{res}}))$ 直接叠加，训练期由特权非对称 Critic（$\mathbb{R}^{851}$）~\cite{pinto2018} 与离线辅助物理估计头联合引导~\cite{kumar2021}。
+    \item \emph{等参数 7 变体受控消融、线性探针表征分析、11 项 OOD 压测与过训练研究}：在严格对齐参数规模（$36{,}004\text{--}36{,}808$）与既定 300 轮预算下，系统拆解纯 RL 对比（$\mathrm{M1}$）、辅助物理监督（$\mathrm{M2}$ 冻结特征线性探针）、Critic 对称性（$\mathrm{M3}$）、时序历史（$\mathrm{M4}$）及循环/卷积编码器（$\mathrm{M5}/\mathrm{M6}$），并完成连续回退、2,200 局 OOD 压力测试及 $300 \to 700$ 轮渐近过训练分析。
+    \item \emph{纯交流抗混叠频谱验证与三维实时数字孪生}：四工况 $500\,\mathrm{Hz}$ 频谱实验证实超奈奎斯特功率衰减 $32.5\times\text{--}255.9\times$ 及正交相位（$90^\circ$）二倍频反冲对消 $4.0\times$，整套系统部署于支持多策略实时热切换、8 通道 SBUS/CRSF 遥控与隔离风洞台架的三维飞控测试平台。
+\end{itemize}
+
+\section{机体建模与多保真非定常空气动力学}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.94\textwidth]{figures/fig2_uvlm_phase_calibration.pdf}
+\caption{多保真气动标定与台架系统辨识结果：(a) 三维 Katz--Plotkin UVLM 巡航升力随前后翼相位差变化曲线（最优相位 $\Delta\Phi^* = 71.3^\circ$）；(b) 反相扑翼升力脉动抑制（$0^\circ \to 180^\circ$ 下降 $68.7\%$）与诱导功率因子（IPF）权衡；(c) 12 点台架测力合成系统辨识参数恢复（$R^2 = 0.9990$，升力 RMSE $0.020\,\mathrm{N}$，功率 RMSE $0.234\,\mathrm{W}$）及 8 速配平气动功率曲线（$11.99 \to 6.32\,\mathrm{W}$）。}
+\label{fig:uvlm_sysid}
+\end{figure*}
+
+\subsection{总体参数与 8 自由度周期包络执行机制}
+ODONATA-M200 翼展 $0.66\,\mathrm{m}$、整机质量 $200\,\mathrm{g}$（重力 $W = 1.962\,\mathrm{N}$），翼载荷 $20.6\,\mathrm{N/m^2}$，串列前后翼根距 $0.114\,\mathrm{m}$（表~\ref{tab:airframe_specs}）。控制器以 $50\,\mathrm{Hz}$ 输出 8 自由度周期包络指令向量：
+\begin{equation}
+\mathbf{u} = \big[f,\; \Delta\Phi,\; \theta_{\mathrm{FL}},\; \theta_{\mathrm{FR}},\; \theta_{\mathrm{HL}},\; \theta_{\mathrm{HR}},\; \delta_{\mathrm{p}},\; \delta_{\mathrm{y}}\big]^\top \in \mathbb{R}^8,
+\label{eq:action}
+\end{equation}
+依次包含集体扑动频率 $f \in [0, 16.5]\,\mathrm{Hz}$、电子控制后翼相位超前角 $\Delta\Phi \in [0^\circ, 180^\circ]$、四枚独立翼根变距舵机 $\theta_i \in [-35^\circ, +35^\circ]$ 以及两自由度七节仿生腹部舵偏（俯仰 $\delta_{\mathrm{p}}$、偏航 $\delta_{\mathrm{y}} \in [-25^\circ, +25^\circ]$）。底层 $500\,\mathrm{Hz}$ 连续相位中枢模式发生器（CPG）与电子锁相环（PLL）无跳变积分前后曲柄相位 $(\psi_f, \psi_h)$，并由一阶惯性加纯滞后（FOPDT）舵机模型施加实测带宽与延迟约束（$\tau_s = 25.07\,\mathrm{ms}$，$t_d = 12\,\mathrm{ms}$）。
+
+\begin{table}[t]
+\centering
+\caption{ODONATA-M200 机体、执行机构与航电规格参数}
+\label{tab:airframe_specs}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}ll@{}}
+\toprule
+参数项 & 指标 / 规格 \\
+\midrule
+翼展 / 整机质量 / 重力 & $0.66\,\mathrm{m}$ / $200\,\mathrm{g}$ / $1.962\,\mathrm{N}$ \\
+单侧前翼 / 后翼展长 & $0.305\,\mathrm{m}$ / $0.285\,\mathrm{m}$（拍动平面倾角 $\beta_s = 32^\circ$） \\
+翼载荷 / 串列根距 & $20.6\,\mathrm{N/m^2}$ / $0.114\,\mathrm{m}$ \\
+转动惯量 $(I_{xx}, I_{yy}, I_{zz})$ & $(2.10, 3.50, 1.40)\times 10^{-3}\,\mathrm{kg\cdot m^2}$ \\
+扑频与相位包络 & $f \in [0, 16.5]\,\mathrm{Hz}$，$\Delta\Phi \in [0^\circ, 180^\circ]$ \\
+翼根变距 / 腹部限幅 & $\theta_i \in [-35^\circ, 35^\circ]$，$\delta_{\mathrm{p,y}} \in [-25^\circ, 25^\circ]$ \\
+舵机 FOPDT（辨识值） & $\tau_s = 25.07\,\mathrm{ms}$，$t_d = 12\,\mathrm{ms}$（带宽 $6.35\,\mathrm{Hz}$） \\
+电源 / IMU / 控制频率 & 2S $450\,\mathrm{mAh}$ LiPo / $500\,\mathrm{Hz}$ LPF / $50\,\mathrm{Hz}$ 策略 \\
+部署执行器（\textsc{GRU-H20}） & $36{,}456$ 参数（约 $400\,\mathrm{k}$ MACs/步） \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{三维自由尾涡 UVLM 标定与 \texorpdfstring{$C^\infty$}{C-infinity} 六自由度 UBET 模型}
+为在满足 GPU 强化学习高吞吐需求的同时忠实保留串列气动干涉，本文耦合离线三维 Katz--Plotkin UVLM 求解器~\cite{katz2001} 与 $500\,\mathrm{Hz}$ GPU 向量化六自由度 UBET 仿真器（单翼 $N_s = 12$ 展向条带）。在巡航（$U_\infty = 5.5\,\mathrm{m/s}$）与悬停（$U_\infty = 0\,\mathrm{m/s}$）下对 $\Delta\Phi \in [0^\circ, 180^\circ]$ 全范围扫频，获得用于仿真器的标称串列气动标定参数（图~\ref{fig:uvlm_sysid}(a)--(b)）：
+\begin{itemize}
+    \item \emph{最优巡航相位}：周期平均总升力在 $\Delta\Phi^* = \mathbf{71.3^\circ}$ 处达峰，对应 UVLM 标定尾涡下洗增益 $g_{\mathrm{wake}} = 0.4674$、旋涡回收增益 $g_{\mathrm{swirl}} = 0.0718$、相位带宽 $58.0^\circ$，与自然界蜻蜓前飞相位区间吻合~\cite{usherwood2008}。
+    \item \emph{反相扑翼减振}：由同相（$\Delta\Phi = 0^\circ$）切换至反相（$\Delta\Phi = 180^\circ$）可使巡航升力脉动 RMS 降低 $\mathbf{68.7\%}$，垂向翅面惯性反冲 RMS 降低 $\mathbf{82.3\%}$。
+\end{itemize}
+
+在 $500\,\mathrm{Hz}$ UBET 引擎内部，各展向条带统一在倾斜拍动平面坐标系（Frame~S，相对机体倾角 $\beta_s = 32^\circ$）内投影当地气流：$\theta_{\mathrm{loc},s} = \theta_{\mathrm{loc}} - \beta_s$、$u_{\mathrm{chord}} = u_{\mathrm{in}}\cos\theta_{\mathrm{loc},s} - w_{\mathrm{up}}\sin\theta_{\mathrm{loc},s}$，从而确保风洞系留配平、零空速悬停与无动力静态滑翔（$6.8\,\mathrm{m/s}, f = 0\,\mathrm{Hz}$ 下升阻比 $L/D = \mathbf{6.20}$）严格自洽。翼面翻转角遵循 $C^\infty$ 光滑的 Berman--Wang~\cite{berman2007} 双曲正切波形：
+\begin{equation}
+\eta(\psi) = \frac{\tanh(C_\eta \sin\psi)}{\tanh(C_\eta)}, \quad h(\psi) = \frac{S - P}{2} - \frac{P + S}{2}\,\eta(\psi),
+\label{eq:berman_wang}
+\end{equation}
+其中波形陡度 $C_\eta \in [0.5, 2.0]$ 随飞行状态在巡航准正弦（$0.5$）与悬停端部集中翻转（$2.0$）间平滑过渡，$(P, S)$ 为前扑俯仰与后扑仰角幅值。解析一阶与二阶导数 $(\dot{\theta}, \ddot{\theta})$ 直接驱动平动前缘涡升力~\cite{wang2004}、旋转环量升力（$C_{\mathrm{rot}} = 0.65$）~\cite{sane2002} 及弦向附加质量反作用力（$-\frac{1}{4}\pi\rho c^2 \ddot{\theta}$，比例系数 $0.45$）。前翼至后翼尾涡平流采用分数延迟环形缓冲区线性插值，跨 $U = 0$ 处气动斜率跳变仅 $7\times 10^{-4}\,\mathrm{N/(m/s)}$，自由悬停与系留悬停升力/推力偏差分别仅 $+1.7\,\mathrm{mN}$ 与 $-0.1\,\mathrm{mN}$。模型进一步集成四翼惯性反冲、无奇异起落架接触、近地气垫效应、Dryden 大气湍流与 2S $450\,\mathrm{mAh}$ 锂电池电热耦合放电。经 CUDA 图编译加速（与急切执行最大绝对误差 $0.00$），4,096 并行环境下仿真吞吐达 $39{,}318\,\mathrm{RL\,steps/s}$（笔记本 RTX~4070）与 $68{,}369\,\mathrm{RL\,steps/s}$（NVIDIA~A10）。
+
+\subsection{台架舵机与 12 点测力系统辨识验证}
+为在实物迁移前检验台架参数辨识流程的可辨识性并确定物理域随机化（DR）边界，本文构建了含测量噪声的六维系留天平与翼根编码器合成台架辨识基准。为避免先验泄漏、严格检验偏离标称工况时的参数恢复能力，12 点合成测力验证特意将待辨识对象扰动至独立于第~II-B 节 UVLM 标定值（$g_{\mathrm{wake}} = 0.4674, g_{\mathrm{swirl}} = 0.0718$）的偏标称真值（$k_{C_L} = 0.91, C_{T,\mathrm{LEV}} = 1.92, g_{\mathrm{wake}} = 0.51, g_{\mathrm{swirl}} = 0.18$）。多阶跃与扫频激励拟合将舵机 FOPDT 动力学精确恢复至 $\tau_s = 25.07 \pm 0.05\,\mathrm{ms}$、$t_d = 12 \pm 1\,\mathrm{ms}$、直流增益 $0.9852$、角度 RMSE $0.247^\circ$、$R^2 = \mathbf{0.99961}$；跨越悬停、过渡、巡航与滑翔 12 组工况的非线性最小二乘辨识恢复得 $k_{C_L} = 0.8847$、$C_{T,\mathrm{LEV}} = 1.936$、$g_{\mathrm{wake}} = 0.4838$、$g_{\mathrm{swirl}} = 0.202$，升力拟合 $R^2 = \mathbf{0.99898}$、升力 RMSE $0.0200\,\mathrm{N}$、功率 RMSE $0.2338\,\mathrm{W}$（图~\ref{fig:uvlm_sysid}(c)），直接为后续 DR 区间设定提供物理依据。
+
+\section{抗混叠传感、模型经典底座与纯残差控制架构}
+
+\subsection{\texorpdfstring{$500\,\mathrm{Hz}$}{500 Hz} Butterworth 抗混叠传感前端}
+四翼往复运动在 $2f \in [24, 33]\,\mathrm{Hz}$ 产生显著二阶谐波机体加速度，严格高于 $50\,\mathrm{Hz}$ 控制环的 $25\,\mathrm{Hz}$ 奈奎斯特频率。为此，系统在每个 $500\,\mathrm{Hz}$ 物理子步对机体角速度 $\boldsymbol{\omega}$ 与比力加速度 $\mathbf{a}_{\mathrm{imu}}$ 执行二阶 Butterworth 低通滤波（截止频率 $f_c = 12\,\mathrm{Hz}$，阻尼比 $\zeta = 1/\sqrt{2}$）。经典控制器与强化学习策略严格共享同一 $50\,\mathrm{Hz}$ 滤波传感样本，保障对比公平性与硬件信号调理一致性。
+
+\subsection{基于辨识模型的经典控制器}
+本文直接由标定后的 UBET 动力学综合独立可飞行的模型经典控制器：
+\begin{enumerate}
+    \item \emph{8 速翼面平衡配平表}：在 $U \in \{0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 5.5\}\,\mathrm{m/s}$ 离线求解俯仰力矩为零且升重平衡（$L = W$）的稳态配平，气动功率随前飞速度由悬停 $11.99\,\mathrm{W}$ 单调下降至巡航 $6.32\,\mathrm{W}$，并配套解析无动力滑翔配平（$U = 6.8\,\mathrm{m/s}, f = 0\,\mathrm{Hz}, L/D = 6.20$）。
+    \item \emph{时间尺度分离姿态环与扑频自适应陷波器}：外环横向/纵向加速度跟踪与内环解耦俯仰/横滚 PD 控制保持 3:1 内外环时间尺度分离（$k_{p,\mathrm{pitch}} = 110, k_{d,\mathrm{pitch}} = 13$；$k_{p,\mathrm{roll}} = 95, k_{d,\mathrm{roll}} = 14.5$；角速率限幅 $3.2$ 与 $4.5\,\mathrm{rad/s}$），在坠机包线内保留 $\ge 17^\circ$ 俯仰与 $\ge 46^\circ$ 横滚安全裕度。为抑制一阶扑频振动串入姿态微分通道，机体欧拉角速率经由自适应二阶 Direct Form~I 数字陷波滤波器（品质因数 $Q = 2.5$），随实测扑频 $f \in [6, 18]\,\mathrm{Hz}$ 在线调谐中心频率，并在无动力滑翔（$f < 5\,\mathrm{Hz}$）时平滑旁路。
+    \item \emph{Cholesky WLS 分配与施密特滞环滑翔锁存}：基于各配平点线性化操纵效能雅可比矩阵，通过内联 Cholesky WLS 将期望力/力矩增量 $(\Delta F_y, \Delta M_x, \Delta M_y, \Delta M_z)$ 分配至四枚翼根变距舵机与两枚腹部舵机；偏航通道路由至腹部偏航舵（规避前飞 $U \approx 0.8\,\mathrm{m/s}$ 附近差动翼面偏航效能变号奇异性），抗饱和积分器按 $(1 - \alpha_{\mathrm{RL}})$ 平滑松弛；施密特滞环锁存器实现无抖振零频滑翔切换。
+\end{enumerate}
+
+在独立测试种子（seed 999，每任务 200 局）下，该独立经典控制器在标称含噪条件下取得 \textbf{全四任务 100.0\% 存活率}（T0--T3 均误差 $0.032, 0.194, 0.203, 0.760\,\mathrm{m}$），在全 DR 与强阵风条件下存活率达 \textbf{100.0\% / 99.0\% / 100.0\% / 90.5\%}，构筑了稳健可飞行的物理基座。
+
+\subsection{纯 8 自由度非对称循环残差控制架构}
+在每个 $50\,\mathrm{Hz}$ 控制步，策略接收长度为 $H = 20$ 帧（$0.40\,\mathrm{s}$）的机载历史堆栈。单帧 41 维观测 $\mathbf{o}_t \in \mathbb{R}^{41}$ 拼接机体系重力矢量 $\mathbf{g}_b \in \mathbb{R}^3$、滤波角速度 $\boldsymbol{\omega}_f \in \mathbb{R}^3$、滤波比力加速度 $\mathbf{a}_f \in \mathbb{R}^3$、机体系线速度 $\mathbf{v}_b \in \mathbb{R}^3$、精细与粗粒度相对位置误差（$\mathbb{R}^6$）、相对速度误差（$\mathbb{R}^3$）、$0.35\,\mathrm{s}$ 前瞻位置误差（$\mathbb{R}^3$）、偏航误差 $(\sin\Delta\psi, \cos\Delta\psi)$、目标空速、滑翔请求标志、位置控制模式标志、实际相位 $(\sin\Delta\Phi_{\mathrm{act}}, \cos\Delta\Phi_{\mathrm{act}})$、归一化实际扑频 $f_{\mathrm{act}}$、当前混合增益 $\alpha_{\mathrm{RL}}$ 及上一拍 8 维残差动作 $\mathbf{a}_{\mathrm{res},t-1} \in \mathbb{R}^8$（总计 $\mathbf{o}_{t-19:t} \in \mathbb{R}^{820}$，刻意略去高频拍动相位以避免步内混叠）。
+
+所提可部署执行器（$\mathrm{M0}$，\textsc{GRU-H20}，精确 \textbf{36,456} 参数）以单层 64 单元 GRU 加线性--ELU 投影将 20 步历史压缩为潜向量 $\mathbf{z}_t \in \mathbb{R}^{32}$，拼接 $[\mathbf{o}_t, \mathbf{z}_t] \in \mathbb{R}^{73}$ 后经 $[73 \to 96 \to 64 \to 8]$ 零初始化输出层 MLP 映射为有界 8 自由度残差 $\mathbf{a}_{\mathrm{res}} \in [-1, 1]^8$。总执行指令采用简洁的无门控纯残差混合律：
+\begin{equation}
+\mathbf{u}_{\mathrm{tot}} = \mathrm{clip}\!\Big(\mathbf{u}_{\mathrm{base}}(s_t) + \alpha_{\mathrm{RL}}\big(\mathbf{m}_g \odot \mathbf{s}_{\mathrm{res}} \odot \mathbf{a}_{\mathrm{res}}\big),\; \mathbf{u}_{\min},\; \mathbf{u}_{\max}\Big),
+\label{eq:mixer}
+\end{equation}
+其中残差权限尺度 $\mathbf{s}_{\mathrm{res}} = [3.5\,\mathrm{Hz},\, 40^\circ,\, 18^\circ{\times}4,\, 15^\circ{\times}2]^\top$，$\alpha_{\mathrm{RL}} \in [0, 1]$ 为连续权限增益（$\alpha_{\mathrm{RL}} = 0$ 时精确退回经典控制），滑翔零频掩码在经典滑翔锁存激活时置 $m_{g,0} = 0$，既约束策略严守零频无动力滑翔，又保留完整的气动姿态与轨迹微调能力。
+
+两条仅在训练阶段启用、部署前移除的辅助分支负责加速收敛与塑造隐式表征：
+\begin{itemize}
+    \item \emph{特权非对称 Critic}：$[851 \to 256 \to 256 \to 1]$ LayerNorm--ELU 价值网络拼接 31 维特权仿真状态——三维总风速（$\mathbb{R}^3$）、后翼尾涡下洗、四翼舵机健康度（$\mathbb{R}^4$）与卡滞偏置（$\mathbb{R}^4$）、五项物理 DR 缩放量 $(k_m, k_a, k_w, \Delta z_{\mathrm{CG}}, k_\tau)$、气动失速比、机械功率、四维任务独热编码及归一化 8 维经典底座指令 $\mathbf{u}_{\mathrm{base}}$，显著降低优势估计方差~\cite{pinto2018}。
+    \item \emph{离线联合监督辅助物理估计头}：线性读出层 $\hat{\mathbf{p}}_t = \mathbf{W}_{\mathrm{est}}\mathbf{z}_t \in \mathbb{R}^8$ 以权重 $\lambda_{\mathrm{est}} = 0.35$ 的均方误差损失联合回归可辨识物理量——三维外部风速 $\mathbf{w}$、等效推重比 $k_a / k_m$ 与四翼舵机健康度 $\mathbf{h} \in [0, 1]^4$，迫使共享循环潜向量 $\mathbf{z}_t$ 编码结构化的隐式系统辨识信息~\cite{kumar2021}。
+\end{itemize}
+
+\subsection{任务定义、奖励函数、训练规程与受控变体设计}
+评测体系涵盖四项 $10\,\mathrm{s}$（500 控制步）跨包线飞行任务：
+\begin{itemize}
+    \item \emph{T0（阵风悬停）}：在 $y = 2.0\,\mathrm{m}$ 高度定点悬停，承受三维 Dryden 湍流（$\sigma = 0.85\,\mathrm{m/s}$）、稳态侧风（$0.8\,\mathrm{m/s}$）与 $3.0\,\mathrm{m/s}$ 的 $1-\cos$ 阵风冲击（$t \in [2.0, 3.6]\,\mathrm{s}$）。
+    \item \emph{T1（全包线过渡与滑翔）}：由悬停加速至巡航（$0 \to 5.5\,\mathrm{m/s}$，$0\text{--}2\,\mathrm{s}$）、稳态巡航（$5.5\,\mathrm{m/s}$，$2\text{--}5\,\mathrm{s}$）、请求无动力滑翔（目标 $6.8\,\mathrm{m/s}$、下降率 $-0.30\,\mathrm{m/s}$，$t \in [5.0, 7.2)\,\mathrm{s}$）及减速恢复悬停（$7.2\text{--}10\,\mathrm{s}$）。
+    \item \emph{T2（三维敏捷八字轨迹）}：三维李萨如八字压坡度机动（$r_x = 2.4\,\mathrm{m}$、$r_z = 3.6\,\mathrm{m}$、$r_y = 0.40\,\mathrm{m}$、角频率 $\omega = 0.45\,\mathrm{rad/s}$），带 $0.35\,\mathrm{s}$ 转弯前瞻。
+    \item \emph{T3（失速改出与单舵机故障）}：以大迎角俯仰/横滚失速扰动初态（仰角 $+35.5^\circ$、滚转 $20^\circ$、初速 $3.2\,\mathrm{m/s}$）起飞，并于 $t = 1.5\,\mathrm{s}$ 突发 70\% 单翼舵机效能丧失（$h_i = 0.30$）伴随 $\pm 8^\circ$ 卡滞偏置。
+\end{itemize}
+
+每步密集奖励综合多尺度三维/走廊位置锁定（$1.6e^{-2.6 e_p} + 1.1e^{-0.45 e_p} - 0.35e_p$）、速度跟踪（$1.4e^{-1.1 e_v} - 0.14e_v$）、偏航对准（$0.65e^{-2 e_\psi}$）、姿态保正（$0.35e^{-1.6 e_{\mathrm{tilt}}}$）、分工况气动功耗惩罚（悬停/机动 $-0.010P$，巡航 $-0.032P$ 以激励尾涡旋涡回收）、失速惩罚（$-1.1 r_{\mathrm{stall}}$）、角速度阻尼（$-0.016\|\boldsymbol{\omega}\|^2$）、残差平滑正则（$-0.032\|\Delta\mathbf{a}_{\mathrm{res}}\|^2 - 0.008\|\mathbf{a}_{\mathrm{res}}\|^2$）、$+0.10$ 存活奖励与 $-15.0$ 坠机惩罚，并对有限时域超时截断实施无穷时域价值自举。
+
+\begin{table*}[t]
+\centering
+\caption{既定 300 轮预算受控消融对比（训练种子 42，测试种子 999，每任务 200 局，全 DR + 传感噪声）}
+\label{tab:ablation_300}
+\scriptsize
+\setlength{\tabcolsep}{2.2pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lccccccccc@{}}
+\toprule
+控制变体 & 参数量 & 四任务存活 & 均误差 & T0/T1/T2/T3 误差 & 均回报 & 四任务 / T1 功耗 & T1 滑翔 $f_{\mathrm{act}}$ / 零扑动$^\ddagger$ & 舵机摆速 / 饱和 & T3 切回 $1{\to}0$ \\
+ & & (\%) & (m) & (m) & & (W) & (Hz / \%) & ($^\circ/\mathrm{s}$ / \%) & (\%) \\
+\midrule
+经典控制底座 ($\alpha{=}0$) & --- & $97.4$ ($90.5_{\min}$) & $0.3535$ & $0.273 / 0.244 / 0.251 / 0.646$ & $1387.9$ & $12.20$ / $10.00$ & $5.23$ / $34.1$ & $169.7$ / $0.84$ & --- \\
+\midrule
+\textbf{M0 所提 GRU-H20} & $36{,}456$ & \textbf{100.0} & \textbf{0.0488} & $0.016 / 0.122 / 0.014 / 0.043$ & $2195.6$ & $10.67$ / $8.36$ & $4.11$ / $47.5$ & \textbf{291.2} / \textbf{0.07} & $92.5$ \\
+M2 无估计头 GRU-H20 & $36{,}456$ & $100.0$ & $0.0489$ & $0.017 / 0.120 / 0.015 / 0.044$ & $2193.5$ & $10.78$ / $9.06$ & $3.64$ / $53.6$ & $310.5$ / $0.17$ & $93.5$ \\
+M3 对称 Critic GRU-H20 & $36{,}456$ & $100.0$ & $0.0509$ & $0.017 / 0.119 / 0.016 / 0.052$ & $2194.7$ & $10.78$ / $8.12$ & $3.35$ / $55.4$ & $353.8$ / $0.14$ & $92.5$ \\
+M4 无记忆 MLP-H1 & $36{,}020$ & $100.0$ & $0.0526$ & $0.024 / 0.122 / 0.017 / 0.048$ & $2165.4$ & $10.62$ / $8.69$ & $3.87$ / $50.4$ & $354.1$ / $0.14$ & $93.0$ \\
+M5 TCN-H20 & $36{,}808$ & $100.0$ & $0.0505$ & $0.018 / 0.120 / 0.017 / 0.048$ & $2196.1$ & $10.69$ / $8.52$ & $4.08$ / $49.4$ & $296.9$ / $0.10$ & $92.5$ \\
+M6 TCN-H8 & $36{,}004$ & $100.0$ & $0.0505$ & $0.019 / 0.122 / 0.014 / 0.047$ & $2195.2$ & $10.63$ / $8.80$ & $3.95$ / $50.4$ & $302.8$ / $0.11$ & $94.0$ \\
+\midrule
+M1 纯 RL GRU-H20$^*$ & $36{,}456$ & $99.9$ ($99.5_{\min}$) & $0.0332^*$ & $0.011 / 0.087 / 0.009 / 0.025$ & $2314.9^*$ & $10.32$ / $7.72^*$ & \textbf{9.80} / \textbf{0.0}$^\dagger$ & \textbf{400.8} / $0.06$ & 无回退 \\
+\bottomrule
+\end{tabular}%
+}\\[2pt]
+\parbox{\textwidth}{\scriptsize $^*$不含经典安全回退的端到端纯 RL 参照。$^\ddagger$统计覆盖整个 $t \in [5.0, 7.2)\,\mathrm{s}$ 滑翔请求窗的时间平均实际扑频 $f_{\mathrm{act}}$ 及严格零扑动（$f_{\mathrm{act}} < 0.5\,\mathrm{Hz}$）步数占比（包含施密特滞环进出与电机加减速过程）。$^\dagger$滑翔窗口全程持续扑翼（$0.0\%$ 零扑动）。}
+\end{table*}
+
+策略优化采用近端策略优化（PPO）~\cite{schulman2017}，配置 $4{,}096$ 并行环境、每轮采样 $64$ 步（$262{,}144$ 步/轮）、$5$ 个训练 epoch、小批量 $8{,}192$、折扣因子 $\gamma = 0.99$、$\lambda_{\mathrm{GAE}} = 0.95$、裁剪系数 $\epsilon = 0.20$、自适应 KL 目标 $0.012$（学习率范围 $[2\times 10^{-5}, 1.5\times 10^{-3}]$）、熵正则 $0.0025$、价值损失系数 $0.50$、梯度裁剪 $0.75$（训练种子 42）。三阶段课程在前 $8.5\,\mathrm{M}$ 步逐步抬升任务难度与物理域随机化（质量缩放 $k_m \in [0.90, 1.10]$、气动缩放 $k_a \in [0.85, 1.15]$、尾涡缩放 $k_w \in [0.78, 1.22]$、重心偏移 $\Delta z_{\mathrm{CG}} \in [-7, +7]\,\mathrm{mm}$、舵机滞后缩放 $\in [0.75, 1.25]$）；权限域随机化以 $60\%$ 概率取 $\alpha_{\mathrm{RL}} = 1.0$、以 $40\%$ 概率在 $[0.25, 1.0]$ 均匀采样。
+
+\emph{传感假设透明声明}：训练与评测中角速度与线速度均包含 $500\,\mathrm{Hz}$ Butterworth 滤波与加性传感噪声（$\sigma_\omega = 0.08\,\mathrm{rad/s}$，$\sigma_v = 0.08\,\mathrm{m/s}$）；三维位置与姿态采用无漂移动捕/VIO 真值，实机 VIO 漂移与外源传输延迟将在后续硬件飞行试验中重点评估。
+
+在既定 \textbf{300 轮更新}（$78.6\,\mathrm{M}$ 步）标准预算与严格匹配参数规模（$36{,}004\text{--}36{,}808$）下，构建 7 组单变量受控消融变体：
+\begin{itemize}
+    \item $\mathrm{M0}$（\textbf{所提 \textsc{GRU-H20}}，$36{,}456$ 参数）：纯残差、非对称 Critic、辅助物理估计头（$\lambda_{\mathrm{est}} = 0.35$）。
+    \item $\mathrm{M1}$（\textbf{纯 RL \textsc{GRU-H20}}，$36{,}456$ 参数）：相同网络直接预测全量程 8 自由度指令，无 $\mathbf{u}_{\mathrm{base}}$。
+    \item $\mathrm{M2}$（\textbf{无估计头 \textsc{GRU-H20}}，$36{,}456$ 参数）：与 $\mathrm{M0}$ 相同但置 $\lambda_{\mathrm{est}} = 0$。
+    \item $\mathrm{M3}$（\textbf{对称 Critic \textsc{GRU-H20}}，$36{,}456$ 参数）：Critic 仅接收机载观测（$\mathbb{R}^{820}$）。
+    \item $\mathrm{M4}$（\textbf{无记忆 \textsc{MLP-H1}}，$36{,}020$ 参数）：单帧 MLP 编码器（$H = 1$）。
+    \item $\mathrm{M5}$（\textbf{\textsc{TCN-H20}}，$36{,}808$ 参数）：多尺度一维时序卷积编码器（$H = 20$）。
+    \item $\mathrm{M6}$（\textbf{\textsc{TCN-H8}}，$36{,}004$ 参数）：较短窗口一维 TCN（$H = 8$，$0.16\,\mathrm{s}$）。
+\end{itemize}
+
+\section{实验结果与分析}
+
+所有定量评测均在独立测试种子（seed 999）上执行每任务 200 局（四任务基准共 800 局；11 项 OOD 压力套件共 2,200 局），全程开启完整域随机化、任务阵风与传感噪声，并给出精确 Clopper--Pearson 95\% 二项分布置信区间。
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.93\textwidth]{figures/fig3_ablation_benchmarks.pdf}
+\caption{300 轮受控消融分析：(a) 早期样本效率曲线，残差策略第 15 轮即压至经典误差以下（$<0.22\,\mathrm{m}$），而纯 RL 起步误差 $>0.70\,\mathrm{m}$；(b) 四任务翼根舵机变化率 RMS 与 T1 滑翔请求窗扑频 $f_{\mathrm{act}}$，凸显 M0 全场最低舵机负担（$291.2^\circ/\mathrm{s}$）与纯 RL 的滑翔违规（$9.80\,\mathrm{Hz}$、$400.8^\circ/\mathrm{s}$）；(c) 冻结编码器 Ridge 线性探针留出集 $R^2$，证实 M0 联合辅助监督较 M2 提升物理可解码度 $+47.3\%\text{--}64.0\%$。}
+\label{fig:ablation}
+\end{figure*}
+
+\subsection{300 轮受控消融基准对比}
+表~\ref{tab:ablation_300} 与图~\ref{fig:ablation} 给出了 7 组学习策略与独立经典底座的受控对比，归纳出三项核心发现：
+\begin{enumerate}
+    \item \emph{相对经典控制底座的显著跃升}：全部 6 组残差变体在 800 局评测中均实现 \textbf{100.0\% 存活率}（单任务 95\% CI $[98.17, 100.0]\%$），将四任务均三维位置误差由 $0.3535\,\mathrm{m}$ 压缩至 $0.0488\text{--}0.0526\,\mathrm{m}$（\textbf{降低 6.7--7.2 倍}），并将 T3 失速故障存活率由 $90.5\%$ 抬升至 $100.0\%$。在所有安全残差策略中，$\mathrm{M0}$ 取得最低四任务跟踪误差（$\mathbf{0.0488\,\mathrm{m}}$），将四任务均功耗由 $12.20$ 降至 $10.67\,\mathrm{W}$、T1 全包线功耗降低 \textbf{16.4\%}（$10.00 \to 8.36\,\mathrm{W}$），同时具备全部学习策略中 \textbf{最低的翼根舵机变化率 RMS}（$\mathbf{291.2^\circ/\mathrm{s}}$）与 \textbf{最低的舵机饱和率}（$\mathbf{0.07\%}$）。
+    \item \emph{相对纯强化学习（$\mathrm{M1}$）的安全、执行器与滑翔纪律权衡}：端到端纯 RL（$\mathrm{M1}$）虽获得最低标称误差（$0.0332\,\mathrm{m}$）与最高回报（$2314.9$），清晰揭示了标称精度与工程安全之间的帕累托权衡，但 $\mathrm{M1}$ 存在四项实质短板：(i) 未见 $4.5\,\mathrm{m/s}$ 极限阵风存活率跌至 $92.5\%$（第 IV-D 节）；(ii) 翼根舵机摆速 RMS 比 $\mathrm{M0}$ 高出 \textbf{+37.6\%}（$400.8$ vs.\ $291.2^\circ/\mathrm{s}$）；(iii) 在 T1 滑翔请求窗内彻底违背被动滑翔纪律，持续以 $f_{\mathrm{act}} = \mathbf{9.80\,\mathrm{Hz}}$ 扑翼（$\mathbf{0.0\%}$ 零扑动步）；(iv) 完全无法实施 $\alpha_{\mathrm{RL}} \to 0$ 连续经典回退。需要指出，残差策略（$3.35\text{--}4.11\,\mathrm{Hz}$）与经典底座（$5.23\,\mathrm{Hz}$）在 T1 滑翔窗内的非零均频源于对整个 $t \in [5.0, 7.2)\,\mathrm{s}$ 请求区间的全时段平均——包含进出施密特滞环门控（残差策略零频指令步占比达 $70.9\%\text{--}74.6\%$，经典底座为 $51.4\%$）与曲柄电机有限加减速惯性；在该窗口内，$\mathrm{M0}$ 的严格物理零扑动（$f_{\mathrm{act}} < 0.5\,\mathrm{Hz}$）步数占比达 $47.5\%$，高于经典底座的 $34.1\%$，而 $\mathrm{M1}$ 为 $0.0\%$（表~\ref{tab:ablation_300}）。此外，图~\ref{fig:ablation}(a) 表明残差策略在训练早期（第 15 轮）即具显著安全样本效率优势（误差 $<0.22\,\mathrm{m}$，$\mathrm{M1}$ 高达 $>0.70\,\mathrm{m}$）。
+    \item \emph{时序历史（$\mathrm{M4}$）、Critic 非对称性（$\mathrm{M3}$）与编码器拓扑（$\mathrm{M5}/\mathrm{M6}$）消融剖析}：移除时序历史的无记忆变体 $\mathrm{M4}$（\textsc{MLP-H1}）使 T0 阵风误差恶化 \textbf{+50\%}（$0.016 \to 0.024\,\mathrm{m}$）、均回报下降 $30.2$ 分（$2195.6 \to 2165.4$）、舵机变化率激增 \textbf{+21.6\%}（$291.2 \to 354.1^\circ/\mathrm{s}$），且 T3 故障可辨识性归零（$R^2 = -0.007$）。移除 Critic 特权观测的 $\mathrm{M3}$ 使 T3 故障误差上升 \textbf{+21\%}（$0.043 \to 0.052\,\mathrm{m}$）、舵机摆速上升 \textbf{+21.5\%}（$291.2 \to 353.8^\circ/\mathrm{s}$），说明特权价值监督能够有效抑制故障改出过程中的高频激进操纵。卷积编码器 $\mathrm{M5}$（\textsc{TCN-H20}）与 $\mathrm{M6}$（\textsc{TCN-H8}）表现接近（均误差 $0.0505\,\mathrm{m}$，舵机摆速 $296.9$ 与 $302.8^\circ/\mathrm{s}$），但在标称误差、T1 功耗（$8.52/8.80$ vs.\ $8.36\,\mathrm{W}$）与舵机平滑度上略逊于 $\mathrm{M0}$。鉴于辨识经典底座已将全部残差变体的单种子误差收敛至 $<8\%$ 窄带（$0.0488\text{--}0.0526\,\mathrm{m}$），我们将执行器平滑度与隐式物理可辨识度而非毫米级单种子差值作为核心甄别依据。
+\end{enumerate}
+
+\subsection{隐式系统辨识与冻结特征线性探针验证}
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.90\textwidth]{figures/fig4_safety_fallback.pdf}
+\caption{所提策略 $\mathrm{M0}$ 的连续权限混合与中段瞬间回退验证（每任务 200 局，测试种子 999）：(a) 三维跟踪误差随 $\alpha_{\mathrm{RL}} \in [0, 1]$ 严格单调下降，$\alpha_{\mathrm{RL}} = 0$ 精确等价于经典控制；(b) 中段 $\alpha_{\mathrm{RL}}: 1 \to 0$ 切回在 $[-1\,\mathrm{s}, +2\,\mathrm{s}]$ 窗口内实现 T0--T2 100\% 存活及 T3 70\% 故障态下 92.5\% 存活，峰值高度偏差受限于 $0.12\text{--}0.29\,\mathrm{m}$。}
+\label{fig:fallback}
+\end{figure*}
+
+对训练后的辅助物理估计头评测表明，时序历史对故障可观性不可或缺：无记忆 $\mathrm{M4}$（$H = 1$）在 T3 舵机健康度上 $R^2 = -0.007$（推重比 $0.404$），而含历史的循环/卷积变体（$\mathrm{M0}, \mathrm{M3}, \mathrm{M5}, \mathrm{M6}$）在风速（$0.312\text{--}0.361$）、推重比（$0.585\text{--}0.633$）与 T3 健康度（$0.133\text{--}0.253$）上均为正值；$\mathrm{M0}$ 侧风 $w_x$ 达 $R^2 = 0.732$，后翼健康度达 $R^2 = 0.429\text{--}0.437$。
+
+由于 $\mathrm{M2}$（$\lambda_{\mathrm{est}} = 0$）未训练辅助线性头，为实现严格公平的潜表征对比，我们在独立种子 $101/102$ 采样的 $13{,}824$ 条样本上，对 $\mathrm{M2}$ 与 $\mathrm{M0}$ \emph{冻结}的 32 维潜向量 $\mathbf{z}_t$ 拟合完全相同的离线 Ridge 线性探针（$\lambda = 0.1$），并在 seed 999 的 $6{,}912$ 条留出样本上测算 $R^2$（图~\ref{fig:ablation}(c)）。即便在最优线性读出下，$\mathrm{M2}$ 仅奖励驱动特征的 $R^2$ 为 $(0.288, 0.478, 0.103)$，而 $\mathrm{M0}$ 联合监督特征跃升至 $\mathbf{(0.451, 0.704, 0.170)}$——在风速、推重比与故障健康度三轴实现 \textbf{+47.3\% 至 +64.0\% 的相对增益}，且部署阶段零额外计算开销。需要指出，T3 故障探针绝对值处于 $R^2 = 0.170$ 符合强闭环物理机理：残差控制与底座积分器在故障发生后 $\sim 0.4\,\mathrm{s}$ 内即迅速消除稳态姿态误差，客观上掩盖了故障通道的持续稳态激励。
+
+\subsection{连续权限混合（\texorpdfstring{$\alpha_{\mathrm{RL}}: 0 \to 1$}{alpha\_RL: 0 to 1}）、中段回退与时序轨迹}
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.86\textwidth]{figures/fig5_flight_traces.pdf}
+\caption{代表性四任务时序飞行轨迹对比（经典控制器 vs.\ 所提 $\mathrm{M0}$）：(a) T0 侧向阵风抑制保持亚 $2\,\mathrm{cm}$ 跟踪精度；(b) T1 全包线速度跟踪及 $t \in [5.0, 7.2)\,\mathrm{s}$ 滑翔请求窗内主动降频至零；(c) T2 三维敏捷八字水平面投影跟踪；(d) T3 在 $t = 1.5\,\mathrm{s}$ 遭遇 70\% 单翼舵机故障后的快速改出。}
+\label{fig:traces}
+\end{figure*}
+
+表~\ref{tab:alpha_sweep} 与图~\ref{fig:fallback}(a) 考察了 $\mathrm{M0}$ 在 $\alpha_{\mathrm{RL}} \in \{0.00, 0.25, 0.50, 0.75, 1.00\}$ 下的连续混合性能（每任务 200 局，seed 999）。四个飞行工况均呈现误差与功耗严格单调下降、回报单调上升，全程无中段失稳：仅开启四分之一残差权限（$\alpha_{\mathrm{RL}} = 0.25$）即可使 T0 阵风误差缩小 $3.3\times$（$0.273 \to 0.082\,\mathrm{m}$）、T3 存活率由 $90.5\%$ 跃升至 $99.5\%$；当 $\alpha_{\mathrm{RL}} = 0.50$ 时，四任务存活率即全部达到 \textbf{100.0\%}。
+
+在紧急退出测试中（图~\ref{fig:fallback}(b)），于 T0--T3 的高动态时刻 $t_{\mathrm{sw}} = 2.8, 3.5, 5.0, 4.0\,\mathrm{s}$ 突发阶跃切断 $\alpha_{\mathrm{RL}}: 1 \to 0$，并在切回前后 $[-1\,\mathrm{s}, +2\,\mathrm{s}]$ 窗口监测瞬态响应。得益于式~(\ref{eq:mixer}) 干净归零残差并恢复完整底座积分权限，切回后 T0、T1、T2 存活率全部为 \textbf{100.0\%}（95\% CI $[98.17, 100.0]\%$，平均峰值高度偏差 $0.18, 0.29, 0.12\,\mathrm{m}$），T3 在 70\% 单舵机失效持续期间仍保持 \textbf{92.5\%} 存活（95\% CI $[87.93, 95.74]\%$，高度偏差 $0.18\,\mathrm{m}$），四任务综合切回存活率达 \textbf{98.1\%}（$785/800$ 局）。
+
+\begin{table}[t]
+\centering
+\caption{所提策略 M0 连续权限混合扫描（$\alpha_{\mathrm{RL}}: 0 \to 1$，种子 999，200 局/任务）}
+\label{tab:alpha_sweep}
+\scriptsize
+\setlength{\tabcolsep}{2.4pt}
+\begin{tabular}{@{}cccccc@{}}
+\toprule
+$\alpha_{\mathrm{RL}}$ & T0 误差 & T1 误差/功耗 & T2 误差 & T3 误差/存活 & 均回报 \\
+ & (m) & (m / W) & (m) & (m / \%) & \\
+\midrule
+$0.00$ & $0.273$ & $0.244$/$10.00$ & $0.251$ & $0.646$/$90.5$ & $1387.9$ \\
+$0.25$ & $0.082$ & $0.159$/$9.22$ & $0.043$ & $0.162$/$99.5$ & $1978.4$ \\
+$0.50$ & $0.034$ & $0.137$/$8.80$ & $0.021$ & $0.072$/$100$ & $2124.6$ \\
+$0.75$ & $0.020$ & $0.126$/$8.51$ & $0.016$ & $0.051$/$100$ & $2174.4$ \\
+\textbf{1.00} & \textbf{0.016} & \textbf{0.122/8.36} & \textbf{0.014} & \textbf{0.043/100} & \textbf{2195.6} \\
+\bottomrule
+\end{tabular}\\[2pt]
+\parbox{\columnwidth}{\scriptsize T0 与 T2 在全部 $\alpha_{\mathrm{RL}} \in [0, 1]$ 上维持 $100.0\%$ 存活；T1 由 $\alpha_{\mathrm{RL}}{=}0$ 的 $99.0\%$ 提升至 $\alpha_{\mathrm{RL}} \ge 0.25$ 全段 $100.0\%$。}
+\end{table}
+
+图~\ref{fig:traces} 展示了经典底座与 $\mathrm{M0}$ 的代表性四任务时序曲线：$\mathrm{M0}$ 在 T0 侧向阵风下维持亚 $2\,\mathrm{cm}$ 误差（经典底座振荡至 $0.24\,\mathrm{m}$）；在 T1 的 $t \in [5.0, 7.2)\,\mathrm{s}$ 滑翔请求窗内迅速降频至 $0\,\mathrm{Hz}$ 滑翔；在 T2 消除经典外环过弯超调；并在 T3 突发 70\% 故障 $0.4\,\mathrm{s}$ 内完成力矩重分配，将误差压制在 $0.06\,\mathrm{m}$ 以内（经典底座漂移逾 $2.0\,\mathrm{m}$）。
+
+\subsection{11 项分布外（OOD）极限压力测试}
+\begin{table*}[t]
+\centering
+\caption{11 项分布外（OOD）极限压力测试存活率对比（\%，每工况 200 局，测试种子 999）}
+\label{tab:ood_11}
+\scriptsize
+\setlength{\tabcolsep}{3.0pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccccccc@{}}
+\toprule
+OOD 压力工况 & 经典底座 & \textbf{M0} & M1$^*$ & M2 & M3 & M4 & M5 & M6 \\
+\midrule
+极端阵风 $4.0\,\mathrm{m/s}$ (T0) & $100.0$ & \textbf{100.0} & $97.0$ & $98.5$ & $98.5$ & $99.0$ & $99.5$ & $100.0$ \\
+极端阵风 $4.5\,\mathrm{m/s}$ (T0) & $99.5$ & \textbf{99.5} & \textbf{92.5} & $98.5$ & $99.0$ & $100.0$ & $100.0$ & $100.0$ \\
+外推 DR 拓展 (T0/T1/T2) & $100/93/100$ & \textbf{100/100/100} & $98.5/100/100$ & $100/99.5/100$ & $100/100/100$ & $100/100/100$ & $100/100/100$ & $100/100/100$ \\
+重度 85\% 单翼故障 & \textbf{61.0} & \textbf{100.0} & $100.0$ & $100.0$ & $100.0$ & $100.0$ & $99.5$ & $100.0$ \\
+四翼独立 70\% 故障 (FL/FR/HL/HR) & $74.5/69.5/82.5/82.5$ & \textbf{全 100.0} & 全 $100.0$ & 全 $100.0$ & 全 $100.0$ & 全 $100.0$ & 全 $100.0$ & 全 $100.0$ \\
+70\% 故障 + $3.0\,\mathrm{m/s}$ 复合阵风 & \textbf{76.0} & \textbf{100.0} & $99.5$ & $100.0$ & $100.0$ & $99.5$ & $100.0$ & $100.0$ \\
+\midrule
+\textbf{11 项 OOD 平均存活率 (\%)} & $85.32$ & \textbf{99.95} & $98.86$ & $99.68$ & $99.77$ & $99.86$ & $99.91$ & $100.00$ \\
+\textbf{11 项 OOD 平均位置误差 (m)} & $0.6568$ & \textbf{0.0471} & $0.0291^*$ & $0.0546$ & $0.0526$ & $0.0529$ & $0.0480$ & $0.0483$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.90\textwidth]{figures/fig6_ood_stress_tests.pdf}
+\caption{11 项 OOD 压力测试评测（每工况 200 局，种子 999）：(a) 全部 8 组控制器存活率热力图，直观呈现经典底座在重度故障下崩塌（$61.0\%\text{--}82.5\%$）、纯 RL 在未见 $4.5\,\mathrm{m/s}$ 阵风下退化（$92.5\%$）及残差家族的全面稳健性（$99.68\%\text{--}100.0\%$）；(b) 学习策略 OOD 安全--精度前沿，凸显 $\mathrm{M0}$（99.95\% 存活，$4.71\,\mathrm{cm}$ 误差）。}
+\label{fig:ood}
+\end{figure*}
+
+为检验严格超出训练域随机化边界的泛化能力，图~\ref{fig:ood} 与表~\ref{tab:ood_11} 在 11 项 OOD 压力工况（每项 200 局，每模型 2,200 局，seed 999）下全面评测 8 组控制器，包括超越训练上限的 $4.0$ 与 $4.5\,\mathrm{m/s}$ 极限阵风、T0--T2 扩幅物理 DR 外推（$k_m \in [0.80, 1.20]$、$k_a \in [0.75, 1.25]$、$\Delta z_{\mathrm{CG}} \in [-12, +12]\,\mathrm{mm}$、$\tau_s$ 缩放 $\in [0.60, 1.40]$）、重度 85\% 单翼失效（$h_i = 0.15$、$\pm 12^\circ$ 卡滞）、四翼对称 70\% 独立故障（FL/FR/HL/HR）以及 70\% 故障叠加 $3.0\,\mathrm{m/s}$ 侧风复合冲击。
+
+三种范式的泛化表现截然分化：
+\begin{itemize}
+    \item \emph{经典底座故障崩塌}：虽具备良好抗风韧性（$99.5\%\text{--}100\%$），但因缺乏在线效能重辨识能力，在 85\% 故障下骤降至 $61.0\%$，四翼 70\% 故障降至 $69.5\%\text{--}82.5\%$（前翼 FL/FR 悬停升力占比更高故更易失稳），复合工况跌至 $76.0\%$（均值 $85.32\%$，均误差 $0.6568\,\mathrm{m}$）。
+    \item \emph{纯 RL（$\mathrm{M1}$）极限阵风脆弱性}：虽能承受单翼故障，但在未见强阵风下出现所有学习模型中最明显的尾部退化（$4.0\,\mathrm{m/s}$ 降至 $97.0\%$、$4.5\,\mathrm{m/s}$ 跌至 \textbf{92.5\%}，95\% CI $[87.93, 95.74]\%$，均值 $98.86\%$），甚至低于独立经典底座，根源在于脱离训练速度包络后缺少物理配平恢复先验。
+    \item \emph{残差家族全面稳健与 $\mathrm{M0}$ vs.\ $\mathrm{M6}$ 对比}：6 组残差策略均达到 $99.68\%\text{--}100.00\%$ 平均存活率。$\mathrm{M0}$ 取得 \textbf{99.95\% 平均存活率}（$2{,}199/2{,}200$ 局，10/11 项 100.0\%，最差 99.5\%）以及残差家族最低 OOD 位置误差（$\mathbf{0.0471\,\mathrm{m}}$，较经典底座收紧 $13.9\times$）。尽管 $\mathrm{M6}$ 录得 $100.00\%$（$2{,}200/2{,}200$），二者在 2,200 局中仅差 1 局，在单训练种子下不具统计差异；而 $\mathrm{M0}$ 在 OOD 误差（$0.0471$ vs.\ $0.0483\,\mathrm{m}$）、标称误差（$0.0488$ vs.\ $0.0505\,\mathrm{m}$）、T1 功耗（$8.36$ vs.\ $8.80\,\mathrm{W}$）与舵机摆速平滑度（$291.2$ vs.\ $302.8^\circ/\mathrm{s}$）四项指标上综合最优。
+\end{itemize}
+
+\subsection{渐近训练预算与过训练分析（\texorpdfstring{$300 \to 700$}{300 to 700} 轮）}
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.92\textwidth]{figures/fig7_asymptotic_budget.pdf}
+\caption{渐近训练预算与过训练分析（$0 \to 700$ 轮，$183.5\,\mathrm{M}$ 步）：(a) 平滑单步奖励与四任务评估回报显示 300 轮标准预算已趋近平台饱和；(b) 11 项 OOD 压力扫描（2,200 局/检查点）表明超预算续训仅微降 OOD 误差，反而在 500 轮后诱发未见 $4.5\,\mathrm{m/s}$ 阵风下的轻度过拟合波动；(c) 优化健康度确认全程学习率活跃且探索标准差未坍塌（$\sigma_a \ge 0.151$）。}
+\label{fig:learning}
+\end{figure*}
+
+为考察突破既定 300 轮标准预算继续训练是否带来实质收益，我们将 $\mathrm{M0}$ 延续训练至 700 轮（$183.5\,\mathrm{M}$ 步，图~\ref{fig:learning}(a)--(c)），并在完全统一的 200 局/任务标称基准与 11 项 OOD 套件（seed 999）上评测各中间检查点（表~\ref{tab:ckpt_sweep}）。全程优化状态高度健康（学习率 $\ge 2.4\times 10^{-4}$，动作标准差 $\sigma_a = 0.189 \to 0.151$，图~\ref{fig:learning}(c)）。然而，将训练算力翻倍以上（$300 \to 700$ 轮）仅使标称回报微增 $+1.9\%$（$2195.6 \to 2238.2$）、标称误差微降 $2.8\,\mathrm{mm}$（$0.0488 \to 0.0460\,\mathrm{m}$）、四任务均功耗降 $0.43\,\mathrm{W}$（$10.67 \to 10.24\,\mathrm{W}$）；与此同时，过度贴合训练分布导致轻度过训练波动：550--700 轮标称存活率微降至 $99.8\%\text{--}99.9\%$，未见 $4.5\,\mathrm{m/s}$ 阵风存活率由 $99.5\%$ 波动下探至 600 轮的 $94.0\%$（700 轮回升至 $97.5\%$，图~\ref{fig:learning}(b)）。上述结果客观印证，既定 300 轮标准预算已处于最优效率--泛化工作点。
+
+\begin{table}[t]
+\centering
+\caption{渐近训练预算与过训练扫描（$300 \to 700$ 轮；统一 200 局标称基准与 11 项 OOD 套件，种子 999）}
+\label{tab:ckpt_sweep}
+\scriptsize
+\setlength{\tabcolsep}{2.0pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}cccccccc@{}}
+\toprule
+轮数 & 回报 & 标称误差 & 四任务/T1功耗 & $\sigma_a$ & OOD均值 & 4.5阵风 & OOD误差 \\
+ & & (m) & (W) & & (\%) & (\%) & (m) \\
+\midrule
+\textbf{300$^\star$} & $2195.6$ & $0.0488$ & $10.67 / 8.36$ & $0.189$ & \textbf{99.95} & \textbf{99.5} & $0.0471$ \\
+350 & $2198.4$ & $0.0500$ & $10.58 / 8.35$ & $0.180$ & $99.73$ & $99.0$ & $0.0457$ \\
+450 & $2215.9$ & $0.0478$ & $10.52 / 8.21$ & $0.168$ & $99.91$ & $99.5$ & $0.0434$ \\
+500 & $2222.1$ & $0.0470$ & $10.38 / 8.13$ & $0.165$ & $99.77$ & $99.5$ & $0.0441$ \\
+550 & $2225.9$ & $0.0466$ & $10.31 / 8.07$ & $0.160$ & $99.41$ & $97.5$ & $0.0439$ \\
+600 & $2226.8$ & $0.0484$ & $10.30 / 7.85$ & $0.156$ & $99.05$ & $94.0$ & $0.0423$ \\
+700 & $2238.2$ & $0.0460$ & $10.24 / 7.87$ & $0.151$ & $99.45$ & $97.5$ & $0.0406$ \\
+\bottomrule
+\end{tabular}%
+}\\[2pt]
+\parbox{\columnwidth}{\scriptsize $^\star$既定 300 轮标准预算（与表~\ref{tab:ablation_300} 中 M0 行口径完全一致）。}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.90\textwidth]{figures/fig8_imu_antialiasing.pdf}
+\caption{四工况 $500\,\mathrm{Hz}$ 纯交流 IMU 抗混叠频谱验证（$12\,\mathrm{Hz}$ 二阶 Butterworth LPF）：(a) 超奈奎斯特（$>25\,\mathrm{Hz}$）绝对 PSD 功率衰减倍数（$32.5\times\text{--}255.9\times$）；(b) 滤波前后 $>25\,\mathrm{Hz}$ 加速度 RMS 对比，展示正交相位（$90^\circ$）借由二倍频反冲对消实现的 $4.0\times$ 降噪优势。}
+\label{fig:imu}
+\end{figure*}
+
+\subsection{\texorpdfstring{500\,Hz}{500 Hz} 纯交流 IMU 抗混叠频谱验证}
+为在 $50\,\mathrm{Hz}$ 降采样之前验证全机械振动谱的抗混叠性能，本文在四种典型飞行工况下采集 $500\,\mathrm{Hz}$ 稳态去均值纯交流序列（$N = 2{,}500\text{--}3{,}000$ 样本）并执行 FFT 功率谱分析（表~\ref{tab:imu_spectral}、图~\ref{fig:imu}）。在全部工况下，$12\,\mathrm{Hz}$ 二阶 Butterworth 滤波器对超奈奎斯特（$>25\,\mathrm{Hz}$）绝对 PSD 功率实现 \textbf{32.5$\times$--87.5$\times$}（$15.1\text{--}19.4\,\mathrm{dB}$）陀螺仪衰减与 \textbf{34.3$\times$--255.9$\times$}（$15.3\text{--}24.1\,\mathrm{dB}$）加速度计衰减，将滤波后残余混叠角速率 RMS 压低至 $0.013\text{--}0.061\,\mathrm{rad/s}$，同时在 $<3\,\mathrm{Hz}$ 刚体姿态控制带内仅引入极小相移。
+
+对比同为 $15.5\,\mathrm{Hz}$ 扑频的正交相位（$\Delta\Phi = 90^\circ$）与同相扑翼（$\Delta\Phi = 0^\circ$），可观察到串列相位调制与惯性传感间的显著物理协同：在 $\Delta\Phi = 90^\circ$ 下，前后翼二阶惯性反冲谐波（$2f = 31\,\mathrm{Hz}$）相位恰好相差 $180^\circ$ 并在胸部 IMU 处结构对消，使滤波后 $>25\,\mathrm{Hz}$ 加速度 RMS 降低 \textbf{4.0 倍}（$1.31 \to 0.33\,\mathrm{m/s^2}$），加速度计抗混叠衰减由 $71.6\times$ 跃升至 $255.9\times$。
+
+\begin{table*}[t]
+\centering
+\caption{500\,Hz 纯交流 IMU 抗混叠频谱验证（$>25\,\mathrm{Hz}$ 频段，12\,Hz 二阶 Butterworth LPF）}
+\label{tab:imu_spectral}
+\scriptsize
+\setlength{\tabcolsep}{4.8pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+飞行工况 & \multicolumn{3}{c}{陀螺仪（$>25\,\mathrm{Hz}$，$\mathrm{rad/s}$）} & \multicolumn{3}{c}{加速度计（$>25\,\mathrm{Hz}$，$\mathrm{m/s^2}$）} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+ & 原始占比 / RMS & 滤波后 RMS & PSD 衰减$^*$ & 原始占比 / RMS & 滤波后 RMS & PSD 衰减$^*$ \\
+\midrule
+反相悬停（$14.0\,\mathrm{Hz}$） & $1.07\%$ / $0.119$ & $0.013$ & $87.5\times$ ($19.4\,\mathrm{dB}$) & $77.37\%$ / $9.76$ & $1.67$ & $34.3\times$ ($15.3\,\mathrm{dB}$) \\
+强风高推力（均频 $13.8\,\mathrm{Hz}$） & $7.59\%$ / $0.317$ & $0.056$ & $32.5\times$ ($15.1\,\mathrm{dB}$) & $29.75\%$ / $6.44$ & $0.98$ & $43.4\times$ ($16.4\,\mathrm{dB}$) \\
+正交相位 $15.5\,\mathrm{Hz}$（$\Delta\Phi{=}90^\circ$） & $1.52\%$ / $0.170$ & $0.021$ & $64.8\times$ ($18.1\,\mathrm{dB}$) & $6.81\%$ / $5.30$ & \textbf{0.33} & \textbf{255.9$\times$ (24.1\,dB)} \\
+同相扑翼 $15.5\,\mathrm{Hz}$（$\Delta\Phi{=}0^\circ$） & $93.93\%$ / $0.441$ & $0.061$ & $52.5\times$ ($17.2\,\mathrm{dB}$) & $17.20\%$ / $11.09$ & $1.31$ & $71.6\times$ ($18.6\,\mathrm{dB}$) \\
+\bottomrule
+\end{tabular}\\[2pt]
+\parbox{0.94\textwidth}{\scriptsize $^*$衰减倍数为滤波前后绝对 $>25\,\mathrm{Hz}$ 功率谱密度积分之比（$\int_{25}^{250} S_{\mathrm{raw}}(f)\,df / \int_{25}^{250} S_{\mathrm{filt}}(f)\,df$）；原始占比为 $>25\,\mathrm{Hz}$ 频段占原始纯交流总 PSD 的百分比。反相悬停（$14.0\,\mathrm{Hz}$）的二倍频 $2f = 28.0\,\mathrm{Hz}$ 恰好跨过 $25\,\mathrm{Hz}$ 奈奎斯特频率，因而其滤波前加速度超奈奎斯特能量占比高达 $77.37\%$。}
+\end{table*}
+
+\section{讨论、局限性与嵌入式部署开销}
+
+\subsection{嵌入式算力开销与三维实时数字孪生}
+可部署 \textsc{GRU-H20} 执行器共 $36{,}456$ 参数（FP32 占 $146\,\mathrm{kB}$、INT8 占 $37\,\mathrm{kB}$），单步 $50\,\mathrm{Hz}$ 推理约需 $400\,\mathrm{k}$ MACs（在 STM32H7 Cortex-M7 微控制器上耗时 $2\text{--}3\,\mathrm{ms}$，伴随计算平台 $<0.15\,\mathrm{ms}$），与 $500\,\mathrm{Hz}$ Butterworth 前端、连续 CPG/PLL、自适应陷波器及 Cholesky WLS 分配器协同运行仍留有充裕时序裕量。整套系统已集成于 FastAPI + Three.js 三维飞控数字孪生控制台，支持全部已训练策略实时无感热切换、Mode-2 虚拟/手柄与 Futaba SBUS / TBS CRSF-ELRS 遥控（含失控回退至 $\alpha_{\mathrm{RL}} = 0$）、三维点击航点巡航、2S 锂电低电自动降落及隔离风洞测试模式。
+
+\subsection{研究局限与后续工作}
+本文明确界定以下四项研究边界：
+\begin{enumerate}
+    \item \emph{单训练种子限制}：受控消融采用训练种子 42 搭配独立种子 999 的 200 局/任务评测（给出精确 Clopper--Pearson 95\% 置信区间）；后续将开展 3--5 组多训练种子复现以刻画相近残差编码器（$\mathrm{M0}, \mathrm{M5}, \mathrm{M6}$）间的种子方差。
+    \item \emph{传感理想化边界}：角速度与线速度已纳入 $500\,\mathrm{Hz}$ 滤波与加性噪声，但位置与姿态尚未引入实机 VIO 漂移、运动模糊丢帧及外部通信延迟。
+    \item \emph{10\,s 回合时域与荷电状态范围}：训练与基准回合长度为 $10\,\mathrm{s}$（500 步）；数分钟长航时 2S 锂电电压跌落自适应已在数字孪生中交互仿真，尚未纳入端到端长时域 RL 训练。
+    \item \emph{UBET 降阶气动外推边界}：尽管经三维 UVLM 标定与 12 点测力辨识验证，条带 UBET 仍属降阶模型；深失速涡脱落、柔性翅膜气动弹性颤振与碳杆疲劳特性最终须经由系留与自由飞行硬件试验验证。
+\end{enumerate}
+
+后续工作将聚焦多训练种子统计复现、截断 BPTT 持久化隐状态 GRU 训练（可将单步 MCU 算力再压缩 $20\times$ 至 $\sim 20\,\mathrm{k}$ MACs）、VIO 漂移/延迟随机化，以及依托本文台架辨识与 $\alpha_{\mathrm{RL}}$ 渐进斜坡规程推进系留到自由飞行实机验证。
+
+\section{结论}
+本文提出了面向四翼仿生蜻蜓扑翼机的物理先验建模、台架系统辨识与纯 8 自由度非对称循环残差控制一体化框架 \textbf{ODONATA-M200}。通过耦合 UVLM 标定的 $C^\infty$ $500\,\mathrm{Hz}$ UBET 动力学、$500\,\mathrm{Hz}$ 二阶 Butterworth 抗混叠前端（超奈奎斯特 PSD 衰减 $32.5\times\text{--}255.9\times$）、含扑频自适应陷波器的 Cholesky-WLS 辨识经典底座以及既定 300 轮预算下结合离线辅助物理监督训练的 $36{,}456$ 参数 \textsc{GRU-H20} 纯残差策略，系统实现了 \textbf{100.0\% 标称四任务存活率}、\textbf{7.2 倍三维跟踪误差缩减}（$0.3535 \to 0.0488\,\mathrm{m}$）、\textbf{16.4\% T1 气动节能}、全场最低的学习策略翼根舵机变化率（$291.2^\circ/\mathrm{s}$）、\textbf{99.95\% 11 项 OOD 压力存活率}，以及覆盖全飞行包线的平滑无级经典回退能力。
+
+\IEEEtriggeratref{9}
+\begin{thebibliography}{12}
+\bibitem{usherwood2008} J.~R.~Usherwood and F.-O.~Lehmann, ``Phasing of dragonfly wings can improve aerodynamic efficiency by removing swirl,'' \emph{J. R. Soc. Interface}, vol.~5, no.~28, pp.~1303--1307, 2008.
+\bibitem{wang2004} Z.~J.~Wang, ``The role of drag in insect hovering,'' \emph{J. Exp. Biol.}, vol.~207, no.~23, pp.~4147--4155, 2004.
+\bibitem{berman2007} G.~J.~Berman and Z.~J.~Wang, ``Energy-minimizing kinematics in hovering insect flight,'' \emph{J. Fluid Mech.}, vol.~582, pp.~153--168, 2007.
+\bibitem{sane2002} S.~P.~Sane and M.~H.~Dickinson, ``The aerodynamic effects of wing rotation and a revised quasi-steady model of flapping flight,'' \emph{J. Exp. Biol.}, vol.~205, no.~8, pp.~1087--1096, 2002.
+\bibitem{katz2001} J.~Katz and A.~Plotkin, \emph{Low-Speed Aerodynamics}, 2nd~ed. Cambridge, U.K.: Cambridge Univ. Press, 2001.
+\bibitem{karasek2018} M.~Kar\'asek, F.~T.~Muijres, C.~De~Wagter, B.~D.~W.~Remes, and G.~C.~H.~E.~de~Croon, ``A tailless aerial robotic flapper reveals that flies use torque coupling in rapid banked turns,'' \emph{Science}, vol.~361, no.~6407, pp.~1089--1094, 2018.
+\bibitem{ma2013} K.~Y.~Ma, P.~Chirarattananon, S.~B.~Fuller, and R.~J.~Wood, ``Controlled flight of a biologically inspired, insect-scale robot,'' \emph{Science}, vol.~340, no.~6132, pp.~603--607, 2013.
+\bibitem{schulman2017} J.~Schulman, F.~Wolski, P.~Dhariwal, A.~Radford, and O.~Klimov, ``Proximal policy optimization algorithms,'' \emph{arXiv preprint arXiv:1707.06347}, 2017.
+\bibitem{pinto2018} L.~Pinto, M.~Andrychowicz, P.~Welinder, W.~Zaremba, and P.~Abbeel, ``Asymmetric actor critic for image-based robot learning,'' in \emph{Proc. Robotics: Science and Systems (RSS)}, Pittsburgh, PA, USA, 2018.
+\bibitem{kumar2021} A.~Kumar, Z.~Fu, D.~Pathak, and J.~Malik, ``RMA: Rapid motor adaptation for legged robots,'' in \emph{Proc. Robotics: Science and Systems (RSS)}, Virtual, 2021.
+\bibitem{johannink2019} T.~Johannink \emph{et~al.}, ``Residual reinforcement learning for robot control,'' in \emph{Proc. IEEE Int. Conf. Robot. Autom. (ICRA)}, Montreal, QC, Canada, 2019, pp.~6023--6029.
+\bibitem{silver2018} T.~Silver, K.~Allen, J.~Tenenbaum, and L.~Kaelbling, ``Residual policy learning,'' \emph{arXiv preprint arXiv:1812.06298}, 2018.
+\end{thebibliography}
+
+\end{document}
