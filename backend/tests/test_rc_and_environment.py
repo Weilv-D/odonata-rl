@@ -372,3 +372,50 @@ def test_console_v2_continuous_lifecycle_benchmark_battery_and_policies() -> Non
     f_t4 = sess.step_and_pack()
     assert abs(f_t4["target_speed"] - 4.5) < 0.1
     assert abs(f_t4["target_pos"][1] - 3.0) < 0.1
+
+
+def test_console_v3_abort_hold_waypoint_takeoff_and_disturbance_reset() -> None:
+    """Verify V3 console improvements: RC alpha non-clobber, abort_hold, IDLE->waypoint auto-takeoff, reset_all_disturbances."""
+    from backend.api.server import LiveDigitalTwinSession
+
+    sess = LiveDigitalTwinSession()
+
+    # 1) Unchanged 30 Hz virtual rc_input ticks must not clobber global alpha_rl slider
+    sess.handle_message({"type": "set_params", "primary_mode": "rc"})
+    sess.handle_message({"type": "rc_input", "roll": 0.0, "pitch": 0.0, "throttle": 0.5, "yaw": 0.0, "alpha_switch": 1.0, "source": "virtual"})
+    sess.handle_message({"type": "set_params", "alpha_rl": 0.35})
+    sess.handle_message({"type": "rc_input", "roll": 0.1, "pitch": 0.0, "throttle": 0.5, "yaw": 0.0, "alpha_switch": 0.35, "source": "virtual"})
+    f_rc = sess.step_and_pack()
+    assert abs(f_rc["session"]["alpha_rl_setting"] - 0.35) < 1e-2
+
+    # 2) abort_hold cancels active LANDING/RTH back to FLYING cleanly
+    sess.handle_message({"type": "flight_action", "action": "land"})
+    f_l = sess.step_and_pack()
+    assert f_l["flight_phase"] == "LANDING"
+    sess.handle_message({"type": "flight_action", "action": "abort_hold"})
+    f_h = sess.step_and_pack()
+    assert f_h["flight_phase"] == "FLYING"
+
+    # 3) goto_waypoint & set_patrol from IDLE auto-trigger TAKEOFF instead of stalling on ground
+    sess.handle_message({"type": "flight_action", "action": "reset_ground"})
+    assert sess.step_and_pack()["flight_phase"] == "IDLE"
+    sess.handle_message({"type": "goto_waypoint", "index": 1})
+    f_wp = sess.step_and_pack()
+    assert f_wp["control_mode"] == "waypoint"
+    assert f_wp["flight_phase"] in ("TAKEOFF", "FLYING")
+    assert f_wp["running"] is True
+
+    # 4) reset_all_disturbances atomically restores nominal wind, faults, and plant scaling
+    sess.handle_message({"type": "set_params", "wind_base": [2.2, 0.0, -1.2], "mass_scale": 1.25, "aero_scale": 0.85})
+    sess.handle_message({"type": "set_fault", "wing_idx": 2, "health": 0.35, "stuck_deg": 9.0})
+    sess.handle_message({"type": "reset_all_disturbances"})
+    f_rst = sess.step_and_pack()
+    assert f_rst["session"]["wind_user_override"] is False
+    assert f_rst["session"]["fault_wing"] == -1
+    assert abs(f_rst["session"]["mass_scale"] - 1.0) < 1e-3
+    assert abs(f_rst["session"]["aero_scale"] - 1.0) < 1e-3
+    assert min(f_rst["servo_health"]) > 0.99
+
+    # 5) refresh_policies live scan succeeds cleanly
+    sess.handle_message({"type": "refresh_policies"})
+    assert len(sess.available_policies) >= 1

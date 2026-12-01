@@ -173,6 +173,15 @@ export class SimClient {
     this.send({ type: 'select_policy', policy_id: policyId });
   }
 
+  public refreshPolicies(): void {
+    this.send({ type: 'refresh_policies' });
+    void this.fetchPolicies();
+  }
+
+  public resetAllDisturbances(): void {
+    this.send({ type: 'reset_all_disturbances' });
+  }
+
   public sendFlightAction(action: FlightAction): void {
     this.send({ type: 'flight_action', action });
   }

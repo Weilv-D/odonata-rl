@@ -66,7 +66,7 @@ export class RightDock {
         <!-- TAB 1: FLIGHT TELEMETRY & RL DIAGNOSTICS -->
         <div class="dock-pane active" id="rp-telemetry">
           <section class="panel-sec">
-            <div class="kpi-grid oled-cavity">
+            <div class="kpi-grid kpi-6 oled-cavity">
               <div class="kpi-item">
                 <span class="kpi-label">位置误差</span>
                 <div class="kpi-num"><strong id="kpi-err">0.00</strong><small>m</small></div>
@@ -83,6 +83,42 @@ export class RightDock {
                 <span class="kpi-label">俯仰 / 滚转 · <span id="kpi-aoa-u">AoA 0°</span></span>
                 <div class="kpi-num"><strong id="kpi-att">0° / 0°</strong></div>
               </div>
+              <div class="kpi-item">
+                <span class="kpi-label">气动功率</span>
+                <div class="kpi-num"><strong id="kpi-pwr">0.0</strong><small>W</small></div>
+              </div>
+              <div class="kpi-item">
+                <span class="kpi-label">升重比 L/W</span>
+                <div class="kpi-num"><strong id="kpi-lw">1.00</strong><small>×mg</small></div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Real-Time 4-Wing Aerodynamic & Servo Topology Card -->
+          <section class="panel-sec">
+            <div class="sec-hdr">
+              <span class="sec-title">四翼实时变距与舵机态势</span>
+              <span class="sec-meta" id="rd-wing-dphi">ΔΦ 90° · 尾腹 0°/0°</span>
+            </div>
+            <div class="wing-topo oled-cavity">
+              ${[
+                { idx: 0, code: 'FL', name: '前左' },
+                { idx: 1, code: 'FR', name: '前右' },
+                { idx: 2, code: 'HL', name: '后左' },
+                { idx: 3, code: 'HR', name: '后右' },
+              ].map((w) => `
+                <div class="wing-cell" id="rd-wc-${w.idx}">
+                  <div class="wc-top">
+                    <span class="wc-code">${w.code} <em>${w.name}</em></span>
+                    <strong class="wc-theta" id="rd-wth-${w.idx}">+0.0°</strong>
+                  </div>
+                  <div class="meter-track thin"><div class="meter-fill ok" id="rd-whb-${w.idx}" style="width:100%"></div></div>
+                  <div class="wc-bot">
+                    <span id="rd-wbm-${w.idx}">0.00 N·m</span>
+                    <b id="rd-whp-${w.idx}">100%</b>
+                  </div>
+                </div>
+              `).join('')}
             </div>
           </section>
 
@@ -118,16 +154,16 @@ export class RightDock {
             </details>
           </section>
 
-          <!-- RMA Estimator: Collapsed by default with live 1-line summary in header! -->
+          <!-- Auxiliary Physical Estimator: Collapsed by default with live 1-line summary in header! -->
           <section class="panel-sec">
             <details class="diag-drawer" id="rd-rma-drawer">
               <summary class="diag-summary">
-                <span class="sec-title">在线 RMA 物理辨识</span>
+                <span class="sec-title">辅助物理估计器 (隐式辨识)</span>
                 <span class="sec-meta accent-text" id="rd-rma-brief">Tw 1.00 · H 100%</span>
               </summary>
               <div class="diag-body">
                 <div class="data-table">
-                  <div class="dt-row head"><span>物理量 (GRU-H20)</span><span>估计值</span><span>真值</span></div>
+                  <div class="dt-row head"><span>物理量 (辅助监督头)</span><span>估计值</span><span>真值</span></div>
                   <div class="dt-row"><span>侧风 Wx (m/s)</span><strong class="mono-val accent-text" id="rma-wx-e">0.00</strong><span class="mono-val muted" id="rma-wx-t">0.00</span></div>
                   <div class="dt-row"><span>迎风 Wz (m/s)</span><strong class="mono-val accent-text" id="rma-wz-e">0.00</strong><span class="mono-val muted" id="rma-wz-t">0.00</span></div>
                   <div class="dt-row"><span>等效推重比 k_a/k_m</span><strong class="mono-val" id="rma-tw-e">1.00</strong><span class="mono-val muted" id="rma-tw-t">1.00</span></div>
@@ -475,13 +511,52 @@ export class RightDock {
 
     this.scopes.pushAndDraw(f, this.store.expSummary?.uvlm?.cruise_sweep ?? null, isReplay ? (replaySlice ?? [f]) : null);
 
-    // Primary KPIs
-    this.q('#kpi-err').textContent = f.telemetry.pos_err_m.toFixed(2);
+    // Primary Semantic KPIs
+    const errEl = this.q('#kpi-err');
+    errEl.textContent = f.telemetry.pos_err_m.toFixed(2);
+    errEl.className = f.telemetry.pos_err_m > 1.2 ? 'danger-text' : (f.telemetry.pos_err_m > 0.45 ? 'warn-text' : 'ok-text');
+
     this.q('#kpi-air').textContent = f.telemetry.airspeed_mps.toFixed(1);
     this.q('#kpi-fdphi').textContent = f.f_act_hz.toFixed(1);
     this.q('#kpi-dphi-u').textContent = `Hz · ${Math.round(f.dphi_actual_deg)}°`;
     this.q('#kpi-att').textContent = `${f.euler_deg[0].toFixed(0)}° / ${f.euler_deg[1].toFixed(0)}°`;
-    this.q('#kpi-aoa-u').textContent = `AoA ${f.telemetry.max_aoa_deg.toFixed(0)}°`;
+    const aoaEl = this.q('#kpi-aoa-u');
+    aoaEl.textContent = `AoA ${f.telemetry.max_aoa_deg.toFixed(0)}°`;
+    aoaEl.className = f.telemetry.max_aoa_deg > 28 ? 'danger-text' : (f.telemetry.max_aoa_deg > 22 ? 'warn-text' : '');
+
+    const pwrEl = this.q('#kpi-pwr');
+    pwrEl.textContent = f.telemetry.power_W.toFixed(1);
+    pwrEl.className = f.telemetry.power_W > 18 ? 'warn-text' : '';
+
+    const lwVal = f.telemetry.lift_total_N / Math.max(0.1, f.telemetry.weight_N);
+    const lwEl = this.q('#kpi-lw');
+    lwEl.textContent = lwVal.toFixed(2);
+    lwEl.className = (lwVal >= 0.85 && lwVal <= 1.25) ? 'ok-text' : (lwVal < 0.6 ? 'danger-text' : 'warn-text');
+
+    // Real-time 4-Wing Topology Card
+    this.q('#rd-wing-dphi').textContent = `ΔΦ ${Math.round(f.dphi_actual_deg)}° · 尾腹 ${fmtSigned(f.abd_act_deg[0] ?? 0, 0)}°/${fmtSigned(f.abd_act_deg[1] ?? 0, 0)}°`;
+    const wingStall = [false, false, false, false];
+    if (f.strips) {
+      for (const s of f.strips) {
+        if (s.st && s.w >= 0 && s.w < 4) wingStall[s.w] = true;
+      }
+    }
+    for (let wi = 0; wi < 4; wi++) {
+      const th = f.theta_act_deg[wi] ?? 0;
+      const hPct = Math.round((f.servo_health[wi] ?? 1) * 100);
+      const bm = f.structural.root_bending_Nm[wi] ?? 0;
+      const cell = this.q(`#rd-wc-${wi}`);
+      cell.classList.toggle('stalled', wingStall[wi]);
+      cell.classList.toggle('faulted', hPct < 95);
+      this.q(`#rd-wth-${wi}`).textContent = `${fmtSigned(th, 1)}°`;
+      this.q(`#rd-wbm-${wi}`).textContent = `${bm.toFixed(2)} N·m`;
+      const hpEl = this.q(`#rd-whp-${wi}`);
+      hpEl.textContent = wingStall[wi] ? 'STALL' : `${hPct}%`;
+      hpEl.className = wingStall[wi] || hPct < 95 ? 'danger-text' : 'ok-text';
+      const hb = this.q(`#rd-whb-${wi}`);
+      hb.style.width = `${hPct}%`;
+      hb.className = `meter-fill ${hPct < 70 ? 'danger' : (hPct < 95 ? 'warn' : 'ok')}`;
+    }
 
     this.q('#rd-rc-bus-tag').textContent = `${f.rc.source.toUpperCase()} · RSSI ${f.rc.rssi_pct}%`;
 

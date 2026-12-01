@@ -379,6 +379,7 @@ class LiveDigitalTwinSession:
         self._rc_prev_submode: str = self.rc.flight_submode
         self._rc_prev_arm: str = self.rc.arm_state
         self._rc_prev_failsafe: bool = False
+        self._rc_last_virt_alpha: Optional[float] = None
         self._t3_auto_fault_fired: bool = False
 
     # ------------------------------------------------------------------ Policy management
@@ -840,6 +841,15 @@ class LiveDigitalTwinSession:
             sim.f_act[0] = 0.0
             self._ctrl_sub_idx = 0
             self._auto_step_ctx = None
+        elif action == "abort_hold":
+            if self.flight_phase in ("TAKEOFF", "LANDING", "RTH"):
+                self.flight_phase = "FLYING"
+                self._low_batt_landing = False
+                if self.control_mode == "rc":
+                    self._latch_rc_hold()
+                self.running = True
+                self._ctrl_sub_idx = 0
+                self._auto_step_ctx = None
 
     # ------------------------------------------------------------------ Message handler
     def handle_message(self, msg: Dict[str, Any]) -> None:
@@ -920,6 +930,7 @@ class LiveDigitalTwinSession:
                 self.alpha_rl = _safe_float(msg["alpha_rl"], self.alpha_rl, 0.0, 1.0)
                 self.env.alpha_rl = self.alpha_rl
                 self._set_rc_alpha_pwm(self.alpha_rl)
+                self._rc_last_virt_alpha = self.alpha_rl
                 if self.control_mode == "classical" and self.alpha_rl > 1e-6 and self.policy_loaded:
                     self.control_mode = "residual_rl"
                 elif self.control_mode == "residual_rl" and self.alpha_rl <= 1e-6:
@@ -965,6 +976,38 @@ class LiveDigitalTwinSession:
             pid = str(msg.get("policy_id", "classical"))
             self._select_policy_by_id(pid)
 
+        elif mtype == "refresh_policies":
+            self._refresh_policy_catalog(auto_select=False)
+
+        elif mtype == "reset_all_disturbances":
+            self.gust_remaining_s = 0.0
+            self.gust_vector = [0.0, 0.0, 0.0]
+            sim.wind_gust[:] = 0.0
+            self.mass_scale_user = 1.0
+            self.aero_scale_user = 1.0
+            sim.mass_scale[0] = 1.0
+            sim.aero_scale[0] = 1.0
+            self.fault_wing = -1
+            self.fault_health = 1.0
+            self.fault_stuck_deg = 0.0
+            sim.servo_health[:] = 1.0
+            sim.servo_stuck_val[:] = 0.0
+            self.wind_user_override = False
+            if self.task_id == 0:
+                self.wind_base_vec = [0.8, 0.0, 0.0]
+                self.turb_sigma = 0.85
+            elif self.task_id == 1:
+                self.wind_base_vec = [0.0, 0.0, 0.0]
+                self.turb_sigma = 0.25
+            elif self.task_id == 2:
+                self.wind_base_vec = [0.0, 0.0, 0.0]
+                self.turb_sigma = 0.35
+            else:
+                self.wind_base_vec = [0.0, 0.0, 0.0]
+                self.turb_sigma = 0.45
+            if self.control_mode != "manual":
+                self._restore_user_wind()
+
         elif mtype == "flight_action":
             self._handle_flight_action(str(msg.get("action", "")))
 
@@ -1007,6 +1050,10 @@ class LiveDigitalTwinSession:
                     self._ctrl_sub_idx = 0
                     self._auto_step_ctx = None
                     self._custom_goal = None
+                if self.flight_phase == "CRASHED":
+                    self.flight_phase = "FLYING"
+                    self.crash_reason = ""
+                self.running = True
 
         elif mtype == "rc_input":
             if "sbus_hex" in msg:
@@ -1014,17 +1061,24 @@ class LiveDigitalTwinSession:
                 pwms, _, fs = decode_sbus_frame(raw)
                 self.rc.update_from_pwm(pwms, source="sbus", failsafe_flag=fs)
                 self.alpha_rl = self.rc.alpha_rl_switch
+                self._rc_last_virt_alpha = self.alpha_rl
             elif "crsf_hex" in msg:
                 raw = bytes.fromhex(str(msg["crsf_hex"]))
                 pwms = decode_crsf_rc_frame(raw)
                 self.rc.update_from_pwm(pwms, source="crsf", failsafe_flag=False)
                 self.alpha_rl = self.rc.alpha_rl_switch
+                self._rc_last_virt_alpha = self.alpha_rl
             elif "pwm" in msg and isinstance(msg["pwm"], list):
                 self.rc.update_from_pwm([int(x) for x in msg["pwm"]], source=str(msg.get("source", "hil")))
                 self.alpha_rl = self.rc.alpha_rl_switch
+                self._rc_last_virt_alpha = self.alpha_rl
             else:
                 if "alpha_switch" in msg:
-                    self.alpha_rl = _safe_float(msg["alpha_switch"], self.alpha_rl, 0.0, 1.0)
+                    incoming_a = _safe_float(msg["alpha_switch"], self.alpha_rl, 0.0, 1.0)
+                    # Only override global alpha_rl when the RC switch actually changed (prevents 30Hz ticks clobbering slider)
+                    if self._rc_last_virt_alpha is None or abs(incoming_a - self._rc_last_virt_alpha) > 1e-4:
+                        self.alpha_rl = incoming_a
+                        self._rc_last_virt_alpha = incoming_a
                 self.rc.update_from_normalized(
                     roll=float(msg.get("roll", 0.0)),
                     pitch=float(msg.get("pitch", 0.0)),
@@ -1062,8 +1116,13 @@ class LiveDigitalTwinSession:
                 if self.control_mode != "waypoint":
                     self.control_mode = "waypoint"
                     self.free_flight = True
-                if self.flight_phase == "IDLE":
-                    self.flight_phase = "TAKEOFF"
+                if self.flight_phase == "CRASHED":
+                    self.reset(task_id=self.task_id, ground_start=False, reset_battery=False)
+                elif self.flight_phase == "IDLE":
+                    self._handle_flight_action("takeoff")
+                elif self.flight_phase in ("LANDING", "RTH") and not self._low_batt_landing:
+                    self.flight_phase = "FLYING"
+                self.running = True
                 dx = wp[0] - float(sim.pos[0, 0])
                 dz = wp[2] - float(sim.pos[0, 2])
                 if math.hypot(dx, dz) > 0.6:
@@ -1086,6 +1145,13 @@ class LiveDigitalTwinSession:
                 self.free_flight = True
                 self.waypoint_idx = 0
                 self.active_waypoint = list(self.waypoints[0])
+                if self.flight_phase == "CRASHED":
+                    self.reset(task_id=self.task_id, ground_start=False, reset_battery=False)
+                elif self.flight_phase == "IDLE":
+                    self._handle_flight_action("takeoff")
+                elif self.flight_phase in ("LANDING", "RTH") and not self._low_batt_landing:
+                    self.flight_phase = "FLYING"
+                self.running = True
                 self._ctrl_sub_idx = 0
                 self._auto_step_ctx = None
                 self._custom_goal = None
@@ -1132,6 +1198,13 @@ class LiveDigitalTwinSession:
                     self._sync_obs_history_snapshot()
                 self.control_mode = "waypoint"
                 self.free_flight = True
+                if self.flight_phase == "CRASHED":
+                    self.reset(task_id=self.task_id, ground_start=False, reset_battery=False)
+                elif self.flight_phase == "IDLE":
+                    self._handle_flight_action("takeoff")
+                elif self.flight_phase in ("LANDING", "RTH") and not self._low_batt_landing:
+                    self.flight_phase = "FLYING"
+                self.running = True
                 self._ctrl_sub_idx = 0
                 self._auto_step_ctx = None
                 self._custom_goal = None
@@ -2021,6 +2094,9 @@ def api_experiments_summary() -> Dict[str, Any]:
         ("uvlm", "uvlm_calibration.json"),
         ("sysid", "bench_sysid.json"),
         ("rl_ablation", "rl_ablation_summary.json"),
+        ("ablation_matrix", "ablation/ablation_matrix_s42.json"),
+        ("ood_summary", "ood/ood_summary.json"),
+        ("flagship_selection", "flagship_selection.json"),
     ]:
         p = RESULTS_DIR / fname
         out[key] = json.loads(p.read_text(encoding="utf-8")) if p.exists() else None

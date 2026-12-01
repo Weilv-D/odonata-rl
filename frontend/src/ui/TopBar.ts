@@ -10,9 +10,11 @@ export interface TopBarCallbacks {
   onToggleSfx: () => void;
   onToggleZen: () => void;
   onToggleHelp: () => void;
+  onJumpBattery: () => void;
+  onJumpPolicy: () => void;
 }
 
-/** Top 48px Flight Test Station header: identity, 4-pillar mode switcher, status, transport. */
+/** Top 50px Flight Test Station header: identity, live status pills (link/phase/battery/alpha), 4-mode switcher, transport. */
 export class TopBar {
   private el: HTMLElement;
   private store: ConsoleStore;
@@ -23,6 +25,8 @@ export class TopBar {
   private modeBtns!: NodeListOf<HTMLButtonElement>;
   private linkBadge!: HTMLElement;
   private phasePill!: HTMLElement;
+  private battPill!: HTMLButtonElement;
+  private policyPill!: HTMLButtonElement;
   private recPill!: HTMLElement;
   private btnRun!: HTMLButtonElement;
   private selScale!: HTMLSelectElement;
@@ -50,8 +54,8 @@ export class TopBar {
       <div class="tb-brand">
         <svg class="brand-glyph" viewBox="0 0 28 28" aria-hidden="true">
           <path d="M14 5v18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-          <path d="M14 10L3.5 6.8L14 13L24.5 6.8Z" fill="currentColor" opacity="0.9"/>
-          <path d="M14 14.2L4.8 16.5L14 17.5L23.2 16.5Z" fill="currentColor" opacity="0.58"/>
+          <path d="M14 10L3.5 6.8L14 13L24.5 6.8Z" fill="currentColor" opacity="0.92"/>
+          <path d="M14 14.2L4.8 16.5L14 17.5L23.2 16.5Z" fill="currentColor" opacity="0.6"/>
         </svg>
         <div class="brand-meta">
           <span class="brand-name">ODONATA-M200</span>
@@ -59,6 +63,8 @@ export class TopBar {
         </div>
         <span class="status-pill connecting" id="tb-link">连接中</span>
         <span class="status-pill phase-pill flying" id="tb-phase">飞行中</span>
+        <button class="status-pill clickable batt-pill ok" id="tb-batt" title="2S LiPo 剩余电量 · 点击跳转换电/无限电设置">⚡ 100%</button>
+        <button class="status-pill clickable alpha-pill" id="tb-alpha-pill" title="当前生效控制律权重 α_eff · 点击跳转策略控制">α 0.00</button>
         <span class="status-pill rec-pill" id="tb-rec-pill" hidden>● REC 0</span>
       </div>
 
@@ -89,6 +95,8 @@ export class TopBar {
     this.modeBtns = this.el.querySelectorAll('#tb-modes .seg-btn');
     this.linkBadge = this.el.querySelector('#tb-link')!;
     this.phasePill = this.el.querySelector('#tb-phase')!;
+    this.battPill = this.el.querySelector('#tb-batt')!;
+    this.policyPill = this.el.querySelector('#tb-alpha-pill')!;
     this.recPill = this.el.querySelector('#tb-rec-pill')!;
     this.btnRun = this.el.querySelector('#tb-run')!;
     this.selScale = this.el.querySelector('#tb-scale')!;
@@ -104,6 +112,8 @@ export class TopBar {
       });
     });
 
+    this.battPill.addEventListener('click', () => this.cb.onJumpBattery());
+    this.policyPill.addEventListener('click', () => this.cb.onJumpPolicy());
     this.btnRun.addEventListener('click', () => this.cb.onToggleRun());
     this.el.querySelector('#tb-step')!.addEventListener('click', () => this.cb.onStepOnce());
     this.selScale.addEventListener('change', () => {
@@ -134,7 +144,7 @@ export class TopBar {
       this.linkBadge.textContent = '连接中';
     }
 
-    // Recording pill (shown only while actively recording or replaying)
+    // Recording pill
     if (this.store.isRecording) {
       this.recPill.hidden = false;
       this.recPill.className = 'status-pill rec-pill recording';
@@ -160,6 +170,21 @@ export class TopBar {
       this.phasePill.className = `status-pill phase-pill ${pCls}`;
       this.phasePill.textContent = f.run_mode === 'timed' && f.control_mode !== 'manual' ? `评测 · ${pTxt}` : pTxt;
 
+      // Always-visible 2S LiPo battery pill
+      const inf = Boolean(f.session?.infinite_battery);
+      const soc = f.powertrain?.soc_pct ?? 100;
+      const lowV = Boolean(f.powertrain?.low_voltage);
+      const bCls = inf ? 'info' : (lowV || soc < 15 ? 'danger' : (soc < 35 ? 'warn' : 'ok'));
+      this.battPill.className = `status-pill clickable batt-pill ${bCls}`;
+      this.battPill.textContent = inf ? '⚡ ∞' : `⚡ ${Math.round(soc)}%`;
+
+      // Always-visible effective control law / alpha pill
+      const isRl = f.alpha_rl > 0.01 && f.control_mode !== 'manual';
+      this.policyPill.className = `status-pill clickable alpha-pill ${isRl ? 'rl' : 'base'}`;
+      this.policyPill.textContent = f.control_mode === 'manual'
+        ? '开环直驱'
+        : (isRl ? `RL α=${f.alpha_rl.toFixed(2)}` : '经典底座');
+
       this.btnRun.classList.toggle('active', f.running);
       this.btnRun.textContent = f.running ? '⏸ 运行中' : '▶ 已暂停';
       const stepBtn = this.el.querySelector<HTMLButtonElement>('#tb-step');
@@ -168,7 +193,6 @@ export class TopBar {
       }
       const scaleStr = String(f.time_scale);
       if (this.selScale.value !== scaleStr) {
-        // Match closest option cleanly
         const opts = Array.from(this.selScale.options);
         const match = opts.find((o) => Math.abs(Number(o.value) - f.time_scale) < 0.02);
         if (match) this.selScale.value = match.value;

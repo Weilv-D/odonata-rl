@@ -101,7 +101,7 @@ export class LeftDock {
     this.el.innerHTML = `
       <div class="dock-tabs">
         <button class="dock-tab active" data-ltab="control">飞行控制</button>
-        <button class="dock-tab" data-ltab="environment">扰动与故障</button>
+        <button class="dock-tab" data-ltab="environment">扰动与故障 <span class="tab-badge" id="ld-env-badge" hidden>0</span></button>
       </div>
 
       <div class="dock-scroll">
@@ -115,9 +115,13 @@ export class LeftDock {
               <span class="sec-meta" id="ld-alpha-eff-badge">生效 α=0.00</span>
             </div>
             <div id="ld-ctrl-body">
-              <select class="policy-select" id="ld-policy-sel" title="热切换飞控策略权重">
-                <option value="classical">仅经典底座 (α=0)</option>
-              </select>
+              <div class="policy-row">
+                <select class="policy-select" id="ld-policy-sel" title="热切换飞控策略权重">
+                  <option value="classical">仅经典底座 (α=0)</option>
+                </select>
+                <button class="action-btn icon-sq" id="ld-policy-refresh" title="重新扫描磁盘策略权重 (零重启热发现)">↻</button>
+              </div>
+              <div class="policy-spec" id="ld-policy-spec" hidden></div>
               <div class="policy-hint" id="ld-policy-msg" hidden></div>
               <div class="seg-3" id="ld-alpha-seg" style="margin-top:8px">
                 <button class="seg-opt" data-a="0">0.0 经典</button>
@@ -363,6 +367,7 @@ export class LeftDock {
               <span class="sec-title">全局起降与状态控制</span>
               <span class="sec-meta" id="ld-phase-meta">FLYING</span>
             </div>
+            <button class="action-btn warn full" id="ld-abort-hold" hidden style="margin-bottom:6px">中止起降/返航 · 悬停接管</button>
             <div class="lifecycle-grid">
               <button class="action-btn accent" data-fact="takeoff">起飞</button>
               <button class="action-btn" data-fact="land">降落</button>
@@ -376,6 +381,10 @@ export class LeftDock {
 
         <!-- TAB 2: DISTURBANCES, FAULTS & PHYSICS (Cleanly separated!) -->
         <div class="dock-pane" id="lp-environment">
+          <div class="env-summary-bar" id="env-summary-bar">
+            <span id="env-active-summary">当前处于标称大气与健康机体状态</span>
+            <button class="inline-btn accent" id="env-reset-all" title="一键恢复默认风场、清除舵机故障并重置质量/气动至 1.00×">全部恢复标称</button>
+          </div>
           <section class="panel-sec">
             <div class="sec-hdr">
               <span class="sec-title">大气风场与可调阵风</span>
@@ -437,7 +446,7 @@ export class LeftDock {
 
           <section class="panel-sec">
             <div class="sec-hdr">
-              <span class="sec-title">动力学参数漂移 (RMA 联动)</span>
+              <span class="sec-title">动力学参数漂移 (隐式辨识联动)</span>
               <button class="inline-btn" id="env-scale-rst">恢复 1.0×</button>
             </div>
             <div class="ctrl-row">
@@ -448,7 +457,7 @@ export class LeftDock {
               <div class="ctrl-hdr"><span>气动升力缩放 k_a</span><span class="mono-val" id="env-v-aero">1.00×</span></div>
               <input class="flat-range" type="range" id="env-aero" min="0.75" max="1.35" step="0.05" value="1.00" />
             </div>
-            <div class="sub-hint">当前真值推重比 k_a/k_m = <b id="env-tw-true">1.00</b>（可对照右侧 RMA 实时辨识）</div>
+            <div class="sub-hint">当前真值推重比 k_a/k_m = <b id="env-tw-true">1.00</b>（可对照右侧辅助物理估计器）</div>
           </section>
 
           <section class="panel-sec">
@@ -474,7 +483,7 @@ export class LeftDock {
       });
     });
 
-    // Global Policy Hot-Swap
+    // Global Policy Hot-Swap & Live Catalog Refresh
     const polSel = this.q<HTMLSelectElement>('#ld-policy-sel');
     polSel.addEventListener('change', () => {
       const pid = polSel.value;
@@ -484,13 +493,16 @@ export class LeftDock {
       this.store.showToast(`策略已切换: ${optTxt}`, 'ok');
       this.sound.click(true);
     });
+    this.q('#ld-policy-refresh').addEventListener('click', () => {
+      this.client.refreshPolicies();
+      this.store.showToast('已重新扫描本地策略权重目录', 'info');
+      this.sound.click();
+    });
 
-    // Unified Global α_RL selector & slider (syncs Auto, Waypoint, and RC CH6!)
+    // Unified Global α_RL selector & slider (syncs Auto, Waypoint, and RC CH6 without quantization fights)
     const applyGlobalAlpha = (v: number) => {
+      this.rcCockpit.alphaSwitch = v;
       this.client.setAlphaRl(v);
-      if (this.store.primaryMode === 'rc') {
-        this.rcCockpit.setAlphaSwitch(v < 0.25 ? 0 : (v < 0.75 ? 0.5 : 1));
-      }
       this.store.resetLiveMetrics();
     };
     this.el.querySelectorAll<HTMLButtonElement>('#ld-alpha-seg .seg-opt').forEach((btn) => {
@@ -590,6 +602,12 @@ export class LeftDock {
         this.store.showToast(`指令已下发: ${btn.textContent}`, 'info');
         this.sound.click(true);
       });
+    });
+    this.q('#ld-abort-hold').addEventListener('click', () => {
+      this.client.sendFlightAction('abort_hold');
+      this.store.addLog('info', 'CTRL', '已中止起降/返航并切回空中悬停接管');
+      this.store.showToast('已中止起降/返航，恢复空中飞行', 'ok');
+      this.sound.click(true);
     });
     this.q('#ld-clear-trail').addEventListener('click', () => {
       this.cb.onClearTrails();
@@ -758,6 +776,15 @@ export class LeftDock {
       this.sound.click(true);
     });
 
+    // One-click reset all disturbances
+    this.q('#env-reset-all').addEventListener('click', () => {
+      this.selectedFaultWing = -1;
+      this.client.resetAllDisturbances();
+      this.store.addLog('ok', 'ENV', '一键恢复全部标称环境（默认风场 / 四翼100% / 1.00×质量气动）');
+      this.store.showToast('已一键恢复全部标称环境', 'ok');
+      this.sound.click(true);
+    });
+
     // Environment tab: Wind + adjustable Gust
     const envTurb = this.q<HTMLInputElement>('#env-turb');
     envTurb.addEventListener('input', () => {
@@ -825,11 +852,22 @@ export class LeftDock {
 
     this.el.querySelectorAll<HTMLButtonElement>('#env-fault-wings .wing-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
-        this.selectedFaultWing = Number(btn.dataset.fw);
+        const wi = Number(btn.dataset.fw);
+        if (this.selectedFaultWing === wi) {
+          // Clicking the already-faulted wing toggles it cleanly back to 100% healthy
+          this.selectedFaultWing = -1;
+          this.client.setFault(-1, 1.0, 0.0);
+          this.store.addLog('ok', 'SAFETY', `已恢复 ${WING_LABELS[wi]} 执行器至 100%`);
+          this.store.showToast(`${WING_LABELS[wi]} 已恢复健康 (100%)`, 'ok');
+          this.sound.click();
+          return;
+        }
+        this.selectedFaultWing = wi;
         const pct = Number(fHealth.value);
         const deg = Number(fStuck.value);
         this.client.setFault(this.selectedFaultWing, pct / 100, deg);
         this.store.addLog('error', 'SAFETY', `手动注入 ${WING_LABELS[this.selectedFaultWing]} 故障 (健康度 ${pct}%, 卡死 ${fmtSigned(deg, 0)}°)`);
+        this.store.showToast(`注入 ${WING_LABELS[wi]} 故障 (${pct}%) · 再点恢复`, 'danger');
         this.sound.click(true);
       });
     });
@@ -945,6 +983,16 @@ export class LeftDock {
     polMsg.hidden = !msgTxt;
     polMsg.textContent = msgTxt;
 
+    // Show loaded policy architecture & parameter spec pill
+    const polSpecEl = this.q('#ld-policy-spec');
+    const activePol = pols.find((p) => p.id === f.policy_id);
+    if (activePol && activePol.id !== 'classical' && activePol.compatible) {
+      polSpecEl.hidden = false;
+      polSpecEl.textContent = `${activePol.encoder.toUpperCase()}-H${activePol.history_len} · ${activePol.base_mode} · ${activePol.actor_params.toLocaleString()} params`;
+    } else {
+      polSpecEl.hidden = true;
+    }
+
     const alphaSet = sess?.alpha_rl_setting ?? f.alpha_rl;
     const effBadge = this.q('#ld-alpha-eff-badge');
     effBadge.textContent = `生效 α=${f.alpha_rl.toFixed(2)}`;
@@ -962,9 +1010,16 @@ export class LeftDock {
       b.classList.toggle('active', match);
     });
 
-    // --- Global Lifecycle Phase Sync (contextually highlights primary action) ---
+    // --- Global Lifecycle Phase Sync (contextually highlights primary action & abort-hold) ---
     const phase = f.flight_phase ?? 'FLYING';
     this.q('#ld-phase-meta').textContent = phase;
+    const abortBtn = this.q<HTMLButtonElement>('#ld-abort-hold');
+    const canAbort = phase === 'TAKEOFF' || phase === 'LANDING' || phase === 'RTH';
+    abortBtn.hidden = !canAbort;
+    if (canAbort) {
+      const pZh = phase === 'TAKEOFF' ? '起飞' : (phase === 'RTH' ? '返航' : '降落');
+      abortBtn.textContent = `中止${pZh} · 立即悬停接管`;
+    }
     this.el.querySelectorAll<HTMLButtonElement>('[data-fact]').forEach((b) => {
       const act = b.dataset.fact;
       const isPrimary =
@@ -1186,5 +1241,25 @@ export class LeftDock {
     this.q<HTMLInputElement>('#phy-shear').checked = f.physics.boundary_shear_on;
     this.q<HTMLInputElement>('#phy-thermal').checked = f.physics.thermal_on;
     this.q<HTMLInputElement>('#phy-noise').checked = f.sensors.noise_on;
+
+    // Active disturbance counter badge on tab + summary bar
+    const activeTags: string[] = [];
+    if (sess?.wind_user_override) activeTags.push('自定义风场');
+    if (minH < 0.95) activeTags.push('舵机故障');
+    if (sess && (Math.abs((sess.mass_scale ?? 1) - 1) > 0.01 || Math.abs((sess.aero_scale ?? 1) - 1) > 0.01)) {
+      activeTags.push('质量/气动漂移');
+    }
+    if (f.physics.boundary_shear_on) activeTags.push('风切变');
+    if (f.physics.thermal_on) activeTags.push('热气流');
+    if (f.sensors.noise_on) activeTags.push('IMU噪声');
+    const badge = this.q('#ld-env-badge');
+    badge.hidden = activeTags.length === 0;
+    badge.textContent = String(activeTags.length);
+    badge.classList.toggle('danger', minH < 0.95);
+    const sumEl = this.q('#env-active-summary');
+    sumEl.textContent = activeTags.length > 0
+      ? `激活 ${activeTags.length} 项：${activeTags.slice(0, 3).join(' · ')}${activeTags.length > 3 ? '…' : ''}`
+      : '当前处于标称大气与健康机体状态';
+    sumEl.classList.toggle('warn-text', activeTags.length > 0);
   }
 }

@@ -7,6 +7,16 @@ export class SoundEngine {
   private wingGain: GainNode | null = null;
   private lastAlertTime = 0;
 
+  constructor() {
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden && this.wingGain && this.ctx) {
+          this.wingGain.gain.setTargetAtTime(0.0, this.ctx.currentTime, 0.03);
+        }
+      });
+    }
+  }
+
   private ensureContext(): AudioContext | null {
     if (!this.ctx) {
       const AC = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;

@@ -166,6 +166,14 @@ function bootstrap(): void {
     onToggleHelp: () => {
       store.setUi({ helpOpen: !store.helpOpen });
     },
+    onJumpBattery: () => {
+      store.setUi({ rightTab: 'airframe', rightCollapsed: false });
+      sound.click();
+    },
+    onJumpPolicy: () => {
+      store.setUi({ leftTab: 'control', leftCollapsed: false });
+      sound.click();
+    },
   });
 
   const leftDock = new LeftDock(document.getElementById('left-dock')!, store, client, sound, rcCockpit, {
@@ -359,7 +367,8 @@ function bootstrap(): void {
       viewportEl.classList.toggle('wp-pick-cursor', isWp);
 
       scene3d.updateFromFrame(f, store.isReplaying);
-      sound.updateWingbeat(f.f_act_hz, f.running && !store.isReplaying);
+      const wingAudioActive = f.running && !store.isReplaying && f.flight_phase !== 'IDLE' && f.flight_phase !== 'CRASHED';
+      sound.updateWingbeat(f.f_act_hz, wingAudioActive);
 
       topBar.sync();
       leftDock.sync();

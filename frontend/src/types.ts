@@ -2,7 +2,7 @@ export type ControlMode = 'manual' | 'classical' | 'residual_rl' | 'rc' | 'waypo
 export type PrimaryMode = 'autonomous' | 'rc' | 'waypoint' | 'manual';
 export type FlightPhase = 'IDLE' | 'TAKEOFF' | 'FLYING' | 'LANDING' | 'RTH' | 'CRASHED';
 export type RunMode = 'continuous' | 'timed';
-export type FlightAction = 'takeoff' | 'land' | 'rth' | 'reset_air' | 'reset_ground' | 'emergency_kill' | 'recover_crash';
+export type FlightAction = 'takeoff' | 'land' | 'rth' | 'reset_air' | 'reset_ground' | 'emergency_kill' | 'recover_crash' | 'abort_hold';
 export type CameraPreset = 'chase' | 'fpv' | 'iso' | 'front' | 'side' | 'top' | 'wake';
 
 export interface PolicyDescriptor {

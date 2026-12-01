@@ -93,29 +93,38 @@ export class ViewportHud {
       <button class="dock-edge-btn left" id="vp-toggle-left" title="展开 / 收起左侧控制栏 ([)">◂</button>
       <button class="dock-edge-btn right" id="vp-toggle-right" title="展开 / 收起右侧遥测栏 (])">▸</button>
 
-      <!-- Top-Left Minimal Anodized Status Chip + Inline Wind Compass -->
+      <!-- Top-Left Two-Row Structured Avionics Status Card + Flow-Stacked Hints & Annunciators -->
       <div class="vp-status-bar">
         <div class="vp-chip" id="vp-main-chip">
-          <span class="chip-mode" id="vp-task">悬停抗阵风</span>
-          <span class="chip-env ok" id="vp-env">悬停</span>
-          <span class="chip-sep"></span>
-          <span class="chip-meta" id="vp-pose">0.0, 2.00, 0.0 m</span>
-          <span class="chip-sep"></span>
-          <span class="wind-compass" title="当前来流风向与风速">
-            <svg class="wind-arrow-svg" id="vp-wind-svg" viewBox="0 0 16 16" aria-hidden="true">
-              <path d="M8 2L11.5 13L8 10.5L4.5 13Z" fill="currentColor"/>
-            </svg>
-            <span id="vp-wind">0.0 m/s</span>
-          </span>
+          <div class="chip-top-row">
+            <span class="chip-mode" id="vp-task">悬停抗阵风</span>
+            <span class="chip-env ok" id="vp-env">悬停</span>
+            <span class="chip-clock" id="vp-clock">T+0.0s</span>
+          </div>
+          <div class="chip-bot-row">
+            <span class="chip-metric"><em>ALT</em> <b id="vp-alt">2.00m</b></span>
+            <span class="chip-sep"></span>
+            <span class="chip-metric"><em>IAS</em> <b id="vp-ias">0.0m/s</b></span>
+            <span class="chip-sep"></span>
+            <span class="chip-metric" title="机体系坐标 (X, Z)"><em>XZ</em> <b id="vp-pose">0.0, 0.0</b></span>
+            <span class="chip-sep"></span>
+            <span class="wind-compass" title="当前来流风向与风速">
+              <svg class="wind-arrow-svg" id="vp-wind-svg" viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M8 2L11.5 13L8 10.5L4.5 13Z" fill="currentColor"/>
+              </svg>
+              <span id="vp-wind">0.0 m/s</span>
+            </span>
+          </div>
         </div>
+
         <div class="vp-mode-tip" id="vp-wp-tip" hidden>
           <span class="tip-dot"></span>
           <span id="vp-wp-tip-txt">单击地面或雷达直接设航点 · 拖拽旋转视角</span>
         </div>
-      </div>
 
-      <!-- Debounced Zero-Flicker Safety Annunciators -->
-      <div class="vp-annunc-rail" id="vp-annunc-rail"></div>
+        <!-- Debounced Zero-Flicker Safety Annunciators (flow-stacked, never overlaps!) -->
+        <div class="vp-annunc-rail" id="vp-annunc-rail"></div>
+      </div>
 
       <!-- Non-intrusive Action Feedback Toast -->
       <div class="vp-toast" id="vp-toast" hidden></div>
@@ -577,7 +586,10 @@ export class ViewportHud {
     const envEl = this.q('#vp-env');
     envEl.textContent = envLabel;
     envEl.className = `chip-env ${envCls}`;
-    this.q('#vp-pose').textContent = `${clean0(f.pos[0], 1)}, ${clean0(f.pos[1], 2)}, ${clean0(f.pos[2], 1)} m`;
+    this.q('#vp-clock').textContent = `T+${f.t.toFixed(1)}s`;
+    this.q('#vp-alt').textContent = `${clean0(f.pos[1], 2)}m`;
+    this.q('#vp-ias').textContent = `${f.telemetry.airspeed_mps.toFixed(1)}m/s`;
+    this.q('#vp-pose').textContent = `${clean0(f.pos[0], 1)}, ${clean0(f.pos[2], 1)}`;
 
     // Inline Wind Compass rotation & speed
     const wx = f.wind_world[0];

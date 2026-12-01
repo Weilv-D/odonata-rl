@@ -241,6 +241,13 @@ export class ScopesRenderer {
       ctx.textAlign = 'center';
       ctx.fillText(labels[i], cx, h - 5 * dpr);
     }
+
+    if (alphaRl <= 0.01) {
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.72)';
+      ctx.font = `500 ${9.5 * dpr}px "Inter", "Noto Sans SC", sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.fillText('经典底座模式（Δu_RL = 0）', w * 0.5, padT + ph * 0.25);
+    }
   }
 
   private drawRCScope(pwms: number[], failsafe: boolean): void {
