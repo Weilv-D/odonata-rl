@@ -2,15 +2,17 @@ import type { SoundEngine } from '../audio/SoundEngine';
 import type { SimClient } from '../net/SimClient';
 import type { ConsoleStore } from '../state/ConsoleStore';
 import type {
+  FlightAction,
   LeftDockTab,
   ManualCmd,
   ManualPreset,
   RCArmState,
   RCFlightSubMode,
+  RunMode,
   WaypointClickMode,
 } from '../types';
 import type { RCCockpit } from './RCCockpit';
-import { downloadBlob, fmtSigned, markDragAwareRange, syncRangeValue } from './dom';
+import { downloadBlob, escHtml, fmtSigned, markDragAwareRange, syncRangeValue } from './dom';
 
 export interface LeftDockCallbacks {
   onClearTrails: () => void;
@@ -18,21 +20,46 @@ export interface LeftDockCallbacks {
 }
 
 const TASK_META: { id: number; name: string; desc: string }[] = [
-  { id: 0, name: '悬停抗阵风', desc: 'Dryden 湍流 + 3.0 m/s 突发阵风' },
-  { id: 1, name: '全包线过渡', desc: '悬停 ↔ 巡航 ↔ 滑翔 + ΔΦ 扫频' },
-  { id: 2, name: '3D 敏捷 8 字', desc: '三维李萨如轨迹 + 协调压坡度' },
-  { id: 3, name: '失速与容错', desc: '大攻角失速改出 + 单舵机降效' },
+  { id: 0, name: '悬停抗阵风', desc: 'Dryden 湍流 + 阵风冲击（可持续无限悬停）' },
+  { id: 1, name: '全包线循环', desc: '持续模式飞闭环跑道 / 定时模式飞论文直线基准' },
+  { id: 2, name: '3D 敏捷 8 字', desc: '无限循环三维李萨如轨迹 + 协调压坡度' },
+  { id: 3, name: '失速与容错', desc: '大攻角失速改出 + 单舵机降效容错' },
+  { id: 4, name: '自由包线', desc: '实时调节目标空速、高度、航向与无动力滑翔' },
 ];
+
+const OVERRIDE_ZH: Record<string, string> = {
+  WIND_TUNNEL: '风洞开环直驱',
+  GROUND_IDLE: '地面待命停机',
+  CRASHED: '坠机暂停',
+  LOW_BATTERY_LANDING: '低电自动迫降',
+  RC_KILL: 'RC 紧急停机',
+  RC_FAILSAFE: 'RC 失控保护回退经典',
+  RC_STABILIZE: 'RC 姿态直控',
+  RC_GLIDE: 'RC 无动力滑翔',
+  NO_COMPATIBLE_POLICY: '无兼容 RL 权重（经典运行）',
+  CLASSICAL_SELECTED: '经典底座模式',
+};
 
 const WING_LABELS = ['FL 前左', 'FR 前右', 'HL 后左', 'HR 后右'];
 
+function formatClock(sec: number): string {
+  const s = Math.max(0, sec);
+  const mins = Math.floor(s / 60);
+  const rem = s - mins * 60;
+  return mins > 0 ? `${String(mins).padStart(2, '0')}:${rem.toFixed(1).padStart(4, '0')}` : `${rem.toFixed(1)} s`;
+}
+
 /**
- * Mode-contextual Left Command Dock:
- * - Autonomous: unified alpha_RL control law (no redundant RL/Classical split), live 10s episode progress & stats, 4 tasks
- * - RC Pilot: 8-CH transmitter switches, failsafe drill, gamepad & virtual gimbal toggle
- * - Waypoint: direct/append click mode, manual XYZ add, clickable queue with single-delete, patrol
- * - Wind Tunnel: 4 physical presets (hover/cruise/glide/stall), 6-axis balance with L/W ratio, test-point recorder + CSV
- * - Environment: wind + adjustable gust, plant mass/aero scaling (for live RMA verification), fault health+stuck, physics
+ * Clean 2-Axis Left Command Dock (zero duplication across modes):
+ *   Tab 1 [飞行控制]:
+ *     1. Global Control Law & Policy Selector (shared across Auto / Waypoint / RC, displays α_set vs α_eff)
+ *     2. Mode-Specific Mission Panel (Auto Continuous/Timed + T0-T4 | RC 8-CH | Waypoint | Wind Tunnel)
+ *     3. Unified Global Flight Lifecycle Bar (Takeoff / Land / RTH / Air Reset / Ground Idle / Clear Trail)
+ *   Tab 2 [扰动与故障]:
+ *     1. Free-Flight Atmosphere & Gusts (explicitly isolated from Wind Tunnel)
+ *     2. Stall & Single-Servo Fault Lab (Inject/Recover Stall + 4-wing health/stuck fault)
+ *     3. Plant Mass/Aero Scaling (RMA verification)
+ *     4. High-Fidelity 500 Hz Physics Toggles
  */
 export class LeftDock {
   private el: HTMLElement;
@@ -45,6 +72,8 @@ export class LeftDock {
   private selectedFaultWing = -1;
   private lastWpSignature = '';
   private lastWtLogSig = '';
+  private lastPolicySig = '';
+  private benchDurationS = 10;
 
   constructor(
     container: HTMLElement,
@@ -71,41 +100,65 @@ export class LeftDock {
   private render(): void {
     this.el.innerHTML = `
       <div class="dock-tabs">
-        <button class="dock-tab active" data-ltab="control">操控台</button>
-        <button class="dock-tab" data-ltab="environment">环境与扰动</button>
+        <button class="dock-tab active" data-ltab="control">飞行控制</button>
+        <button class="dock-tab" data-ltab="environment">扰动与故障</button>
       </div>
 
       <div class="dock-scroll">
-        <!-- TAB 1: MODE-CONTEXTUAL CONTROL -->
+        <!-- TAB 1: UNIFIED FLIGHT CONTROL -->
         <div class="dock-pane active" id="lp-control">
 
-          <!-- A. AUTONOMOUS MODE (Unified Residual RL / Classical via α_RL) -->
-          <div class="mode-section" data-for-mode="autonomous">
-            <section class="panel-sec">
-              <div class="sec-hdr">
-                <span class="sec-title">控制律与残差权重 α_RL</span>
-                <span class="sec-meta" id="ld-policy-tag">GRU-H20</span>
+          <!-- 1) GLOBAL CONTROL LAW & POLICY CARD (Unified across Auto / Waypoint / RC) -->
+          <section class="panel-sec" id="ld-global-ctrl">
+            <div class="sec-hdr">
+              <span class="sec-title">飞控策略与残差权重 α_RL</span>
+              <span class="sec-meta" id="ld-alpha-eff-badge">生效 α=0.00</span>
+            </div>
+            <div id="ld-ctrl-body">
+              <select class="policy-select" id="ld-policy-sel" title="热切换飞控策略权重">
+                <option value="classical">仅经典底座 (α=0)</option>
+              </select>
+              <div class="policy-hint" id="ld-policy-msg" hidden></div>
+              <div class="seg-3" id="ld-alpha-seg" style="margin-top:8px">
+                <button class="seg-opt" data-a="0">0.0 经典</button>
+                <button class="seg-opt" data-a="0.5">0.5 混合</button>
+                <button class="seg-opt active" data-a="1">1.0 全RL</button>
               </div>
-              <div class="seg-3" id="ld-alpha-seg">
-                <button class="seg-opt" data-a="0">经典底座</button>
-                <button class="seg-opt" data-a="0.5">半混合</button>
-                <button class="seg-opt active" data-a="1">全残差 RL</button>
-              </div>
-              <div class="ctrl-row" style="margin-top:10px">
+              <div class="ctrl-row" style="margin-top:8px">
                 <div class="ctrl-hdr">
-                  <span>连续融合微调 (0=纯经典 → 1=全RL)</span>
+                  <span>设定权重 α_set (0=经典 → 1=全RL)</span>
                   <span class="mono-val accent-text" id="ld-alpha-val">1.00</span>
                 </div>
                 <input class="flat-range" type="range" id="ld-alpha-sl" min="0" max="1" step="0.05" value="1" />
               </div>
-            </section>
+            </div>
+            <div class="mode-notice" id="ld-ctrl-wt-note" hidden>
+              风洞台架采用开环直驱参数控制，闭环飞控策略已自动旁路（α_eff = 0）。
+            </div>
+          </section>
 
+          <!-- 2A. AUTONOMOUS MODE (Continuous Infinite vs Explicit Timed Benchmark + T0..T4) -->
+          <div class="mode-section" data-for-mode="autonomous">
             <section class="panel-sec">
               <div class="sec-hdr">
-                <span class="sec-title">本轮试飞进度与成绩</span>
-                <span class="sec-meta" id="ld-ep-time">0.0 / 10.0 s</span>
+                <span class="sec-title">运行机制与实时指标</span>
+                <span class="sec-meta" id="ld-ep-time">持续 0.0 s</span>
               </div>
-              <div class="meter-track"><div class="meter-fill ok" id="ld-ep-bar" style="width:0%"></div></div>
+              <div class="seg-2" id="ld-runmode-seg">
+                <button class="seg-opt active" data-rm="continuous">持续飞行 (∞)</button>
+                <button class="seg-opt" data-rm="timed">定时评测</button>
+              </div>
+              <div class="bench-bar" id="ld-bench-bar" hidden>
+                <div class="seg-3 compact" id="ld-bench-dur">
+                  <button class="seg-opt active" data-dur="10">10s</button>
+                  <button class="seg-opt" data-dur="30">30s</button>
+                  <button class="seg-opt" data-dur="60">60s</button>
+                </div>
+                <button class="action-btn accent" id="ld-bench-start">开始评测</button>
+              </div>
+              <div class="meter-track" id="ld-ep-track" style="margin-top:8px" hidden>
+                <div class="meter-fill ok" id="ld-ep-bar" style="width:0%"></div>
+              </div>
               <div class="kv-strip oled-strip" style="margin-top:8px">
                 <div class="kv-item"><span>均误差</span><strong id="ld-stat-err">0.00m</strong></div>
                 <div class="kv-item"><span>均功耗</span><strong id="ld-stat-pwr">0.0W</strong></div>
@@ -115,8 +168,8 @@ export class LeftDock {
 
             <section class="panel-sec">
               <div class="sec-hdr">
-                <span class="sec-title">飞行基准任务</span>
-                <span class="sec-meta">4 TASKS</span>
+                <span class="sec-title">自主飞行科目</span>
+                <span class="sec-meta">T0–T4</span>
               </div>
               <div class="task-list" id="ld-task-list">
                 ${TASK_META.map((t) => `
@@ -129,15 +182,27 @@ export class LeftDock {
                   </button>
                 `).join('')}
               </div>
-              <div class="btn-row-3" style="margin-top:8px">
-                <button class="action-btn" id="ld-reset-air">空中复位</button>
-                <button class="action-btn" id="ld-reset-gnd">地面起飞</button>
-                <button class="action-btn" id="ld-clear-trail">清空轨迹</button>
+
+              <!-- T4 Free Envelope interactive sliders -->
+              <div class="free-env-box" id="ld-free-env" hidden>
+                <div class="ctrl-row">
+                  <div class="ctrl-hdr"><span>目标空速 V_cmd</span><span class="mono-val" id="fe-v-spd">0.0 m/s</span></div>
+                  <input class="flat-range" type="range" id="fe-spd" min="0" max="6.5" step="0.25" value="0" />
+                </div>
+                <div class="ctrl-row">
+                  <div class="ctrl-hdr"><span>目标高度 H_cmd</span><span class="mono-val" id="fe-v-alt">2.2 m</span></div>
+                  <input class="flat-range" type="range" id="fe-alt" min="0.8" max="6.0" step="0.2" value="2.2" />
+                </div>
+                <div class="ctrl-row">
+                  <div class="ctrl-hdr"><span>悬停航向角</span><span class="mono-val" id="fe-v-yaw">0°</span></div>
+                  <input class="flat-range" type="range" id="fe-yaw" min="-180" max="180" step="10" value="0" />
+                </div>
+                <label class="switch-row"><span>无动力滑翔指令 (0 Hz Glide)</span><input type="checkbox" id="fe-glide" /></label>
               </div>
             </section>
           </div>
 
-          <!-- B. RC TELEOPERATION MODE -->
+          <!-- 2B. RC TELEOPERATION MODE (No duplicate α_RL or reset!) -->
           <div class="mode-section" data-for-mode="rc" hidden>
             <section class="panel-sec">
               <div class="sec-hdr">
@@ -147,7 +212,7 @@ export class LeftDock {
               <div class="kv-strip oled-strip">
                 <div class="kv-item"><span>信号源</span><strong id="ld-rc-src">VIRTUAL</strong></div>
                 <div class="kv-item"><span>RSSI</span><strong id="ld-rc-rssi">100%</strong></div>
-                <div class="kv-item"><span>当前 α</span><strong id="ld-rc-aeff">1.00</strong></div>
+                <div class="kv-item"><span>CH6 档位</span><strong id="ld-rc-aeff">1.00</strong></div>
               </div>
               <button class="action-btn full" id="ld-toggle-sticks" style="margin-top:8px">隐藏虚拟双摇杆</button>
             </section>
@@ -158,13 +223,6 @@ export class LeftDock {
                 <button class="seg-opt active" data-rcm="pos_hold">POS-HOLD</button>
                 <button class="seg-opt" data-rcm="stabilize">STABILIZE</button>
                 <button class="seg-opt" data-rcm="glide">GLIDE</button>
-              </div>
-
-              <div class="sec-hdr" style="margin-top:10px"><span class="sec-title">CH6 残差安全三档</span><span class="sec-meta">FALLBACK</span></div>
-              <div class="seg-3" id="ld-rc-alpha">
-                <button class="seg-opt" data-rca="0">0.0 经典</button>
-                <button class="seg-opt" data-rca="0.5">0.5 混合</button>
-                <button class="seg-opt active" data-rca="1">1.0 全RL</button>
               </div>
 
               <div class="sec-hdr" style="margin-top:10px"><span class="sec-title">CH8 安全解锁 / 返航</span><span class="sec-meta">SAFETY</span></div>
@@ -181,19 +239,13 @@ export class LeftDock {
                 </div>
                 <input class="flat-range" type="range" id="ld-rc-dphi" min="0" max="180" step="5" value="90" />
               </div>
-            </section>
 
-            <section class="panel-sec">
-              <div class="sec-hdr"><span class="sec-title">失控保护演练与按键</span></div>
-              <div class="btn-row-2">
-                <button class="action-btn danger" id="ld-fs-toggle">模拟 RC 失控</button>
-                <button class="action-btn" id="ld-rc-reset">空中复位</button>
-              </div>
-              <p class="hint-text"><b>W/S</b> 前后 · <b>A/D</b> 左右 · <b>Q/E</b> 偏航 · <b>R/F</b> 升降；支持直插 USB 手柄 / 航模控。</p>
+              <button class="action-btn danger full" id="ld-fs-toggle" style="margin-top:8px">模拟 RC 链路失控</button>
+              <p class="hint-text"><b>W/S</b> 前后 · <b>A/D</b> 左右 · <b>Q/E</b> 偏航 · <b>R/F</b> 升降；支持直插 USB 手柄 / 航模控。CH6 融合权重与上方全局 α_RL 联动。</p>
             </section>
           </div>
 
-          <!-- C. WAYPOINT MISSION MODE -->
+          <!-- 2C. WAYPOINT MISSION MODE (No duplicate α_RL!) -->
           <div class="mode-section" data-for-mode="waypoint" hidden>
             <section class="panel-sec">
               <div class="sec-hdr">
@@ -212,13 +264,6 @@ export class LeftDock {
                   <button class="seg-opt" data-wcm="append">追加巡航点</button>
                 </div>
                 <input class="flat-range" type="range" id="ld-wp-alt" min="0.8" max="6.0" step="0.2" value="2.2" style="margin-top:7px" />
-              </div>
-              <div class="ctrl-row" style="margin-top:8px">
-                <div class="ctrl-hdr">
-                  <span>航点跟踪权重 α_RL</span>
-                  <span class="mono-val" id="ld-wp-alpha-val">1.00</span>
-                </div>
-                <input class="flat-range" type="range" id="ld-wp-alpha" min="0" max="1" step="0.05" value="1" />
               </div>
             </section>
 
@@ -243,11 +288,11 @@ export class LeftDock {
             </section>
           </div>
 
-          <!-- D. WIND TUNNEL BENCH MODE -->
+          <!-- 2D. WIND TUNNEL BENCH MODE -->
           <div class="mode-section" data-for-mode="manual" hidden>
             <section class="panel-sec">
               <div class="sec-hdr">
-                <span class="sec-title">风洞工况预设</span>
+                <span class="sec-title">风洞配平预设 (实时同步标定表)</span>
                 <span class="sec-meta" id="ld-wt-rig-tag">系留天平</span>
               </div>
               <div class="btn-row-4" id="ld-wt-presets">
@@ -263,14 +308,14 @@ export class LeftDock {
             </section>
 
             <section class="panel-sec">
-              <div class="sec-hdr"><span class="sec-title">气动与姿态参数</span></div>
-              <div class="ctrl-row"><div class="ctrl-hdr"><span>基准扑频 f</span><span class="mono-val" id="wt-v-freq">11.5 Hz</span></div><input class="flat-range" type="range" id="wt-freq" min="0" max="16.5" step="0.25" value="11.5" /></div>
-              <div class="ctrl-row"><div class="ctrl-hdr"><span>前后翼相移 ΔΦ</span><span class="mono-val" id="wt-v-dphi">90°</span></div><input class="flat-range" type="range" id="wt-dphi" min="0" max="180" step="5" value="90" /></div>
-              <div class="ctrl-row"><div class="ctrl-hdr"><span>来流空速 U∞</span><span class="mono-val" id="wt-v-air">5.5 m/s</span></div><input class="flat-range" type="range" id="wt-air" min="0" max="11" step="0.2" value="5.5" /></div>
+              <div class="sec-hdr"><span class="sec-title">独立风洞来流与姿态参数</span></div>
+              <div class="ctrl-row"><div class="ctrl-hdr"><span>基准扑频 f</span><span class="mono-val" id="wt-v-freq">10.5 Hz</span></div><input class="flat-range" type="range" id="wt-freq" min="0" max="16.5" step="0.25" value="10.5" /></div>
+              <div class="ctrl-row"><div class="ctrl-hdr"><span>前后翼相移 ΔΦ</span><span class="mono-val" id="wt-v-dphi">71°</span></div><input class="flat-range" type="range" id="wt-dphi" min="0" max="180" step="5" value="71" /></div>
+              <div class="ctrl-row"><div class="ctrl-hdr"><span>风洞来流空速 U∞</span><span class="mono-val" id="wt-v-air">5.5 m/s</span></div><input class="flat-range" type="range" id="wt-air" min="0" max="11" step="0.2" value="5.5" /></div>
               <div class="ctrl-row">
-                <div class="ctrl-hdr"><span>机身迎角 / 滚转</span><span class="mono-val" id="wt-v-att">+6° / 0°</span></div>
+                <div class="ctrl-hdr"><span>机身迎角 / 滚转</span><span class="mono-val" id="wt-v-att">+20° / 0°</span></div>
                 <div class="dual-range">
-                  <input class="flat-range" type="range" id="wt-pitch" min="-15" max="42" step="1" value="6" />
+                  <input class="flat-range" type="range" id="wt-pitch" min="-15" max="42" step="1" value="20" />
                   <input class="flat-range" type="range" id="wt-roll" min="-30" max="30" step="1" value="0" />
                 </div>
               </div>
@@ -307,14 +352,33 @@ export class LeftDock {
               </div>
             </section>
           </div>
+
+          <!-- 3) UNIFIED GLOBAL FLIGHT LIFECYCLE BAR (Available in Auto / Waypoint / RC) -->
+          <section class="panel-sec" id="ld-lifecycle-sec">
+            <div class="sec-hdr">
+              <span class="sec-title">全局起降与状态控制</span>
+              <span class="sec-meta" id="ld-phase-meta">FLYING</span>
+            </div>
+            <div class="lifecycle-grid">
+              <button class="action-btn accent" data-fact="takeoff">起飞</button>
+              <button class="action-btn" data-fact="land">降落</button>
+              <button class="action-btn" data-fact="rth">返航</button>
+              <button class="action-btn" data-fact="reset_air">空中复位</button>
+              <button class="action-btn" data-fact="reset_ground">地面待命</button>
+              <button class="action-btn" id="ld-clear-trail">清轨迹</button>
+            </div>
+          </section>
         </div>
 
-        <!-- TAB 2: ENVIRONMENT, PLANT PERTURBATIONS & FAULTS -->
+        <!-- TAB 2: DISTURBANCES, FAULTS & PHYSICS (Cleanly separated!) -->
         <div class="dock-pane" id="lp-environment">
           <section class="panel-sec">
             <div class="sec-hdr">
               <span class="sec-title">大气风场与可调阵风</span>
               <span class="sec-meta" id="env-wind-mode">任务默认</span>
+            </div>
+            <div class="mode-notice" id="env-wt-isolated" hidden>
+              当前处于风洞台架模式，此区仅作用于自由飞行，与风洞来流严格隔离。
             </div>
             <div class="ctrl-row">
               <div class="ctrl-hdr"><span>Dryden 湍流强度 σ</span><span class="mono-val" id="env-v-turb">0.85 m/s</span></div>
@@ -334,33 +398,20 @@ export class LeftDock {
                 <input class="flat-range" type="range" id="env-gust-ang" min="0" max="360" step="15" value="75" />
               </div>
             </div>
-            <div class="btn-row-3" style="margin-top:8px">
-              <button class="action-btn danger" id="env-gust">注入阵风</button>
-              <button class="action-btn danger" id="env-stall">注入失速</button>
-              <button class="action-btn" id="env-wind-rst">默认风场</button>
+            <div class="btn-row-2" style="margin-top:8px">
+              <button class="action-btn danger" id="env-gust">注入阵风冲击</button>
+              <button class="action-btn" id="env-wind-rst">恢复默认风场</button>
             </div>
           </section>
 
           <section class="panel-sec">
             <div class="sec-hdr">
-              <span class="sec-title">动力学参数扰动 (RMA 联动)</span>
-              <button class="inline-btn" id="env-scale-rst">恢复 1.0×</button>
-            </div>
-            <div class="ctrl-row">
-              <div class="ctrl-hdr"><span>整机质量缩放 k_m</span><span class="mono-val" id="env-v-mass">1.00×</span></div>
-              <input class="flat-range" type="range" id="env-mass" min="0.75" max="1.35" step="0.05" value="1.00" />
-            </div>
-            <div class="ctrl-row">
-              <div class="ctrl-hdr"><span>气动升力缩放 k_a</span><span class="mono-val" id="env-v-aero">1.00×</span></div>
-              <input class="flat-range" type="range" id="env-aero" min="0.75" max="1.35" step="0.05" value="1.00" />
-            </div>
-            <div class="sub-hint">当前真值推重比 k_a/k_m = <b id="env-tw-true">1.00</b>（可对照右侧 RMA 实时辨识）</div>
-          </section>
-
-          <section class="panel-sec">
-            <div class="sec-hdr">
-              <span class="sec-title">单舵机降效与卡死故障</span>
+              <span class="sec-title">失速演练与单舵机故障</span>
               <span class="sec-meta" id="env-fault-tag">全部正常</span>
+            </div>
+            <div class="btn-row-2" style="margin-bottom:8px">
+              <button class="action-btn danger" id="env-stall">注入大攻角失速</button>
+              <button class="action-btn" id="env-stall-rec">失速改出复位</button>
             </div>
             <div class="wing-grid" id="env-fault-wings">
               ${WING_LABELS.map((lbl, idx) => `
@@ -378,6 +429,22 @@ export class LeftDock {
               </div>
             </div>
             <button class="action-btn full" id="env-fault-clear" style="margin-top:8px">恢复全部四翼健康 (100%)</button>
+          </section>
+
+          <section class="panel-sec">
+            <div class="sec-hdr">
+              <span class="sec-title">动力学参数漂移 (RMA 联动)</span>
+              <button class="inline-btn" id="env-scale-rst">恢复 1.0×</button>
+            </div>
+            <div class="ctrl-row">
+              <div class="ctrl-hdr"><span>整机质量缩放 k_m</span><span class="mono-val" id="env-v-mass">1.00×</span></div>
+              <input class="flat-range" type="range" id="env-mass" min="0.75" max="1.35" step="0.05" value="1.00" />
+            </div>
+            <div class="ctrl-row">
+              <div class="ctrl-hdr"><span>气动升力缩放 k_a</span><span class="mono-val" id="env-v-aero">1.00×</span></div>
+              <input class="flat-range" type="range" id="env-aero" min="0.75" max="1.35" step="0.05" value="1.00" />
+            </div>
+            <div class="sub-hint">当前真值推重比 k_a/k_m = <b id="env-tw-true">1.00</b>（可对照右侧 RMA 实时辨识）</div>
           </section>
 
           <section class="panel-sec">
@@ -403,20 +470,28 @@ export class LeftDock {
       });
     });
 
-    // Unified Autonomous α_RL selector & slider (eliminates redundant RL vs Classical switch!)
-    const applyAutoAlpha = (v: number) => {
-      this.client.setParams({
-        control_mode: v <= 1e-6 ? 'classical' : 'residual_rl',
-        free_flight: true,
-        alpha_rl: v,
-      });
+    // Global Policy Hot-Swap
+    const polSel = this.q<HTMLSelectElement>('#ld-policy-sel');
+    polSel.addEventListener('change', () => {
+      const pid = polSel.value;
+      this.client.selectPolicy(pid);
+      this.store.addLog('info', 'CTRL', `切换飞控策略权重: ${pid}`);
+      this.sound.click(true);
+    });
+
+    // Unified Global α_RL selector & slider (syncs Auto, Waypoint, and RC CH6!)
+    const applyGlobalAlpha = (v: number) => {
+      this.client.setAlphaRl(v);
+      if (this.store.primaryMode === 'rc') {
+        this.rcCockpit.setAlphaSwitch(v < 0.25 ? 0 : (v < 0.75 ? 0.5 : 1));
+      }
       this.store.resetLiveMetrics();
     };
     this.el.querySelectorAll<HTMLButtonElement>('#ld-alpha-seg .seg-opt').forEach((btn) => {
       btn.addEventListener('click', () => {
         const v = Number(btn.dataset.a);
-        applyAutoAlpha(v);
-        this.store.addLog('info', 'CTRL', `设置自主控制融合权重 α_RL = ${v.toFixed(2)}`);
+        applyGlobalAlpha(v);
+        this.store.addLog('info', 'CTRL', `设置全局融合权重 α_RL = ${v.toFixed(2)}`);
         this.sound.click(true);
       });
     });
@@ -424,17 +499,46 @@ export class LeftDock {
     alphaSl.addEventListener('input', () => {
       const v = Number(alphaSl.value);
       this.q('#ld-alpha-val').textContent = v.toFixed(2);
-      applyAutoAlpha(v);
+      applyGlobalAlpha(v);
     });
 
-    // 4 Benchmark tasks
+    // Run Mode (Continuous Infinite vs Timed Benchmark)
+    this.el.querySelectorAll<HTMLButtonElement>('#ld-runmode-seg .seg-opt').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const rm = btn.dataset.rm as RunMode;
+        this.cb.onClearTrails();
+        this.client.setRunMode(rm, this.benchDurationS);
+        this.store.resetLiveMetrics();
+        this.store.addLog('info', 'SYS', rm === 'continuous' ? '切换至持续无限飞行模式' : `切换至定时评测模式 (${this.benchDurationS}s)`);
+        this.sound.click(true);
+      });
+    });
+    this.el.querySelectorAll<HTMLButtonElement>('#ld-bench-dur .seg-opt').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.benchDurationS = Number(btn.dataset.dur) || 10;
+        this.el.querySelectorAll<HTMLButtonElement>('#ld-bench-dur .seg-opt').forEach((b) => {
+          b.classList.toggle('active', Number(b.dataset.dur) === this.benchDurationS);
+        });
+        this.client.setParams({ benchmark_duration_s: this.benchDurationS });
+        this.sound.click();
+      });
+    });
+    this.q('#ld-bench-start').addEventListener('click', () => {
+      const tid = Math.min(3, this.store.activeFrame?.task_id ?? 0);
+      this.cb.onClearTrails();
+      this.client.startBenchmark(tid, this.benchDurationS);
+      this.cb.onResetComplete();
+      this.store.addLog('info', 'SYS', `启动 T${tid} 定时评测 (${this.benchDurationS}s)`);
+      this.sound.click(true);
+    });
+
+    // 5 Autonomous Tasks (T0-T4)
     this.el.querySelectorAll<HTMLButtonElement>('#ld-task-list .task-item').forEach((btn) => {
       btn.addEventListener('click', () => {
         const tid = Number(btn.dataset.task);
         this.cb.onClearTrails();
-        const mode = this.store.activeFrame?.control_mode;
-        if (mode !== 'classical' && mode !== 'residual_rl') {
-          this.client.setMode('residual_rl', true);
+        if (tid === 4 && this.store.activeFrame?.run_mode === 'timed') {
+          this.client.setRunMode('continuous');
         }
         this.client.reset(tid, false);
         this.cb.onResetComplete();
@@ -442,20 +546,43 @@ export class LeftDock {
       });
     });
 
-    // Reset & clear
-    this.q('#ld-reset-air').addEventListener('click', () => {
-      this.cb.onClearTrails();
-      this.client.reset(undefined, false);
-      this.cb.onResetComplete();
-      this.store.addLog('info', 'CTRL', '执行空中姿态复位');
-      this.sound.click(true);
+    // T4 Free Envelope controls
+    const feSpd = this.q<HTMLInputElement>('#fe-spd');
+    const feAlt = this.q<HTMLInputElement>('#fe-alt');
+    const feYaw = this.q<HTMLInputElement>('#fe-yaw');
+    const feGlide = this.q<HTMLInputElement>('#fe-glide');
+    feSpd.addEventListener('input', () => {
+      const v = Number(feSpd.value);
+      this.q('#fe-v-spd').textContent = `${v.toFixed(1)} m/s`;
+      this.client.setFreeEnv({ target_speed: v });
     });
-    this.q('#ld-reset-gnd').addEventListener('click', () => {
-      this.cb.onClearTrails();
-      this.client.reset(undefined, true);
-      this.cb.onResetComplete();
-      this.store.addLog('info', 'CTRL', '执行地面起飞位复位');
-      this.sound.click(true);
+    feAlt.addEventListener('input', () => {
+      const v = Number(feAlt.value);
+      this.q('#fe-v-alt').textContent = `${v.toFixed(1)} m`;
+      this.client.setFreeEnv({ target_alt: v });
+    });
+    feYaw.addEventListener('input', () => {
+      const v = Number(feYaw.value);
+      this.q('#fe-v-yaw').textContent = `${Math.round(v)}°`;
+      this.client.setFreeEnv({ target_yaw_deg: v });
+    });
+    feGlide.addEventListener('change', () => {
+      this.client.setFreeEnv({ glide: feGlide.checked });
+      this.sound.click();
+    });
+
+    // Global Flight Lifecycle Actions
+    this.el.querySelectorAll<HTMLButtonElement>('[data-fact]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const act = btn.dataset.fact as FlightAction;
+        if (act === 'reset_air' || act === 'reset_ground') {
+          this.cb.onClearTrails();
+          this.cb.onResetComplete();
+        }
+        this.client.sendFlightAction(act);
+        this.store.addLog('info', 'CTRL', `执行飞行动作: ${btn.textContent}`);
+        this.sound.click(true);
+      });
     });
     this.q('#ld-clear-trail').addEventListener('click', () => {
       this.cb.onClearTrails();
@@ -472,14 +599,6 @@ export class LeftDock {
         const m = btn.dataset.rcm as RCFlightSubMode;
         this.rcCockpit.setFlightMode(m);
         this.store.addLog('info', 'CTRL', `RC CH5 切换至 ${m.toUpperCase()}`);
-        this.sound.click();
-      });
-    });
-    this.el.querySelectorAll<HTMLButtonElement>('#ld-rc-alpha .seg-opt').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const a = Number(btn.dataset.rca);
-        this.rcCockpit.setAlphaSwitch(a);
-        this.store.addLog('info', 'CTRL', `RC CH6 残差档位切换至 α=${a.toFixed(1)}`);
         this.sound.click();
       });
     });
@@ -503,14 +622,8 @@ export class LeftDock {
       if (!cur) this.sound.alertBeep(true);
       else this.sound.click(true);
     });
-    this.q('#ld-rc-reset').addEventListener('click', () => {
-      this.cb.onClearTrails();
-      this.client.reset(undefined, false);
-      this.cb.onResetComplete();
-      this.sound.click(true);
-    });
 
-    // Waypoint controls (click mode + manual XYZ add + goto/delete)
+    // Waypoint controls
     this.el.querySelectorAll<HTMLButtonElement>('#ld-wp-click-mode .seg-opt').forEach((btn) => {
       btn.addEventListener('click', () => {
         this.store.setUi({ waypointClickMode: btn.dataset.wcm as WaypointClickMode });
@@ -520,12 +633,6 @@ export class LeftDock {
     const wpAlt = this.q<HTMLInputElement>('#ld-wp-alt');
     wpAlt.addEventListener('input', () => {
       this.store.setUi({ waypointAltM: Number(wpAlt.value) });
-    });
-    const wpAlpha = this.q<HTMLInputElement>('#ld-wp-alpha');
-    wpAlpha.addEventListener('input', () => {
-      const v = Number(wpAlpha.value);
-      this.q('#ld-wp-alpha-val').textContent = v.toFixed(2);
-      this.client.setAlphaRl(v);
     });
     this.q('#ld-wp-add').addEventListener('click', () => {
       const x = Number(this.q<HTMLInputElement>('#wp-in-x').value) || 0;
@@ -584,17 +691,11 @@ export class LeftDock {
     });
 
     const wtMap: [string, keyof ManualCmd][] = [
-      ['#wt-freq', 'freq'],
-      ['#wt-dphi', 'dphi_deg'],
-      ['#wt-air', 'airspeed'],
-      ['#wt-pitch', 'body_pitch_deg'],
-      ['#wt-roll', 'body_roll_deg'],
-      ['#wt-fl', 'theta_FL_deg'],
-      ['#wt-fr', 'theta_FR_deg'],
-      ['#wt-hl', 'theta_HL_deg'],
-      ['#wt-hr', 'theta_HR_deg'],
-      ['#wt-abdp', 'abd_pitch_deg'],
-      ['#wt-abdy', 'abd_yaw_deg'],
+      ['#wt-freq', 'freq'], ['#wt-dphi', 'dphi_deg'], ['#wt-air', 'airspeed'],
+      ['#wt-pitch', 'body_pitch_deg'], ['#wt-roll', 'body_roll_deg'],
+      ['#wt-fl', 'theta_FL_deg'], ['#wt-fr', 'theta_FR_deg'],
+      ['#wt-hl', 'theta_HL_deg'], ['#wt-hr', 'theta_HR_deg'],
+      ['#wt-abdp', 'abd_pitch_deg'], ['#wt-abdy', 'abd_yaw_deg'],
     ];
     for (const [sel, key] of wtMap) {
       const inp = this.q<HTMLInputElement>(sel);
@@ -653,37 +754,24 @@ export class LeftDock {
       this.store.addLog('warn', 'ENV', `注入 1-cos 阵风冲击 (${m.toFixed(1)} m/s, 方向 ${Math.round(a)}°)`);
       this.sound.click(true);
     });
-    this.q('#env-stall').addEventListener('click', () => {
-      this.client.triggerStall();
-      this.store.addLog('warn', 'ENV', '注入大攻角 (+38°) 失速扰动');
-      this.sound.click(true);
-    });
     this.q('#env-wind-rst').addEventListener('click', () => {
       this.client.resetWind();
       this.store.addLog('info', 'ENV', '恢复当前任务默认风场配置');
       this.sound.click();
     });
 
-    // Plant Perturbation (Mass / Aero scaling directly linked to RMA tw_true)
-    const envMass = this.q<HTMLInputElement>('#env-mass');
-    const envAero = this.q<HTMLInputElement>('#env-aero');
-    envMass.addEventListener('input', () => {
-      const km = Number(envMass.value);
-      this.q('#env-v-mass').textContent = `${km.toFixed(2)}×`;
-      this.client.setPlantScale(km, undefined);
+    // Stall & Single-Servo Fault Lab
+    this.q('#env-stall').addEventListener('click', () => {
+      this.client.triggerStall();
+      this.store.addLog('warn', 'ENV', '注入大攻角 (+38°) 失速扰动');
+      this.sound.click(true);
     });
-    envAero.addEventListener('input', () => {
-      const ka = Number(envAero.value);
-      this.q('#env-v-aero').textContent = `${ka.toFixed(2)}×`;
-      this.client.setPlantScale(undefined, ka);
-    });
-    this.q('#env-scale-rst').addEventListener('click', () => {
-      this.client.resetPlantScale();
-      this.store.addLog('info', 'ENV', '质量与气动缩放恢复至标称 1.00×');
-      this.sound.click();
+    this.q('#env-stall-rec').addEventListener('click', () => {
+      this.client.recoverStall();
+      this.store.addLog('ok', 'ENV', '执行失速改出复位');
+      this.sound.click(true);
     });
 
-    // Fault injection (Health + Stuck angle bias)
     const fHealth = this.q<HTMLInputElement>('#env-fhealth');
     const fStuck = this.q<HTMLInputElement>('#env-fstuck');
     const emitFaultIfSelected = () => {
@@ -711,6 +799,25 @@ export class LeftDock {
       this.selectedFaultWing = -1;
       this.client.setFault(-1, 1.0, 0.0);
       this.store.addLog('ok', 'SAFETY', '手动恢复全部四翼执行器至 100%');
+      this.sound.click();
+    });
+
+    // Plant Perturbation (Mass / Aero scaling)
+    const envMass = this.q<HTMLInputElement>('#env-mass');
+    const envAero = this.q<HTMLInputElement>('#env-aero');
+    envMass.addEventListener('input', () => {
+      const km = Number(envMass.value);
+      this.q('#env-v-mass').textContent = `${km.toFixed(2)}×`;
+      this.client.setPlantScale(km, undefined);
+    });
+    envAero.addEventListener('input', () => {
+      const ka = Number(envAero.value);
+      this.q('#env-v-aero').textContent = `${ka.toFixed(2)}×`;
+      this.client.setPlantScale(undefined, ka);
+    });
+    this.q('#env-scale-rst').addEventListener('click', () => {
+      this.client.resetPlantScale();
+      this.store.addLog('info', 'ENV', '质量与气动缩放恢复至标称 1.00×');
       this.sound.click();
     });
 
@@ -743,6 +850,21 @@ export class LeftDock {
     this.el.querySelectorAll<HTMLElement>('.mode-section').forEach((sec) => {
       sec.hidden = sec.dataset.forMode !== pm;
     });
+    this.q('#ld-ctrl-body').hidden = pm === 'manual';
+    this.q('#ld-ctrl-wt-note').hidden = pm !== 'manual';
+    this.q('#ld-lifecycle-sec').hidden = pm === 'manual';
+    this.q('#env-wt-isolated').hidden = pm !== 'manual';
+
+    // Populate Policy dropdown whenever catalog changes
+    const pols = this.store.policies;
+    const polSig = pols.map((p) => `${p.id}:${p.compatible}`).join('|');
+    if (pols.length > 0 && polSig !== this.lastPolicySig) {
+      this.lastPolicySig = polSig;
+      const sel = this.q<HTMLSelectElement>('#ld-policy-sel');
+      sel.innerHTML = pols.map((p) => (
+        `<option value="${escHtml(p.id)}"${p.compatible ? '' : ' disabled'}>${escHtml(p.label)}${p.compatible ? '' : ' [不兼容]'}</option>`
+      )).join('');
+    }
 
     // Waypoint click mode toggle
     this.el.querySelectorAll<HTMLButtonElement>('#ld-wp-click-mode .seg-opt').forEach((b) => {
@@ -773,25 +895,51 @@ export class LeftDock {
     if (!f) return;
     const sess = f.session;
 
-    // --- Autonomous sync ---
-    const effAlpha = f.control_mode === 'classical' ? 0.0 : (sess?.alpha_rl_setting ?? f.alpha_rl);
-    this.q('#ld-policy-tag').textContent = f.policy_loaded
-      ? `${(f.rma?.encoder || 'gru').toUpperCase()}-H${f.rma?.history_len ?? 20}`
-      : '仅经典底座';
-    syncRangeValue(this.q<HTMLInputElement>('#ld-alpha-sl'), effAlpha);
-    this.q('#ld-alpha-val').textContent = effAlpha.toFixed(2);
+    // --- Global Policy & α_RL Sync ---
+    const polSel = this.q<HTMLSelectElement>('#ld-policy-sel');
+    if (f.policy_id && polSel.value !== f.policy_id) {
+      const hasOpt = Array.from(polSel.options).some((o) => o.value === f.policy_id);
+      if (hasOpt) polSel.value = f.policy_id;
+    }
+    const polMsg = this.q('#ld-policy-msg');
+    const overrideNote = f.alpha_override_reason ? (OVERRIDE_ZH[f.alpha_override_reason] ?? f.alpha_override_reason) : '';
+    const msgTxt = f.policy_status_msg || overrideNote;
+    polMsg.hidden = !msgTxt;
+    polMsg.textContent = msgTxt;
+
+    const alphaSet = sess?.alpha_rl_setting ?? f.alpha_rl;
+    const effBadge = this.q('#ld-alpha-eff-badge');
+    effBadge.textContent = `生效 α=${f.alpha_rl.toFixed(2)}`;
+    effBadge.classList.toggle('accent-text', f.alpha_rl > 0.01);
+    syncRangeValue(this.q<HTMLInputElement>('#ld-alpha-sl'), alphaSet);
+    this.q('#ld-alpha-val').textContent = alphaSet.toFixed(2);
     this.el.querySelectorAll<HTMLButtonElement>('#ld-alpha-seg .seg-opt').forEach((b) => {
       const target = Number(b.dataset.a);
       const match = target === 0
-        ? effAlpha < 0.03
-        : (target === 1 ? effAlpha > 0.97 : (effAlpha >= 0.35 && effAlpha <= 0.65));
+        ? alphaSet < 0.03
+        : (target === 1 ? alphaSet > 0.97 : (alphaSet >= 0.35 && alphaSet <= 0.65));
       b.classList.toggle('active', match);
     });
 
-    // Episode progress & live run score
-    const epPct = Math.min(100, (f.ep_t / 10.0) * 100);
-    this.q('#ld-ep-time').textContent = `${f.ep_t.toFixed(1)} / 10.0 s`;
-    this.q('#ld-ep-bar').style.width = `${epPct.toFixed(1)}%`;
+    // --- Global Lifecycle Phase Sync ---
+    this.q('#ld-phase-meta').textContent = f.flight_phase ?? 'FLYING';
+
+    // --- Autonomous Run Mode, Clock & Tasks ---
+    const isTimed = f.run_mode === 'timed';
+    this.el.querySelectorAll<HTMLButtonElement>('#ld-runmode-seg .seg-opt').forEach((b) => {
+      b.classList.toggle('active', b.dataset.rm === (f.run_mode ?? 'continuous'));
+    });
+    this.q('#ld-bench-bar').hidden = !isTimed;
+    this.q('#ld-ep-track').hidden = !isTimed;
+    if (isTimed) {
+      const dur = Math.max(1, f.benchmark_duration_s || 10);
+      const epPct = Math.min(100, (f.ep_t / dur) * 100);
+      this.q('#ld-ep-time').textContent = `${f.ep_t.toFixed(1)} / ${dur.toFixed(0)} s`;
+      this.q('#ld-ep-bar').style.width = `${epPct.toFixed(1)}%`;
+    } else {
+      this.q('#ld-ep-time').textContent = `持续 ${formatClock(f.ep_t)}`;
+    }
+
     const m = this.store.liveMetrics;
     const mn = Math.max(1, m.n);
     this.q('#ld-stat-err').textContent = `${(m.posErr / mn).toFixed(2)}m`;
@@ -799,8 +947,20 @@ export class LeftDock {
     this.q('#ld-stat-st').textContent = `${(m.stallPct / mn).toFixed(1)}%`;
 
     this.el.querySelectorAll<HTMLButtonElement>('#ld-task-list .task-item').forEach((b) => {
-      b.classList.toggle('active', Number(b.dataset.task) === f.task_id);
+      const tid = Number(b.dataset.task);
+      b.classList.toggle('active', tid === f.task_id);
+      b.disabled = isTimed && tid === 4;
     });
+    this.q('#ld-free-env').hidden = f.task_id !== 4;
+    if (sess?.free_env) {
+      syncRangeValue(this.q<HTMLInputElement>('#fe-spd'), sess.free_env.target_speed);
+      syncRangeValue(this.q<HTMLInputElement>('#fe-alt'), sess.free_env.target_alt);
+      syncRangeValue(this.q<HTMLInputElement>('#fe-yaw'), sess.free_env.target_yaw_deg);
+      this.q('#fe-v-spd').textContent = `${sess.free_env.target_speed.toFixed(1)} m/s`;
+      this.q('#fe-v-alt').textContent = `${sess.free_env.target_alt.toFixed(1)} m`;
+      this.q('#fe-v-yaw').textContent = `${Math.round(sess.free_env.target_yaw_deg)}°`;
+      this.q<HTMLInputElement>('#fe-glide').checked = Boolean(sess.free_env.glide);
+    }
 
     // --- RC sync ---
     this.q('#ld-rc-gp').textContent = this.store.gamepadName
@@ -808,14 +968,11 @@ export class LeftDock {
       : '键盘 / 触控';
     this.q('#ld-rc-src').textContent = f.rc.source.toUpperCase();
     this.q('#ld-rc-rssi').textContent = `${f.rc.rssi_pct}%`;
-    this.q('#ld-rc-aeff').textContent = f.alpha_rl.toFixed(2);
+    this.q('#ld-rc-aeff').textContent = f.rc.alpha_switch.toFixed(2);
     this.q('#ld-toggle-sticks').textContent = this.store.showRcOverlay ? '隐藏虚拟双摇杆' : '显示虚拟双摇杆';
 
     this.el.querySelectorAll<HTMLButtonElement>('#ld-rc-submode .seg-opt').forEach((b) => {
       b.classList.toggle('active', b.dataset.rcm === f.rc.submode);
-    });
-    this.el.querySelectorAll<HTMLButtonElement>('#ld-rc-alpha .seg-opt').forEach((b) => {
-      b.classList.toggle('active', Math.abs(Number(b.dataset.rca) - f.rc.alpha_switch) < 0.05);
     });
     this.el.querySelectorAll<HTMLButtonElement>('#ld-rc-arm .seg-opt').forEach((b) => {
       b.classList.toggle('active', b.dataset.arm === f.rc.arm_state);
@@ -823,7 +980,7 @@ export class LeftDock {
     syncRangeValue(this.q<HTMLInputElement>('#ld-rc-dphi'), Math.round(f.rc.dphi_knob_deg));
     this.q('#ld-rc-dphi-val').textContent = `${Math.round(f.rc.dphi_knob_deg)}°`;
     const fsBtn = this.q<HTMLButtonElement>('#ld-fs-toggle');
-    fsBtn.textContent = f.rc.failsafe ? '恢复 RC 链路' : '模拟 RC 失控';
+    fsBtn.textContent = f.rc.failsafe ? '恢复 RC 链路' : '模拟 RC 链路失控';
     fsBtn.classList.toggle('active', f.rc.failsafe);
 
     // --- Waypoint sync ---
@@ -835,8 +992,6 @@ export class LeftDock {
     this.q('#ld-wp-z').textContent = awp[2].toFixed(1);
     syncRangeValue(this.q<HTMLInputElement>('#ld-wp-alt'), this.store.waypointAltM);
     this.q('#ld-wp-alt-val').textContent = `Y = ${this.store.waypointAltM.toFixed(1)} m`;
-    syncRangeValue(this.q<HTMLInputElement>('#ld-wp-alpha'), sess?.alpha_rl_setting ?? f.alpha_rl);
-    this.q('#ld-wp-alpha-val').textContent = (sess?.alpha_rl_setting ?? f.alpha_rl).toFixed(2);
 
     const wps = sess?.waypoints ?? [];
     this.q('#ld-wp-count').textContent = `${wps.length} 航点`;

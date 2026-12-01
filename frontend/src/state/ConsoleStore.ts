@@ -4,6 +4,7 @@ import type {
   GhostSnapshot,
   LeftDockTab,
   LinkStatus,
+  PolicyDescriptor,
   PrimaryMode,
   RightDockTab,
   SimFrame,
@@ -54,6 +55,7 @@ export class ConsoleStore {
 
   public liveFrame: SimFrame | null = null;
   public expSummary: ExperimentsSummary | null = null;
+  public policies: PolicyDescriptor[] = [];
 
   // Debounced annunciators & structured event log
   public alertEngine = new AlertEngine();
@@ -203,6 +205,11 @@ export class ConsoleStore {
   public setExperimentsSummary(summary: ExperimentsSummary): void {
     this.expSummary = summary;
     this.emit('experiments');
+  }
+
+  public setPolicies(policies: PolicyDescriptor[]): void {
+    this.policies = policies;
+    this.emit('ui');
   }
 
   public resetLiveMetrics(): void {

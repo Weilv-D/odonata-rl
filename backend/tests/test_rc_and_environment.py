@@ -286,4 +286,89 @@ def test_session_authoritative_state_rma_and_nan_sanitization() -> None:
 
     sess.handle_message({"type": "set_manual_preset", "preset": "hover"})
     f_hv = sess.step_and_pack()
-    assert abs(f_hv["session"]["manual"]["dphi_deg"] - 170.0) < 1e-3
+    assert abs(f_hv["session"]["manual"]["dphi_deg"] - 180.0) < 1e-3
+
+
+def test_console_v2_continuous_lifecycle_benchmark_battery_and_policies() -> None:
+    from backend.api.server import LiveDigitalTwinSession, app
+    from backend.aero.ubet_sim import euler_to_quat_yxz
+
+    # 1) /api/policies endpoint discovers classical + classifies checkpoints cleanly
+    client = TestClient(app)
+    r_pol = client.get("/api/policies")
+    assert r_pol.status_code == 200
+    pols = r_pol.json()["policies"]
+    assert any(p["id"] == "classical" and p["compatible"] for p in pols)
+
+    # 2) Continuous mode flies smoothly BEYOND 10.0s without forced reset!
+    sess = LiveDigitalTwinSession()
+    sess.handle_message({"type": "set_params", "run_mode": "continuous"})
+    sess.handle_message({"type": "reset", "task_id": 0})
+    sess.env.ep_time[0] = 9.96
+    for _ in range(5):
+        f_cont = sess.step_and_pack()
+    assert f_cont["ep_t"] > 10.04
+    assert f_cont["flight_phase"] == "FLYING"
+    assert f_cont["benchmark_result"] is None
+
+    # 3) Explicit Timed Benchmark mode pauses on completion with a structured scorecard
+    sess.handle_message({"type": "start_benchmark", "task_id": 0, "duration_s": 5.0})
+    sess.env.ep_time[0] = 4.96
+    for _ in range(4):
+        f_bm = sess.step_and_pack()
+    assert f_bm["running"] is False
+    assert f_bm["benchmark_result"] is not None
+    assert f_bm["benchmark_result"]["completed"] is True
+    assert f_bm["benchmark_result"]["survived"] is True
+
+    # 4) Lifecycle state machine: IDLE -> TAKEOFF -> FLYING, plus CRASHED pause (no silent teleport)
+    sess.handle_message({"type": "set_params", "run_mode": "continuous"})
+    sess.handle_message({"type": "flight_action", "action": "reset_ground"})
+    f_idle = sess.step_and_pack()
+    assert f_idle["flight_phase"] == "IDLE"
+    assert f_idle["cmd_total"][0] == 0.0
+
+    sess.handle_message({"type": "flight_action", "action": "takeoff"})
+    f_to = sess.step_and_pack()
+    assert f_to["flight_phase"] == "TAKEOFF"
+    assert f_to["cmd_total"][0] > 5.0
+
+    # Inject extreme upset -> transitions to CRASHED and pauses cleanly
+    sess.flight_phase = "FLYING"
+    sess.env.sim.quat[0] = euler_to_quat_yxz(torch.tensor([0.0]), torch.tensor([1.50]), torch.tensor([0.0]))[0]
+    f_cr = sess.step_and_pack()
+    assert f_cr["flight_phase"] == "CRASHED"
+    assert f_cr["running"] is False
+    assert len(f_cr["crash_reason"]) > 0
+
+    # 5) Realistic battery persists across reset_air; low SoC triggers auto-landing; infinite_battery locks 100%
+    sess.handle_message({"type": "flight_action", "action": "reset_air"})
+    cap = float(sess.env.sim.batt_cap_mah)
+    sess.env.sim.batt_mah_used[0] = 0.35 * cap
+    sess.env.sim.batt_soc[0] = 0.65
+    sess.handle_message({"type": "flight_action", "action": "reset_air"})
+    f_b1 = sess.step_and_pack()
+    assert f_b1["powertrain"]["soc_pct"] < 70.0
+
+    sess.env.sim.batt_mah_used[0] = 0.99 * cap
+    sess.env.sim.batt_soc[0] = 0.01
+    f_lb = sess.step_and_pack()
+    assert f_lb["flight_phase"] == "LANDING"
+    assert f_lb["session"]["low_batt_landing"] is True
+
+    sess.handle_message({"type": "set_params", "infinite_battery": True})
+    f_inf = sess.step_and_pack()
+    assert f_inf["powertrain"]["soc_pct"] == 100.0
+    assert f_inf["session"]["infinite_battery"] is True
+
+    # 6) T1 continuous Stadium loop & T4 Free Envelope produce valid goals & reference paths
+    sess.handle_message({"type": "set_params", "run_mode": "continuous"})
+    sess.handle_message({"type": "reset", "task_id": 1})
+    f_t1 = sess.step_and_pack()
+    assert "ref_path" in f_t1 and len(f_t1["ref_path"]) > 50
+
+    sess.handle_message({"type": "reset", "task_id": 4})
+    sess.handle_message({"type": "set_params", "free_env": {"target_speed": 4.5, "target_alt": 3.0, "glide": False}})
+    f_t4 = sess.step_and_pack()
+    assert abs(f_t4["target_speed"] - 4.5) < 0.1
+    assert abs(f_t4["target_pos"][1] - 3.0) < 0.1

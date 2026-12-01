@@ -195,6 +195,36 @@ function bootstrap(): void {
       refreshStaticVisuals();
       sound.click();
     },
+    onFlightAction: (action) => {
+      if (action === 'reset_air' || action === 'takeoff') {
+        scene3d.clearTrails();
+        store.resetLiveMetrics();
+        store.alertEngine.reset();
+      }
+      client.sendFlightAction(action);
+      store.addLog('info', 'CTRL', `视口快捷动作: ${action}`);
+    },
+    onRestartBenchmark: () => {
+      const f = store.activeFrame;
+      const tid = Math.min(3, f?.task_id ?? 0);
+      const dur = f?.benchmark_duration_s ?? 10;
+      scene3d.clearTrails();
+      store.resetLiveMetrics();
+      store.alertEngine.reset();
+      client.startBenchmark(tid, dur);
+      store.addLog('info', 'SYS', `重新启动 T${tid} 定时评测 (${dur}s)`);
+    },
+    onSwitchContinuous: () => {
+      scene3d.clearTrails();
+      store.resetLiveMetrics();
+      client.setRunMode('continuous');
+      client.sendFlightAction('reset_air');
+      store.addLog('info', 'SYS', '切回持续无限飞行模式');
+    },
+    onOpenReplay: () => {
+      store.setUi({ rightTab: 'lab' });
+      store.setReplayMode(true, Math.max(0, store.recordedFrames.length - 1));
+    },
   });
 
   // Click-to-Fly 3D Waypoints (honors user's Direct vs Append click mode!)
@@ -337,6 +367,7 @@ function bootstrap(): void {
   store.addLog('info', 'SYS', 'ODONATA-M200 测控站初始化完成，正在连接仿真后端...');
   vpHud.syncUi();
   logDrawer.sync();
+  client.fetchPolicies();
   client.fetchExperimentsSummary();
   client.connect();
 }

@@ -1,8 +1,12 @@
 import type {
   ControlMode,
   ExperimentsSummary,
+  FlightAction,
+  FreeEnvelopeCmd,
   ManualCmd,
   ManualPreset,
+  PolicyDescriptor,
+  RunMode,
   SimFrame,
 } from '../types';
 import type { ConsoleStore } from '../state/ConsoleStore';
@@ -161,6 +165,36 @@ export class SimClient {
     this.send({ type: 'trigger_stall' });
   }
 
+  public recoverStall(): void {
+    this.send({ type: 'recover_stall' });
+  }
+
+  public selectPolicy(policyId: string): void {
+    this.send({ type: 'select_policy', policy_id: policyId });
+  }
+
+  public sendFlightAction(action: FlightAction): void {
+    this.send({ type: 'flight_action', action });
+  }
+
+  public setRunMode(runMode: RunMode, durationS?: number): void {
+    const patch: Record<string, unknown> = { run_mode: runMode };
+    if (durationS !== undefined) patch.benchmark_duration_s = durationS;
+    this.setParams(patch);
+  }
+
+  public startBenchmark(taskId: number, durationS: number): void {
+    this.send({ type: 'start_benchmark', task_id: taskId, duration_s: durationS });
+  }
+
+  public setFreeEnv(patch: Partial<FreeEnvelopeCmd>): void {
+    this.setParams({ free_env: patch });
+  }
+
+  public setInfiniteBattery(enabled: boolean): void {
+    this.setParams({ infinite_battery: enabled });
+  }
+
   public setFault(wingIdx: number, health: number, stuckDeg = 8.0): void {
     this.send({ type: 'set_fault', wing_idx: wingIdx, health, stuck_deg: stuckDeg });
   }
@@ -195,6 +229,17 @@ export class SimClient {
 
   public resetWaypoints(): void {
     this.send({ type: 'reset_waypoints' });
+  }
+
+  public async fetchPolicies(): Promise<void> {
+    try {
+      const res = await fetch('/api/policies');
+      if (!res.ok) return;
+      const data = (await res.json()) as { policies: PolicyDescriptor[] };
+      this.store.setPolicies(data.policies ?? []);
+    } catch {
+      // Non-fatal
+    }
   }
 
   public async fetchExperimentsSummary(): Promise<void> {

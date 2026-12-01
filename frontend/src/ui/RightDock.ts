@@ -151,7 +151,10 @@ export class RightDock {
           <section class="panel-sec">
             <div class="sec-hdr">
               <span class="sec-title">2S 450mAh LiPo 电驱链</span>
-              <button class="inline-btn" id="rd-batt-rst">换电 100%</button>
+              <div style="display:flex;align-items:center;gap:6px">
+                <label class="inline-chk" title="开启后电池保持 100%，不触发低电迫降"><input type="checkbox" id="rd-batt-inf" /> 无限</label>
+                <button class="inline-btn" id="rd-batt-rst">换电 100%</button>
+              </div>
             </div>
             <div class="inline-meter">
               <div class="ctrl-hdr"><span>剩余电量 SoC</span><span class="mono-val" id="af-soc">100.0%</span></div>
@@ -269,6 +272,12 @@ export class RightDock {
       this.client.resetBattery();
       this.store.addLog('ok', 'SYS', '2S 450mAh LiPo 电池已更换至 100% SoC');
       this.sound.click(true);
+    });
+    const infChk = this.q<HTMLInputElement>('#rd-batt-inf');
+    infChk.addEventListener('change', () => {
+      this.client.setInfiniteBattery(infChk.checked);
+      this.store.addLog('info', 'SYS', infChk.checked ? '已切换至无限电量台架模式' : '已恢复 2S LiPo 真实耗电与低电迫降保护');
+      this.sound.click();
     });
 
     // Recorder & Auto-play Replay
@@ -504,7 +513,9 @@ export class RightDock {
 
     // Tab 2: Powertrain
     const pw = f.powertrain;
-    this.q('#af-soc').textContent = `${pw.soc_pct.toFixed(1)}%`;
+    const infBatt = Boolean(f.session?.infinite_battery);
+    this.q<HTMLInputElement>('#rd-batt-inf').checked = infBatt;
+    this.q('#af-soc').textContent = infBatt ? '∞ (100%)' : `${pw.soc_pct.toFixed(1)}%`;
     const socBar = this.q('#af-soc-bar');
     socBar.style.width = `${Math.max(0, Math.min(100, pw.soc_pct))}%`;
     socBar.className = `meter-fill ${pw.low_voltage ? 'danger' : (pw.soc_pct < 30 ? 'warn' : 'ok')}`;

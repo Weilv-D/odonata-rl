@@ -1,6 +1,44 @@
 export type ControlMode = 'manual' | 'classical' | 'residual_rl' | 'rc' | 'waypoint';
 export type PrimaryMode = 'autonomous' | 'rc' | 'waypoint' | 'manual';
+export type FlightPhase = 'IDLE' | 'TAKEOFF' | 'FLYING' | 'LANDING' | 'RTH' | 'CRASHED';
+export type RunMode = 'continuous' | 'timed';
+export type FlightAction = 'takeoff' | 'land' | 'rth' | 'reset_air' | 'reset_ground' | 'emergency_kill' | 'recover_crash';
 export type CameraPreset = 'chase' | 'fpv' | 'iso' | 'front' | 'side' | 'top' | 'wake';
+
+export interface PolicyDescriptor {
+  id: string;
+  label: string;
+  path: string | null;
+  compatible: boolean;
+  encoder: string;
+  history_len: number;
+  base_mode: string;
+  actor_params: number;
+  reason: string;
+}
+
+export interface BenchmarkResult {
+  completed: boolean;
+  survived: boolean;
+  duration_s: number;
+  elapsed_s: number;
+  task_id: number;
+  task_name: string;
+  policy_label: string;
+  alpha_rl: number;
+  mean_pos_err_m: number;
+  max_pos_err_m: number;
+  mean_power_W: number;
+  stall_pct: number;
+  crash_reason: string;
+}
+
+export interface FreeEnvelopeCmd {
+  target_speed: number;
+  target_alt: number;
+  target_yaw_deg: number;
+  glide: boolean;
+}
 export type TrailColorMode = 'speed' | 'power' | 'stall' | 'altitude';
 export type RCFlightSubMode = 'pos_hold' | 'stabilize' | 'glide';
 export type RCArmState = 'kill' | 'armed' | 'rth';
@@ -50,6 +88,9 @@ export interface ManualCmd {
 export interface SessionState {
   alpha_rl_setting: number;
   glide_latched: boolean;
+  infinite_battery: boolean;
+  low_batt_landing: boolean;
+  free_env: FreeEnvelopeCmd;
   wind_base: [number, number, number];
   turb_sigma: number;
   wind_user_override: boolean;
@@ -152,11 +193,21 @@ export interface SimFrame {
   running: boolean;
   time_scale: number;
   control_mode: ControlMode;
+  primary_mode?: 'auto' | 'rc' | 'waypoint' | 'wind_tunnel';
+  flight_phase: FlightPhase;
+  crash_reason: string;
+  run_mode: RunMode;
+  benchmark_duration_s: number;
+  benchmark_result: BenchmarkResult | null;
   policy_loaded: boolean;
+  policy_id: string;
+  policy_label: string;
+  policy_status_msg: string;
   free_flight: boolean;
   task_id: number;
   task_name: string;
   alpha_rl: number;
+  alpha_override_reason: string;
   pos: [number, number, number];
   vel: [number, number, number];
   quat: [number, number, number, number]; // [w, x, y, z]

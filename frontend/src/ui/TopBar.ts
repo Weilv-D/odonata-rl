@@ -22,6 +22,7 @@ export class TopBar {
 
   private modeBtns!: NodeListOf<HTMLButtonElement>;
   private linkBadge!: HTMLElement;
+  private phasePill!: HTMLElement;
   private recPill!: HTMLElement;
   private btnRun!: HTMLButtonElement;
   private selScale!: HTMLSelectElement;
@@ -57,6 +58,7 @@ export class TopBar {
           <span class="brand-sub">四翼仿生飞行器测控站</span>
         </div>
         <span class="status-pill connecting" id="tb-link">连接中</span>
+        <span class="status-pill phase-pill flying" id="tb-phase">飞行中</span>
         <span class="status-pill rec-pill" id="tb-rec-pill" hidden>● REC 0</span>
       </div>
 
@@ -86,6 +88,7 @@ export class TopBar {
 
     this.modeBtns = this.el.querySelectorAll('#tb-modes .seg-btn');
     this.linkBadge = this.el.querySelector('#tb-link')!;
+    this.phasePill = this.el.querySelector('#tb-phase')!;
     this.recPill = this.el.querySelector('#tb-rec-pill')!;
     this.btnRun = this.el.querySelector('#tb-run')!;
     this.selScale = this.el.querySelector('#tb-scale')!;
@@ -145,6 +148,18 @@ export class TopBar {
     }
 
     if (f) {
+      const phaseMap: Record<string, [string, string]> = {
+        IDLE: ['地面待命', 'idle'],
+        TAKEOFF: ['起飞中', 'info'],
+        FLYING: [f.control_mode === 'manual' ? (f.free_flight ? '风洞自由' : '风洞系留') : '飞行中', 'flying'],
+        LANDING: [f.session?.low_batt_landing ? '低电迫降' : '降落中', 'warn'],
+        RTH: ['自动返航', 'info'],
+        CRASHED: ['坠机暂停', 'danger'],
+      };
+      const [pTxt, pCls] = phaseMap[f.flight_phase ?? 'FLYING'] ?? ['飞行中', 'flying'];
+      this.phasePill.className = `status-pill phase-pill ${pCls}`;
+      this.phasePill.textContent = f.run_mode === 'timed' && f.control_mode !== 'manual' ? `评测 · ${pTxt}` : pTxt;
+
       this.btnRun.classList.toggle('active', f.running);
       this.btnRun.textContent = f.running ? '运行中' : '已暂停';
       const scaleStr = String(f.time_scale);

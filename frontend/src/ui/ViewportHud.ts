@@ -2,6 +2,7 @@ import type { SoundEngine } from '../audio/SoundEngine';
 import type { ConsoleStore } from '../state/ConsoleStore';
 import type {
   CameraPreset,
+  FlightAction,
   RCArmState,
   RCFlightSubMode,
   SimFrame,
@@ -15,6 +16,10 @@ export interface ViewportHudCallbacks {
   onSelectCamera: (cam: CameraPreset) => void;
   onToggleLayer: (key: 'vectors' | 'wind' | 'vortex' | 'cpMap' | 'trails' | 'refPath' | 'instruments') => void;
   onTrailColorChange: (mode: TrailColorMode) => void;
+  onFlightAction: (action: FlightAction) => void;
+  onRestartBenchmark: () => void;
+  onSwitchContinuous: () => void;
+  onOpenReplay: () => void;
 }
 
 const CAM_ITEMS: { id: CameraPreset; label: string }[] = [
@@ -29,9 +34,10 @@ const CAM_ITEMS: { id: CameraPreset; label: string }[] = [
 
 const TASK_ZH: Record<number, string> = {
   0: '悬停抗阵风',
-  1: '全包线过渡',
+  1: '全包线循环',
   2: '3D 敏捷 8 字',
   3: '失速与容错',
+  4: '自由包线',
 };
 
 /**
@@ -92,6 +98,9 @@ export class ViewportHud {
 
       <!-- Debounced Zero-Flicker Safety Annunciators -->
       <div class="vp-annunc-rail" id="vp-annunc-rail"></div>
+
+      <!-- Contextual Crash / Timed Benchmark Scorecard Overlay -->
+      <div class="vp-event-card" id="vp-event-card" hidden></div>
 
       <!-- Top-Right Toggleable Aviation Horizon & Radar (Hidden by default) -->
       <div class="vp-instruments" id="vp-instruments" hidden>
@@ -195,6 +204,18 @@ export class ViewportHud {
         this.sound.click(true);
       });
     });
+
+    this.q('#vp-event-card').addEventListener('click', (ev) => {
+      const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-ev-act]');
+      if (!btn) return;
+      const act = btn.dataset.evAct;
+      if (act === 'recover_air') this.cb.onFlightAction('reset_air');
+      else if (act === 'recover_gnd') this.cb.onFlightAction('takeoff');
+      else if (act === 'restart_bench') this.cb.onRestartBenchmark();
+      else if (act === 'to_continuous') this.cb.onSwitchContinuous();
+      else if (act === 'replay') this.cb.onOpenReplay();
+      this.sound.click(true);
+    });
   }
 
   public syncUi(): void {
@@ -238,6 +259,21 @@ export class ViewportHud {
     let envCls = 'ok';
     if (this.store.isReplaying) {
       envLabel = '回放';
+      envCls = 'info';
+    } else if (f.flight_phase === 'CRASHED') {
+      envLabel = '坠机暂停';
+      envCls = 'danger';
+    } else if (f.flight_phase === 'IDLE') {
+      envLabel = '地面待命';
+      envCls = 'info';
+    } else if (f.flight_phase === 'TAKEOFF') {
+      envLabel = '自动起飞';
+      envCls = 'info';
+    } else if (f.flight_phase === 'LANDING') {
+      envLabel = f.session?.low_batt_landing ? '低电迫降' : '受控降落';
+      envCls = 'warn';
+    } else if (f.flight_phase === 'RTH') {
+      envLabel = '自动返航';
       envCls = 'info';
     } else if (f.control_mode === 'manual') {
       envLabel = f.free_flight ? '自由飞' : '系留天平';
@@ -306,6 +342,55 @@ export class ViewportHud {
       this.el.querySelectorAll<HTMLButtonElement>('[data-ov-arm]').forEach((b) => {
         b.classList.toggle('active', b.dataset.ovArm === f.rc.arm_state);
       });
+    }
+    // Contextual Crash or Timed Benchmark Scorecard card
+    const card = this.q('#vp-event-card');
+    const br = f.benchmark_result;
+    if (!this.store.isReplaying && br && br.completed) {
+      const sig = `bench:${br.elapsed_s}:${br.survived}:${br.mean_pos_err_m}`;
+      if (card.dataset.sig !== sig || card.hidden) {
+        card.dataset.sig = sig;
+        card.hidden = false;
+        card.innerHTML = `
+          <div class="ev-hdr">
+            <span class="ev-badge ${br.survived ? 'ok' : 'danger'}">${br.survived ? '评测完成 · PASS' : '评测中止 · CRASH'}</span>
+            <span class="ev-sub">${escHtml(br.task_name)} · ${br.duration_s.toFixed(0)}s</span>
+          </div>
+          <div class="ev-meta">${escHtml(br.policy_label)} · α_eff = ${br.alpha_rl.toFixed(2)}${br.crash_reason ? ` · ${escHtml(br.crash_reason)}` : ''}</div>
+          <div class="ev-grid">
+            <div><span>均位置误差</span><strong>${br.mean_pos_err_m.toFixed(3)} m</strong></div>
+            <div><span>最大误差</span><strong>${br.max_pos_err_m.toFixed(3)} m</strong></div>
+            <div><span>平均功耗</span><strong>${br.mean_power_W.toFixed(1)} W</strong></div>
+            <div><span>失速占比</span><strong>${br.stall_pct.toFixed(1)}%</strong></div>
+          </div>
+          <div class="ev-actions">
+            <button class="action-btn accent" data-ev-act="restart_bench">再测一次</button>
+            <button class="action-btn" data-ev-act="to_continuous">切回持续飞行</button>
+            ${this.store.recordedFrames.length >= 2 ? '<button class="action-btn" data-ev-act="replay">查看回放</button>' : ''}
+          </div>
+        `;
+      }
+    } else if (!this.store.isReplaying && f.flight_phase === 'CRASHED') {
+      const sig = `crash:${f.crash_reason}:${this.store.recordedFrames.length >= 2 ? 1 : 0}`;
+      if (card.dataset.sig !== sig || card.hidden) {
+        card.dataset.sig = sig;
+        card.hidden = false;
+        card.innerHTML = `
+          <div class="ev-hdr">
+            <span class="ev-badge danger">飞行器坠机暂停</span>
+            <span class="ev-sub">t = ${f.t.toFixed(1)} s</span>
+          </div>
+          <div class="ev-meta">${escHtml(f.crash_reason || '检测到严重姿态失控或触地冲击')}</div>
+          <div class="ev-actions">
+            <button class="action-btn accent" data-ev-act="recover_air">空中复飞</button>
+            <button class="action-btn" data-ev-act="recover_gnd">地面重新起飞</button>
+            ${this.store.recordedFrames.length >= 2 ? '<button class="action-btn" data-ev-act="replay">查看回放</button>' : ''}
+          </div>
+        `;
+      }
+    } else if (!card.hidden) {
+      card.hidden = true;
+      card.dataset.sig = '';
     }
   }
 }
