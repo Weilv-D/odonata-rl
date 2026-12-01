@@ -13,19 +13,19 @@
 \usepackage[hidelinks]{hyperref}
 
 % Balanced native IEEEtran two-column float parameters (zero stfloats/balance conflicts)
-\renewcommand{\topfraction}{0.75}
+\renewcommand{\topfraction}{0.78}
 \renewcommand{\bottomfraction}{0.45}
-\renewcommand{\dbltopfraction}{0.68}
-\renewcommand{\textfraction}{0.18}
-\renewcommand{\floatpagefraction}{0.80}
-\renewcommand{\dblfloatpagefraction}{0.80}
+\renewcommand{\dbltopfraction}{0.78}
+\renewcommand{\textfraction}{0.14}
+\renewcommand{\floatpagefraction}{0.75}
+\renewcommand{\dblfloatpagefraction}{0.75}
 \setcounter{topnumber}{2}
 \setcounter{bottomnumber}{1}
-\setcounter{dbltopnumber}{2}
-\setlength{\dblfloatsep}{8pt plus 2pt minus 2pt}
-\setlength{\dbltextfloatsep}{9pt plus 2pt minus 2pt}
-\setlength{\floatsep}{8pt plus 2pt minus 2pt}
-\setlength{\textfloatsep}{9pt plus 2pt minus 2pt}
+\setcounter{dbltopnumber}{3}
+\setlength{\dblfloatsep}{5pt plus 2pt minus 2pt}
+\setlength{\dbltextfloatsep}{7pt plus 2pt minus 2pt}
+\setlength{\floatsep}{6pt plus 2pt minus 2pt}
+\setlength{\textfloatsep}{8pt plus 2pt minus 2pt}
 
 \markboth{ODONATA-M200 Technical Manuscript --- IEEE Journal Format}%
 {ODONATA-M200: Physics-Informed Asymmetric Recurrent Residual Control for an 8-DoF Dragonfly Ornithopter}
@@ -247,7 +247,7 @@ Because $\mathrm{M2}$ ($\lambda_{\mathrm{est}} = 0$) leaves its auxiliary head u
 \subsection{Continuous Authority Blending (\texorpdfstring{$\alpha_{\mathrm{RL}}: 0 \to 1$}{alpha\_RL: 0 to 1}), Mid-Flight Fallback, and Flight Trajectories}
 \begin{figure*}[t]
 \centering
-\includegraphics[width=0.86\textwidth]{figures/fig5_flight_traces.pdf}
+\includegraphics[width=0.84\textwidth]{figures/fig5_flight_traces.pdf}
 \caption{Representative 4-task time-series comparison (Classical Controller vs.\ $\mathrm{M0}$): (a) T0 lateral gust rejection holding sub-$2\,\mathrm{cm}$ error, (b) T1 full-envelope velocity tracking with active flapping spin-down inside the $t \in [5.0, 7.2)\,\mathrm{s}$ glide-request window, (c) T2 3D agile figure-eight horizontal planform tracking, and (d) T3 $70\%$ single-wing servo fault recovery at $t = 1.5\,\mathrm{s}$.}
 \label{fig:traces}
 \end{figure*}
@@ -304,7 +304,7 @@ $70\%$ Fault + $3.0\,\mathrm{m/s}$ Gust & \textbf{76.0} & \textbf{100.0} & $99.5
 \end{table*}
 \begin{figure*}[t]
 \centering
-\includegraphics[width=0.90\textwidth]{figures/fig6_ood_stress_tests.pdf}
+\includegraphics[width=0.86\textwidth]{figures/fig6_ood_stress_tests.pdf}
 \caption{11-condition OOD stress-test evaluation ($200$ episodes/condition, evaluation seed 999): (a) survival-rate heatmap across all 8 controllers showing classical base collapse under severe actuator faults ($61.0\%\text{--}82.5\%$), Pure-RL degradation under extreme $4.5\,\mathrm{m/s}$ gusts ($92.5\%$), and near-perfect survival across the residual family ($99.68\%\text{--}100.0\%$), and (b) RL OOD safety--accuracy frontier highlighting $\mathrm{M0}$ ($99.95\%$ survival, $4.71\,\mathrm{cm}$ error).}
 \label{fig:ood}
 \end{figure*}
@@ -321,7 +321,7 @@ Three distinct generalization profiles emerge:
 \subsection{Asymptotic Budget and Overtraining Analysis (\texorpdfstring{$300 \to 700$}{300 to 700} Updates)}
 \begin{figure*}[t]
 \centering
-\includegraphics[width=0.92\textwidth]{figures/fig7_asymptotic_budget.pdf}
+\includegraphics[width=0.84\textwidth]{figures/fig7_asymptotic_budget.pdf}
 \caption{Asymptotic budget and overtraining analysis ($0 \to 700$ updates, $183.5\,\mathrm{M}$ RL steps): (a) smoothed rollout reward and 4-task evaluation return illustrating near-saturation by the pre-specified 300-update budget, (b) extended checkpoint sweep across 11 OOD conditions ($2{,}200$ episodes/checkpoint) showing marginal OOD error reduction traded against mild overtraining fluctuations under unseen $4.5\,\mathrm{m/s}$ gusts beyond update 500, and (c) optimization health confirming active learning rate and non-collapsed exploration ($\sigma_a \ge 0.151$).}
 \label{fig:learning}
 \end{figure*}
@@ -353,15 +353,10 @@ Upd & Ret. & Nom.\ Err & 4-T / T1 Pwr & $\sigma_a$ & 11-OOD & Gust 4.5 & OOD Err
 
 \begin{figure*}[t]
 \centering
-\includegraphics[width=0.90\textwidth]{figures/fig8_imu_antialiasing.pdf}
+\includegraphics[width=0.82\textwidth]{figures/fig8_imu_antialiasing.pdf}
 \caption{Four-regime $500\,\mathrm{Hz}$ pure-AC IMU anti-aliasing verification ($12\,\mathrm{Hz}$ 2nd-order Butterworth LPF): (a) above-Nyquist ($>25\,\mathrm{Hz}$) PSD power attenuation ($32.5\times\text{--}255.9\times$) across all four regimes, and (b) raw versus filtered $>25\,\mathrm{Hz}$ acceleration RMS demonstrating $4.0\times$ quieter quadrature ($90^\circ$) operation via second-harmonic recoil cancellation.}
 \label{fig:imu}
 \end{figure*}
-
-\subsection{\texorpdfstring{500\,Hz}{500 Hz} Pure-AC IMU Anti-Aliasing Verification}
-To verify anti-aliasing across the full mechanical vibration spectrum upstream of $50\,\mathrm{Hz}$ decimation, we perform pure-AC FFT spectral analysis at $500\,\mathrm{Hz}$ ($N = 2{,}500\text{--}3{,}000$ zero-mean detrended steady samples) across four flight regimes (Table~\ref{tab:imu_spectral}, Fig.~\ref{fig:imu}). Across all regimes, the 2nd-order $12\,\mathrm{Hz}$ Butterworth filter rejects above-Nyquist ($>25\,\mathrm{Hz}$) absolute PSD power by \textbf{32.5$\times$--87.5$\times$} ($15.1\text{--}19.4\,\mathrm{dB}$) on the gyroscope and \textbf{34.3$\times$--255.9$\times$} ($15.3\text{--}24.1\,\mathrm{dB}$) on the accelerometer, keeping post-filter aliased angular-rate RMS at $0.013\text{--}0.061\,\mathrm{rad/s}$ while introducing negligible phase lag in the $<3\,\mathrm{Hz}$ rigid-body attitude band.
-
-Comparing quadrature phasing ($\Delta\Phi = 90^\circ$) against in-phase flapping ($\Delta\Phi = 0^\circ$) at identical $15.5\,\mathrm{Hz}$ stroke frequency reveals a physical synergy between tandem phasing and inertial sensing: at $\Delta\Phi = 90^\circ$, forewing and hindwing second-harmonic inertial recoil forces ($2f = 31\,\mathrm{Hz}$) arrive $180^\circ$ out of phase and cancel structurally at the thorax IMU, reducing post-filter $>25\,\mathrm{Hz}$ acceleration RMS by \textbf{4.0$\times$} ($1.31 \to 0.33\,\mathrm{m/s^2}$) and elevating above-Nyquist accelerometer rejection from $71.6\times$ to $255.9\times$.
 
 \begin{table*}[t]
 \centering
@@ -384,6 +379,12 @@ In-Phase $15.5\,\mathrm{Hz}$ ($\Delta\Phi{=}0^\circ$) & $93.93\%$ / $0.441$ & $0
 \parbox{0.92\textwidth}{\scriptsize $^*$Ratio of absolute $>25\,\mathrm{Hz}$ power spectral density integrals ($\int_{25}^{250} S_{\mathrm{raw}}(f)\,df / \int_{25}^{250} S_{\mathrm{filt}}(f)\,df$). Raw Energy Share denotes the $>25\,\mathrm{Hz}$ fraction of raw AC PSD. In anti-phase hover ($14.0\,\mathrm{Hz}$), the $2f = 28.0\,\mathrm{Hz}$ second harmonic lies directly above the $25\,\mathrm{Hz}$ Nyquist limit, accounting for the $77.37\%$ raw above-Nyquist accelerometer energy share.}
 \end{table*}
 
+\subsection{\texorpdfstring{500\,Hz}{500 Hz} Pure-AC IMU Anti-Aliasing Verification}
+To verify anti-aliasing across the full mechanical vibration spectrum upstream of $50\,\mathrm{Hz}$ decimation, we perform pure-AC FFT spectral analysis at $500\,\mathrm{Hz}$ ($N = 2{,}500\text{--}3{,}000$ zero-mean detrended steady samples) across four flight regimes (Table~\ref{tab:imu_spectral}, Fig.~\ref{fig:imu}). Across all regimes, the 2nd-order $12\,\mathrm{Hz}$ Butterworth filter rejects above-Nyquist ($>25\,\mathrm{Hz}$) absolute PSD power by \textbf{32.5$\times$--87.5$\times$} ($15.1\text{--}19.4\,\mathrm{dB}$) on the gyroscope and \textbf{34.3$\times$--255.9$\times$} ($15.3\text{--}24.1\,\mathrm{dB}$) on the accelerometer, keeping post-filter aliased angular-rate RMS at $0.013\text{--}0.061\,\mathrm{rad/s}$ while introducing negligible phase lag in the $<3\,\mathrm{Hz}$ rigid-body attitude band.
+
+Comparing quadrature phasing ($\Delta\Phi = 90^\circ$) against in-phase flapping ($\Delta\Phi = 0^\circ$) at identical $15.5\,\mathrm{Hz}$ stroke frequency reveals a physical synergy between tandem phasing and inertial sensing: at $\Delta\Phi = 90^\circ$, forewing and hindwing second-harmonic inertial recoil forces ($2f = 31\,\mathrm{Hz}$) arrive $180^\circ$ out of phase and cancel structurally at the thorax IMU, reducing post-filter $>25\,\mathrm{Hz}$ acceleration RMS by \textbf{4.0$\times$} ($1.31 \to 0.33\,\mathrm{m/s^2}$) and elevating above-Nyquist accelerometer rejection from $71.6\times$ to $255.9\times$.
+
+\FloatBarrier
 \section{Discussion, Limitations, and Deployment Footprint}
 
 \subsection{Embedded Compute Footprint and Real-Time Digital Twin}
