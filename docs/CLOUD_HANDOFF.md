@@ -1,8 +1,8 @@
 # ODONATA-M200 云端 GPU 执行交接规范（Steps 3 → 4 → 5）
 
-> **致云端执行 Agent**：本文档为 ODONATA-M200 项目的正式科研与工程交接规范。你将在魔搭云端 GPU 实例（Ubuntu 22.04 / Python 3.12 / PyTorch 2.13.0 / CUDA 13.0 / NVIDIA A10 24 GB）上接力执行 **Step 3 → Step 4 → Step 5**，并将所有经过严格校验的结果 JSON 与核心权重回传至 GitHub `main` 分支，供本地接续执行 Step 6（论文重写与出图）。
+> **致云端执行 Agent**：本文档为 ODONATA-M200 项目的正式科研与工程交接规范。你将在魔搭云端 GPU 实例（Ubuntu 22.04 / Python 3.12 / PyTorch 2.13.0 / CUDA 13.0 / NVIDIA A10 24 GB）上接力执行 **Step 3 → Step 4 → Step 5**，并将所有经过严格校验的结果 JSON、核心权重与完整日志打包生成压缩包 **`odonata_cloud_outputs.tar.gz`**（不走 GitHub 推送），供用户直接下载回本地接续执行 Step 6（论文重写与出图）。
 >
-> **总原则：先验环境、再复核代码与加速实效、再放行长队列；严守科研红线、零静默降级、零伪收敛、每个里程碑增量回传 GitHub。**
+> **总原则：先验环境、再复核代码与加速实效、再放行长队列；严守科研红线、零静默降级、零伪收敛、每完成一个模型/阶段即自动增量刷新离线交付压缩包（防实例断连丢数据）。**
 
 ---
 
@@ -89,25 +89,24 @@ PyTorch 2.13 + CUDA 13.0 + Linux Triton 是全新环境组合，**必须实测�
      - 若 PyTorch 2.13 + CUDA 13.0 下 Triton `reduce-overhead` 出现编译异常、图断点重编译或反而更慢 → 启动队列时显式锁定 `--compile-mode cudagraphs`（已在本地证实 `0.00e+00` 零误差与 `+130%` 提速），并记录具体诊断原因。
    - 同时检查 `periodic eval (96 envs)` 在云端多核 CPU 上的耗时（在 `ppo.py` 中已切至 CPU），确认每次评估耗时合理（预期 10–25 秒；若云端 CPU 核心极少导致 CPU 评估超过 60 秒，可汇报并评估是否优化）。
 
-### 预检 4：一键脚本干跑与 GitHub 推送通道校验
+### 预检 4：一键脚本干跑与磁盘持久化校验
 ```bash
 bash -n experiments/run_cloud_pipeline.sh
 bash experiments/run_cloud_pipeline.sh --dry-run
-git remote -v
-git status
+df -h .
 ```
-- 若用户已提供 `GITHUB_TOKEN` 或配置了 SSH/HTTPS 凭据，验证可正常连通 GitHub（必要时配置 `HTTP_PROXY`/`HTTPS_PROXY`）。若无法推送，确认仅打印警告不中断队列，且全部产物落盘在魔搭持久化目录（如 `/mnt/workspace`）。
+- 确认当前工作目录位于持久化磁盘（如 `/mnt/workspace/odonata-rl`）且剩余空间 `>= 5 GB`，脚本干跑退出码为 `0` 且无任何 GitHub 网络依赖。
 
 ---
 
-## 4. 正式执行流程与高标准质量核验（Steps 3 → 4 → 5）
+## 4. 正式执行流程与高标准质量核验（Steps 3 → 4 → 5 → 打包）
 
-预检全部通过后，启动一键全自动流水线（建议使用 `nohup` 或 `tmux` 防 SSH 断连）：
+预检全部通过后，启动一键全自动流水线（建议使用 `nohup` 或 `tmux` 防终端断连）：
 ```bash
 bash experiments/run_cloud_pipeline.sh --compile-mode <auto|cudagraphs>
 ```
 
-流水线将严格按以下 3 阶段自动推进、每完成一项即自动提交并推送至 `origin/main`：
+流水线全程**离线本地执行（不走 GitHub）**，严格按以下 3 阶段自动推进，并在**每训完一个变体及每完成一个大阶段后**自动刷新交付压缩包 `./odonata_cloud_outputs.tar.gz`（含 `.sha256` 校验文件）：
 
 ### Step 3：7 组 300-update 受控单变量对比（`M0–M6`）
 每组均为独立子进程，`4096 × 64 × 300 updates = 78.6M steps`，训练 seed `42`，评估 seed `999`，每任务 `200` 回合（附 Clopper-Pearson 95% 置信界）：
@@ -143,15 +142,25 @@ bash experiments/run_cloud_pipeline.sh --compile-mode <auto|cudagraphs>
 
 ---
 
-## 5. GitHub 回传清单与云端收尾验收
+## 5. 离线打包交付清单与云端收尾验收（不走 GitHub）
 
-本仓库 `.gitignore` 已专门配置为跟踪所有结果 JSON、所有变体的核心权重（`best_policy.pt` / `final_policy.pt` / `trainer_state.pt` / `run_meta.json` / `train_history.json`）、`flagship_s42/ckpt_upd*.pt` 及 `experiments/results/cloud_pipeline.log`，同时自动忽略 `M0–M6` 中间里程碑 `ckpt_upd*.pt`（总回传体积仅约 25–35 MB，单文件均 `< 5 MB`，远低于 GitHub 95 MB 限制）。
+流水线会在每完成一个模型与每个阶段时自动原子更新项目根目录下的交付压缩包 **`odonata_cloud_outputs.tar.gz`**（以及校验文件 `odonata_cloud_outputs.tar.gz.sha256`），精确打包以下交付物（自动剥离 `M0–M6` 冗余中间里程碑 `ckpt_upd*.pt`，总包体积仅约 **25–35 MB**，可直接下载回本地解压覆盖到仓库根目录）：
 
-**全部执行完毕准备释放云端实例前，请逐项核对以下最终清单并确认已 `git push origin main`：**
+- 全部 `experiments/results/**`（含 `ablation/*.json`、`ablation_matrix_s42.json`、`ood/*.json`、`ood_summary.json`、`imu_spectral_analysis.json`、`flagship_selection.json`、`policy_diagnostics_flagship.json`、`comparison_traces.json`、`rl_ablation_summary.json`、`rl_train_histories.json`、`cloud_pipeline.log`）；
+- `experiments/checkpoints/best_asymmetric_residual.pt`；
+- 每个变体目录（`M0..M6_s42` 与 `flagship_s42`）的核心权重与记录（`best_policy.pt` / `final_policy.pt` / `trainer_state.pt` / `run_meta.json` / `train_history.json`）；
+- `experiments/checkpoints/runs/flagship_s42/ckpt_upd*.pt`（供 Step 6 充分性曲线与诊断复核）。
+
+**全部执行完毕准备通知用户下载前，请逐项核对以下最终清单：**
 - [ ] `experiments/results/ablation/M0..M6.json`（共 7 个）与 `experiments/results/ablation_matrix_s42.json` 完整合法。
 - [ ] `experiments/results/ood/{classical_base,M0..M6,flagship}.json`（共 9 个）与 `experiments/results/ood_summary.json` 完整合法。
 - [ ] `experiments/results/imu_spectral_analysis.json` 已在 Step 1–2 新物理上刷新。
 - [ ] `experiments/results/flagship_selection.json`、`policy_diagnostics_flagship.json`、`comparison_traces.json`、`rl_ablation_summary.json`、`rl_train_histories.json` 全部更新。
 - [ ] `experiments/checkpoints/best_asymmetric_residual.pt` 与 `experiments/checkpoints/runs/{M0..M6_s42,flagship_s42}/best_policy.pt` 全部就位。
-- [ ] `experiments/results/cloud_pipeline.log` 完整留存，且 `git status` 干净、最新提交已成功推送到 `origin/main`。
-- [ ] 输出最终云端执行报告，包含：A10 实际吞吐与编译模式、7 组 300-update 受控对比汇总表、9 模型 11 项 OOD 汇总表、IMU 4 工况纯 AC 频谱结果、Flagship 选型依据与收敛曲线（含最终 `lr`/`action_std` 健康度），以及最新 `git log -n 5 --oneline`。
+- [ ] 核验交付压缩包完整性并确认可直接下载：
+  ```bash
+  ls -lh odonata_cloud_outputs.tar.gz odonata_cloud_outputs.tar.gz.sha256
+  tar -tzf odonata_cloud_outputs.tar.gz | wc -l
+  sha256sum -c odonata_cloud_outputs.tar.gz.sha256
+  ```
+- [ ] 输出最终云端执行报告，包含：**交付压缩包的精确绝对路径与大小**、A10 实际吞吐与编译模式、7 组 300-update 受控对比汇总表、9 模型 11 项 OOD 汇总表、IMU 4 工况纯 AC 频谱结果、以及 Flagship 选型依据与收敛曲线（含最终 `lr`/`action_std` 健康度）。

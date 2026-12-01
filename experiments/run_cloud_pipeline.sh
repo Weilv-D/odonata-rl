@@ -1,31 +1,30 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# ODONATA-M200 Autonomous Cloud GPU Pipeline (Steps 3 -> 4 -> 5)
+# ODONATA-M200 Autonomous Cloud GPU Pipeline (Steps 3 -> 4 -> 5 -> Pack Bundle)
 # Target: ModelScope Ubuntu 22.04 / Python 3.12 / PyTorch 2.13+ / CUDA 13.0 / A10 24GB
 #
 # Executes end-to-end with strict subprocess isolation, idempotent resume, and
-# incremental GitHub sync after every model & stage:
+# automatic local deliverable packaging (no GitHub push required):
 #   Step 3: 7 controlled 300-update comparisons (M0-M6, seed 42, eval seed 999, 200 eps/task)
 #   Step 4: 11-condition batched OOD stress suite (Classical Base + M0-M6) + 4-regime pure-AC IMU spectrum
 #   Step 5: Autonomous Flagship selection, asymptotic convergence (up to 600 updates),
 #           full 200-ep diagnostics, canonical promotion, and Flagship OOD
+#   Pack  : Generates downloadable archive ./odonata_cloud_outputs.tar.gz (+ .sha256)
+#           refreshed automatically after Step 3, Step 4, and Step 5
 #
 # Usage:
 #   bash experiments/run_cloud_pipeline.sh [OPTIONS]
 #
 # Options:
-#   --dry-run                    Print all planned commands without executing or pushing
+#   --dry-run                    Print all planned commands without executing or packing
 #   --force                      Re-run stages even if output JSONs/checkpoints already exist
 #   --flagship-variant <NAME>    Force specific safe residual variant for Step 5
 #   --compile-mode <MODE>        Override UBET_COMPILE_MODE (auto|reduce-overhead|cudagraphs|off)
 #   --skip-install               Skip lightweight pip dependency check
-#   --no-push                    Commit locally without pushing to GitHub
 #
 # Environment variables:
-#   GITHUB_TOKEN                 Optional GitHub PAT for unattended HTTPS push to main
-#   AUTO_PUSH                    1 (default) to push after each milestone, 0 to commit locally only
 #   UBET_COMPILE_MODE            auto (default: Linux Triton reduce-overhead -> cudagraphs -> eager)
-#   HTTP_PROXY / HTTPS_PROXY     Optional proxy for GitHub access if needed
+#   BUNDLE_PATH                  Output archive path (default: <repo>/odonata_cloud_outputs.tar.gz)
 # ==============================================================================
 set -euo pipefail
 
@@ -36,9 +35,9 @@ cd "${ROOT_DIR}"
 DRY_RUN=0
 FORCE=0
 SKIP_INSTALL=0
-AUTO_PUSH="${AUTO_PUSH:-1}"
 FLAGSHIP_VARIANT=""
 COMPILE_MODE="${UBET_COMPILE_MODE:-auto}"
+BUNDLE_PATH="${BUNDLE_PATH:-${ROOT_DIR}/odonata_cloud_outputs.tar.gz}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -54,10 +53,6 @@ while [[ $# -gt 0 ]]; do
       SKIP_INSTALL=1
       shift
       ;;
-    --no-push)
-      AUTO_PUSH=0
-      shift
-      ;;
     --flagship-variant)
       FLAGSHIP_VARIANT="${2:?Missing value for --flagship-variant}"
       shift 2
@@ -67,7 +62,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      sed -n '2,35p' "$0"
+      sed -n '2,32p' "$0"
       exit 0
       ;;
     *)
@@ -125,68 +120,88 @@ is_run_complete() {
   [[ -s "${d}/best_policy.pt" && -s "${d}/final_policy.pt" ]] && is_valid_json "${d}/run_meta.json" && is_valid_json "${d}/train_history.json"
 }
 
-git_sync_milestone() {
-  local msg="$1"
+pack_results_bundle() {
+  local stage_label="$1"
   if [[ "${DRY_RUN}" -eq 1 ]]; then
-    log "[DRY-RUN] git sync milestone: ${msg}"
+    log "[DRY-RUN] pack downloadable bundle (${stage_label}) -> ${BUNDLE_PATH}"
     return 0
   fi
 
-  # Ensure git author is configured on fresh cloud containers
-  if ! git config user.name >/dev/null 2>&1; then
-    git config user.name "odonata-cloud-runner"
+  local tmp_bundle="${BUNDLE_PATH}.tmp"
+  log "[PACK] Refreshing downloadable archive (${stage_label}) -> ${BUNDLE_PATH}..."
+  "${PY}" - "${ROOT_DIR}" "${tmp_bundle}" <<'PYEOF'
+import hashlib
+import tarfile
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+out_path = Path(sys.argv[2])
+
+files = []
+res_dir = root / "experiments" / "results"
+if res_dir.exists():
+    for p in sorted(res_dir.rglob("*")):
+        if p.is_file():
+            files.append(p)
+
+canon = root / "experiments" / "checkpoints" / "best_asymmetric_residual.pt"
+if canon.is_file():
+    files.append(canon)
+
+runs_dir = root / "experiments" / "checkpoints" / "runs"
+keep_core = {"best_policy.pt", "final_policy.pt", "trainer_state.pt", "run_meta.json", "train_history.json"}
+if runs_dir.exists():
+    for run in sorted(runs_dir.iterdir()):
+        if not run.is_dir():
+            continue
+        is_flagship = (run.name == "flagship_s42")
+        for p in sorted(run.iterdir()):
+            if not p.is_file():
+                continue
+            if p.name in keep_core or (is_flagship and p.name.startswith("ckpt_upd") and p.suffix == ".pt"):
+                files.append(p)
+
+with tarfile.open(out_path, "w:gz", compresslevel=6) as tf:
+    for p in files:
+        rel = p.relative_to(root).as_posix()
+        tf.add(p, arcname=rel)
+
+h = hashlib.sha256()
+with out_path.open("rb") as fh:
+    for chunk in iter(lambda: fh.read(1 << 20), b""):
+        h.update(chunk)
+sz_mb = out_path.stat().st_size / (1024 * 1024)
+print(f"[PACK] Packed {len(files)} files -> {out_path.name} ({sz_mb:.2f} MB) sha256={h.hexdigest()[:16]}...")
+PYEOF
+  mv -f "${tmp_bundle}" "${BUNDLE_PATH}"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "${BUNDLE_PATH}" > "${BUNDLE_PATH}.sha256"
   fi
-  if ! git config user.email >/dev/null 2>&1; then
-    git config user.email "cloud-runner@odonata-rl.local"
+  log "[PACK] Ready for download: ${BUNDLE_PATH}"
+}
+
+checkpoint_milestone() {
+  local msg="$1"
+  local do_pack="${2:-0}"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log "[DRY-RUN] milestone: ${msg} (pack=${do_pack})"
+    return 0
   fi
 
-  # Guard against GitHub's 100 MB single-file hard limit (95 MB threshold)
-  local oversized=0
-  while IFS= read -r -d '' f; do
-    log "[WARN] File exceeds 95 MB GitHub guard (skipping from git add): ${f}"
-    oversized=1
-  done < <(find experiments/results experiments/checkpoints -type f -size +95M -print0 2>/dev/null || true)
-
-  if [[ "${oversized}" -eq 0 ]]; then
+  # Optional offline local git commit (zero network/GitHub calls)
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git config user.name >/dev/null 2>&1 || git config user.name "odonata-cloud-runner"
+    git config user.email >/dev/null 2>&1 || git config user.email "cloud-runner@odonata-rl.local"
     git add experiments/results/ experiments/checkpoints/ 2>/dev/null || true
-  else
-    # Add only files strictly <= 95 MB
-    while IFS= read -r -d '' f; do
-      git add -- "${f}" 2>/dev/null || true
-    done < <(find experiments/results experiments/checkpoints -type f -size -95M -print0 2>/dev/null || true)
+    if ! git diff --cached --quiet; then
+      git commit -m "${msg}" >/dev/null 2>&1 || true
+      log "[LOCAL-GIT] Recorded local commit: ${msg}"
+    fi
   fi
 
-  if git diff --cached --quiet; then
-    log "[GIT] No new changes to commit for: ${msg}"
-  else
-    git commit -m "${msg}" || { log "[WARN] git commit failed; continuing pipeline."; return 0; }
-    log "[GIT] Committed: ${msg}"
-  fi
-
-  if [[ "${AUTO_PUSH}" -eq 1 ]]; then
-    local remote_url
-    remote_url="$(git remote get-url origin 2>/dev/null || true)"
-    if [[ -z "${remote_url}" ]]; then
-      log "[WARN] No git origin remote configured; skipping push."
-      return 0
-    fi
-
-    local push_url="${remote_url}"
-    if [[ -n "${GITHUB_TOKEN:-}" && "${remote_url}" == https://github.com/* ]]; then
-      local stripped="${remote_url#https://}"
-      stripped="${stripped#*@}"
-      push_url="https://x-access-token:${GITHUB_TOKEN}@${stripped}"
-    fi
-
-    # Rebase gently in case main advanced, then push; NEVER abort training on network failure
-    if ! git pull --rebase --autostash "${push_url}" main >/dev/null 2>&1; then
-      log "[WARN] git pull --rebase origin main failed (network/auth); attempting direct push or continuing."
-    fi
-    if git push "${push_url}" HEAD:main >/dev/null 2>&1; then
-      log "[GIT] Pushed milestone cleanly to origin/main."
-    else
-      log "[WARN] git push to origin/main failed (network/token/conflict) — local commit preserved, continuing queue!"
-    fi
+  if [[ "${do_pack}" -eq 1 ]]; then
+    pack_results_bundle "${msg}"
   fi
 }
 
@@ -312,7 +327,7 @@ for entry in "${VARIANTS[@]}"; do
     run_py "${EVAL_ARGS[@]}"
   fi
 
-  git_sync_milestone "Step 3: complete ${V_NAME} (300 updates + 200-ep eval)"
+  checkpoint_milestone "Step 3: complete ${V_NAME} (300 updates + 200-ep eval)" 1
 done
 
 # Aggregate all 7 variants into experiments/results/ablation_matrix_s42.json
@@ -340,7 +355,7 @@ out.write_text(
 print(f"Wrote {out} ({len(matrix)} variants)")
 PYEOF
 fi
-git_sync_milestone "Step 3 complete: aggregate 7-variant controlled ablation_matrix_s42.json"
+checkpoint_milestone "Step 3 complete: aggregate 7-variant controlled ablation_matrix_s42.json" 1
 
 # ==============================================================================
 # STEP 4: 11-Condition OOD Stress Suite (8 Models) + 4-Regime Pure-AC IMU Spectrum
@@ -403,7 +418,7 @@ fi
 log "[IMU] Measuring 4-regime pure-AC 500 Hz IMU anti-aliasing spectrum..."
 run_py experiments/run_imu_spectral_analysis.py
 
-git_sync_milestone "Step 4 complete: 11-cond OOD stress suite (8 models) + 4-regime pure-AC IMU spectrum"
+checkpoint_milestone "Step 4 complete: 11-cond OOD stress suite (8 models) + 4-regime pure-AC IMU spectrum" 1
 
 # ==============================================================================
 # STEP 5: Autonomous Flagship Selection, Asymptotic Plateau Convergence & Diagnostics
@@ -425,8 +440,9 @@ FLAGSHIP_ARGS=(
 
 run_py "${FLAGSHIP_ARGS[@]}"
 
-git_sync_milestone "Step 5 complete: Flagship asymptotic convergence, 200-ep diagnostics, canonical promotion & OOD"
+checkpoint_milestone "Step 5 complete: Flagship asymptotic convergence, 200-ep diagnostics, canonical promotion & OOD" 1
 
 log "=========================================================================="
 log "ALL CLOUD STAGES (STEPS 3 -> 4 -> 5) COMPLETED SUCCESSFULLY!"
+log "Downloadable deliverable archive: ${BUNDLE_PATH}"
 log "=========================================================================="
