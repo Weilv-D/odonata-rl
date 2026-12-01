@@ -84,17 +84,15 @@ function bootstrap(): void {
     },
   );
 
-  let lastAutonomousCtrl: 'residual_rl' | 'classical' = 'residual_rl';
-
   const switchPrimaryMode = (pm: PrimaryMode) => {
     if (pm === 'autonomous') {
-      client.setMode(lastAutonomousCtrl, true);
+      client.setParams({ primary_mode: 'auto', free_flight: true });
     } else if (pm === 'rc') {
-      client.setMode('rc', true);
+      client.setParams({ primary_mode: 'rc', free_flight: true });
     } else if (pm === 'waypoint') {
-      client.setMode('waypoint', true);
+      client.setParams({ primary_mode: 'waypoint', free_flight: true });
     } else {
-      client.setMode('manual', false);
+      client.setParams({ primary_mode: 'wind_tunnel', free_flight: false });
     }
     store.setUi({ leftTab: 'control' });
     sound.click(true);
@@ -289,9 +287,6 @@ function bootstrap(): void {
     if (ev === 'frame') {
       const f = store.activeFrame;
       if (!f) return;
-      if (f.control_mode === 'residual_rl' || f.control_mode === 'classical') {
-        lastAutonomousCtrl = f.control_mode;
-      }
       rcCockpit.active = f.control_mode === 'rc' && !store.isReplaying;
       rcCockpit.syncSwitchesFromTelemetry(f.rc);
 

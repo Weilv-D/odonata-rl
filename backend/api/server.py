@@ -170,8 +170,8 @@ def _build_manual_presets() -> Dict[str, Dict[str, float]]:
                 dg = float(gl.get("theta_dp", 0.0)) * RAD2DEG
                 presets["glide"].update({
                     "freq": 0.0,
-                    "dphi_deg": round(float(ds.get("cruise_deg", 71.3)), 1),
-                    "airspeed": round(float(gl.get("airspeed_mps", 6.8)), 2),
+                    "dphi_deg": round(float(gl.get("dphi_deg", ds.get("cruise_deg", 90.0))), 1),
+                    "airspeed": round(float(gl.get("airspeed", gl.get("airspeed_mps", 6.8))), 2),
                     "theta_FL_deg": round(cg + dg, 2),
                     "theta_FR_deg": round(cg + dg, 2),
                     "theta_HL_deg": round(cg - dg, 2),
@@ -554,6 +554,14 @@ class LiveDigitalTwinSession:
             self._sync_obs_history_snapshot()
         else:
             self.flight_phase = "FLYING"
+            if self.task_id == 1 and self.run_mode == "continuous":
+                # Spawn cleanly on the stadium racetrack start point (zero 5.3 m initial jump)
+                p0, _, _, _, _, _ = self._stadium_envelope_point(0.0)
+                self.env.sim.pos[0] = torch.tensor(p0, dtype=torch.float32)
+                self._sync_obs_history_snapshot()
+            elif self.task_id == 4:
+                self.env.sim.pos[0] = torch.tensor([0.0, float(self.free_env["target_alt"]), 0.0], dtype=torch.float32)
+                self._sync_obs_history_snapshot()
 
         self.crash_reason = ""
         self._low_batt_landing = False
@@ -712,13 +720,13 @@ class LiveDigitalTwinSession:
                 use_pos_ctrl=torch.ones((1,), dtype=torch.float32, device=dev),
                 lookahead_pos=torch.tensor([pos_t], dtype=torch.float32, device=dev),
             )
-        # Bounded circular flight of radius R=6.0 m at commanded speed so craft stays visible
+        # Bounded circular flight of radius R=6.0 m tangent to origin [0, alt, 0] (zero initial jump!)
         eff_spd = max(spd, 5.2 if glide else 0.5)
         R = 6.0
         omega = eff_spd / R
         ang = omega * t_sec
         ang_la = omega * (t_sec + 0.16)
-        x, z = R * math.cos(ang), R * math.sin(ang)
+        x, z = R * (math.cos(ang) - 1.0), R * math.sin(ang)
         vx, vz = -R * omega * math.sin(ang), R * omega * math.cos(ang)
         yaw = math.atan2(vx, vz)
         return FlightGoal(
@@ -728,7 +736,7 @@ class LiveDigitalTwinSession:
             target_speed=torch.tensor([eff_spd], dtype=torch.float32, device=dev),
             glide_flag=torch.tensor([1.0 if glide else 0.0], dtype=torch.float32, device=dev),
             use_pos_ctrl=torch.ones((1,), dtype=torch.float32, device=dev),
-            lookahead_pos=torch.tensor([[R * math.cos(ang_la), alt, R * math.sin(ang_la)]], dtype=torch.float32, device=dev),
+            lookahead_pos=torch.tensor([[R * (math.cos(ang_la) - 1.0), alt, R * math.sin(ang_la)]], dtype=torch.float32, device=dev),
         )
 
     def _build_reference_path(self) -> List[List[float]]:
@@ -765,7 +773,7 @@ class LiveDigitalTwinSession:
                 if spd >= 0.30 or bool(self.free_env["glide"]):
                     for k in range(65):
                         ang = 2.0 * math.pi * k / 64.0
-                        pts.append([round(6.0 * math.cos(ang), 3), round(alt, 3), round(6.0 * math.sin(ang), 3)])
+                        pts.append([round(6.0 * (math.cos(ang) - 1.0), 3), round(alt, 3), round(6.0 * math.sin(ang), 3)])
                 else:
                     ax, az = self._free_env_anchor[0], self._free_env_anchor[2]
                     for k in range(41):
@@ -1602,7 +1610,11 @@ class LiveDigitalTwinSession:
                     sim.vel[:] = 0.0
                     sim.omega[:] = 0.0
                     sim.pos[0] = torch.tensor([0.0, 1.8, 0.0])
+                    # Laminar isolated wind-tunnel stream (never polluted by free-flight turbulence)
+                    sim.wind_turb[:] = 0.0
+                    sim.turb_sigma[:] = 0.0
                     sim.wind_base[0] = torch.tensor([0.0, 0.0, -mc["airspeed"]])
+                    sim.u_fwd_filt[0] = mc["airspeed"] * math.cos(mc["body_pitch_deg"] * DEG2RAD)
                 for _ in range(n_sub):
                     sim.step(cmd, free_flight=self.free_flight, update_battery=not self.infinite_battery)
                 self.last_cmd = cmd
