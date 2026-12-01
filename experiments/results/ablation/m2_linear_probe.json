@@ -1,0 +1,62 @@
+{
+  "protocol": "Frozen-encoder Ridge linear probe (lambda=0.1) fit on seed 101/102 rollouts, evaluated on held-out seed 999",
+  "M2_no_estimator": {
+    "variant": "M2_no_estimator",
+    "checkpoint": "experiments\\checkpoints\\runs\\M2_no_estimator_s42\\best_policy.pt",
+    "train_samples": 13824,
+    "eval_samples_all": 6912,
+    "eval_samples_t3": 6912,
+    "latent_dim": 32,
+    "ridge_lambda": 0.1,
+    "frozen_linear_probe_r2": {
+      "wind_r2": 0.288,
+      "tw_r2": 0.4777,
+      "health_r2_t3": 0.1034
+    },
+    "native_head_r2": {
+      "wind_r2": -8.7114,
+      "tw_r2": -1.1785,
+      "health_r2_t3": -72.7864
+    }
+  },
+  "M0_proposed_gru_h20": {
+    "variant": "M0_proposed_gru_h20",
+    "checkpoint": "experiments\\checkpoints\\runs\\M0_proposed_gru_h20_s42\\best_policy.pt",
+    "train_samples": 13824,
+    "eval_samples_all": 6912,
+    "eval_samples_t3": 6912,
+    "latent_dim": 32,
+    "ridge_lambda": 0.1,
+    "frozen_linear_probe_r2": {
+      "wind_r2": 0.4511,
+      "tw_r2": 0.7036,
+      "health_r2_t3": 0.1696
+    },
+    "native_head_r2": {
+      "wind_r2": 0.3964,
+      "tw_r2": 0.6654,
+      "health_r2_t3": -0.6707
+    }
+  },
+  "t1_glide_audit": {
+    "classical_base": {
+      "glide_window_5p5_8p0_mean_f_hz": 6.247,
+      "glide_steady_6p0_8p0_mean_f_hz": 5.94,
+      "glide_window_zero_flap_pct": 19.5,
+      "glide_window_mean_power_W": 8.531
+    },
+    "M0_proposed_gru_h20": {
+      "glide_window_5p5_8p0_mean_f_hz": 5.424,
+      "glide_steady_6p0_8p0_mean_f_hz": 5.036,
+      "glide_window_zero_flap_pct": 31.1,
+      "glide_window_mean_power_W": 7.48
+    },
+    "M1_pure_rl_gru_h20": {
+      "glide_window_5p5_8p0_mean_f_hz": 9.416,
+      "glide_steady_6p0_8p0_mean_f_hz": 9.388,
+      "glide_window_zero_flap_pct": 0.0,
+      "glide_window_mean_power_W": 5.079
+    }
+  },
+  "elapsed_s": 93.53
+}

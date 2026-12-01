@@ -1,0 +1,76 @@
+{
+  "seed_eval": 999,
+  "episodes_per_condition": 200,
+  "checkpoints": [
+    {
+      "update": 300,
+      "source_file": "M0_upd300.json",
+      "ood_mean_surv_pct": 99.95,
+      "ood_min_surv_pct": 99.5,
+      "ood_mean_err_m": 0.0471,
+      "gust_4p0_surv_pct": 100.0,
+      "gust_4p5_surv_pct": 99.5,
+      "dr_ood_t0_surv_pct": 100.0
+    },
+    {
+      "update": 350,
+      "source_file": "flag_upd350.json",
+      "ood_mean_surv_pct": 99.73,
+      "ood_min_surv_pct": 98.5,
+      "ood_mean_err_m": 0.0457,
+      "gust_4p0_surv_pct": 98.5,
+      "gust_4p5_surv_pct": 99.0,
+      "dr_ood_t0_surv_pct": 99.5
+    },
+    {
+      "update": 450,
+      "source_file": "flag_upd450.json",
+      "ood_mean_surv_pct": 99.91,
+      "ood_min_surv_pct": 99.5,
+      "ood_mean_err_m": 0.0434,
+      "gust_4p0_surv_pct": 99.5,
+      "gust_4p5_surv_pct": 99.5,
+      "dr_ood_t0_surv_pct": 100.0
+    },
+    {
+      "update": 500,
+      "source_file": "flag_upd500.json",
+      "ood_mean_surv_pct": 99.77,
+      "ood_min_surv_pct": 98.0,
+      "ood_mean_err_m": 0.0441,
+      "gust_4p0_surv_pct": 98.0,
+      "gust_4p5_surv_pct": 99.5,
+      "dr_ood_t0_surv_pct": 100.0
+    },
+    {
+      "update": 550,
+      "source_file": "flag_upd550.json",
+      "ood_mean_surv_pct": 99.41,
+      "ood_min_surv_pct": 97.0,
+      "ood_mean_err_m": 0.0439,
+      "gust_4p0_surv_pct": 97.0,
+      "gust_4p5_surv_pct": 97.5,
+      "dr_ood_t0_surv_pct": 99.5
+    },
+    {
+      "update": 600,
+      "source_file": "flag_upd600.json",
+      "ood_mean_surv_pct": 99.05,
+      "ood_min_surv_pct": 94.0,
+      "ood_mean_err_m": 0.0423,
+      "gust_4p0_surv_pct": 96.5,
+      "gust_4p5_surv_pct": 94.0,
+      "dr_ood_t0_surv_pct": 99.5
+    },
+    {
+      "update": 700,
+      "source_file": "flag_upd700_best.json",
+      "ood_mean_surv_pct": 99.45,
+      "ood_min_surv_pct": 97.0,
+      "ood_mean_err_m": 0.0406,
+      "gust_4p0_surv_pct": 97.0,
+      "gust_4p5_surv_pct": 97.5,
+      "dr_ood_t0_surv_pct": 99.5
+    }
+  ]
+}

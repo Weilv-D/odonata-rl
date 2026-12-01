@@ -1,0 +1,7079 @@
+{
+  "run_dir": "experiments/checkpoints/runs/flagship_s42",
+  "encoder_type": "gru",
+  "history_len": 20,
+  "base_mode": "residual",
+  "actor_params": 36456,
+  "seed_eval": 999,
+  "episodes_per_task": 200,
+  "wall_s": 262.1,
+  "classical_base_benchmark": {
+    "Hover+Gust": {
+      "episodes": 200,
+      "survived": 200,
+      "survival_rate": 100.0,
+      "survival_ci95_pct": [
+        98.17,
+        100.0
+      ],
+      "pos_err_m": 0.2729,
+      "pos_err_std_m": 0.1108,
+      "pos_err_p95_m": 0.46,
+      "pos_err_max_m": 0.7365,
+      "pos_rmse_m": 0.3135,
+      "final_pos_err_m": 0.318,
+      "alt_err_abs_m": 0.0877,
+      "vel_err_mps": 0.5601,
+      "return_mean": 1524.228,
+      "return_std": 277.463,
+      "power_W": 12.437,
+      "stall_pct": 0.93,
+      "mean_rate_rad_s": 1.527,
+      "wing_servo_slew_rms_deg_s": 140.3,
+      "wing_servo_sat_pct": 0.0,
+      "steps_alive_mean": 500.0
+    },
+    "Envelope+dPhi": {
+      "episodes": 200,
+      "survived": 198,
+      "survival_rate": 99.0,
+      "survival_ci95_pct": [
+        96.43,
+        99.88
+      ],
+      "pos_err_m": 0.2442,
+      "pos_err_std_m": 0.0847,
+      "pos_err_p95_m": 0.4312,
+      "pos_err_max_m": 0.5518,
+      "pos_rmse_m": 0.289,
+      "final_pos_err_m": 0.3226,
+      "alt_err_abs_m": 0.202,
+      "vel_err_mps": 0.9067,
+      "return_mean": 1384.615,
+      "return_std": 134.512,
+      "power_W": 10.001,
+      "stall_pct": 19.46,
+      "mean_rate_rad_s": 2.102,
+      "wing_servo_slew_rms_deg_s": 249.5,
+      "wing_servo_sat_pct": 2.27,
+      "steps_alive_mean": 499.4,
+      "glide_mean_f_act_hz": 5.232,
+      "glide_mean_f_cmd_hz": 5.214
+    },
+    "AgileTraj": {
+      "episodes": 200,
+      "survived": 200,
+      "survival_rate": 100.0,
+      "survival_ci95_pct": [
+        98.17,
+        100.0
+      ],
+      "pos_err_m": 0.2513,
+      "pos_err_std_m": 0.0545,
+      "pos_err_p95_m": 0.3409,
+      "pos_err_max_m": 0.4154,
+      "pos_rmse_m": 0.2766,
+      "final_pos_err_m": 0.2808,
+      "alt_err_abs_m": 0.0599,
+      "vel_err_mps": 0.4423,
+      "return_mean": 1558.4,
+      "return_std": 122.962,
+      "power_W": 12.765,
+      "stall_pct": 4.7,
+      "mean_rate_rad_s": 1.919,
+      "wing_servo_slew_rms_deg_s": 137.8,
+      "wing_servo_sat_pct": 0.05,
+      "steps_alive_mean": 500.0
+    },
+    "Stall+Fault": {
+      "episodes": 200,
+      "survived": 181,
+      "survival_rate": 90.5,
+      "survival_ci95_pct": [
+        85.56,
+        94.18
+      ],
+      "pos_err_m": 0.6455,
+      "pos_err_std_m": 0.4206,
+      "pos_err_p95_m": 1.5243,
+      "pos_err_max_m": 2.5075,
+      "pos_rmse_m": 0.7917,
+      "final_pos_err_m": 0.5244,
+      "alt_err_abs_m": 0.1344,
+      "vel_err_mps": 1.0542,
+      "return_mean": 1084.328,
+      "return_std": 488.382,
+      "power_W": 13.595,
+      "stall_pct": 1.26,
+      "mean_rate_rad_s": 1.924,
+      "wing_servo_slew_rms_deg_s": 151.1,
+      "wing_servo_sat_pct": 1.03,
+      "steps_alive_mean": 477.3,
+      "rate_norm_pre_fault": 1.606,
+      "rate_norm_post_fault": 1.737
+    }
+  },
+  "policy_benchmark": {
+    "Hover+Gust": {
+      "episodes": 200,
+      "survived": 200,
+      "survival_rate": 100.0,
+      "survival_ci95_pct": [
+        98.17,
+        100.0
+      ],
+      "pos_err_m": 0.0157,
+      "pos_err_std_m": 0.0082,
+      "pos_err_p95_m": 0.0296,
+      "pos_err_max_m": 0.0791,
+      "pos_rmse_m": 0.0212,
+      "final_pos_err_m": 0.0129,
+      "alt_err_abs_m": 0.0064,
+      "vel_err_mps": 0.1062,
+      "return_mean": 2377.784,
+      "return_std": 41.755,
+      "power_W": 11.131,
+      "stall_pct": 0.16,
+      "mean_rate_rad_s": 1.387,
+      "wing_servo_slew_rms_deg_s": 286.7,
+      "wing_servo_sat_pct": 0.02,
+      "steps_alive_mean": 500.0,
+      "residual_abs_mean": [
+        1.34079,
+        26.22865,
+        0.04877,
+        0.05875,
+        0.06661,
+        0.05656,
+        0.07186,
+        0.02093
+      ],
+      "residual_abs_std": [
+        0.35408,
+        2.67879,
+        0.00993,
+        0.00848,
+        0.0146,
+        0.01112,
+        0.02035,
+        0.00398
+      ],
+      "base_feedback_abs_mean": [
+        0.03962,
+        0.04106,
+        0.05314,
+        0.0524,
+        0.01588,
+        0.17506
+      ],
+      "residual_share_of_base_feedback": [
+        1.2308,
+        1.431,
+        1.2534,
+        1.0793,
+        4.5242,
+        0.1196
+      ],
+      "residual_base_direction_cosine": -0.018,
+      "residual_opposite_step_fraction": 0.4766,
+      "estimator": {
+        "wind_x": {
+          "r2": 0.889,
+          "rmse": 0.1005
+        },
+        "wind_y": {
+          "r2": 0.2528,
+          "rmse": 0.10852
+        },
+        "wind_z": {
+          "r2": 0.2594,
+          "rmse": 0.19047
+        },
+        "lift_to_weight": {
+          "r2": 0.4606,
+          "rmse": 0.21925
+        },
+        "health_FL": {
+          "r2": -3398406242304.0,
+          "rmse": 0.18815
+        },
+        "health_FR": {
+          "r2": -3136859406336.0,
+          "rmse": 0.18076
+        },
+        "health_HL": {
+          "r2": -971484430336.0,
+          "rmse": 0.1006
+        },
+        "health_HR": {
+          "r2": -1358265712640.0,
+          "rmse": 0.11895
+        }
+      }
+    },
+    "Envelope+dPhi": {
+      "episodes": 200,
+      "survived": 200,
+      "survival_rate": 100.0,
+      "survival_ci95_pct": [
+        98.17,
+        100.0
+      ],
+      "pos_err_m": 0.1224,
+      "pos_err_std_m": 0.0141,
+      "pos_err_p95_m": 0.1482,
+      "pos_err_max_m": 0.1557,
+      "pos_rmse_m": 0.159,
+      "final_pos_err_m": 0.0426,
+      "alt_err_abs_m": 0.0643,
+      "vel_err_mps": 0.637,
+      "return_mean": 1765.253,
+      "return_std": 41.609,
+      "power_W": 8.358,
+      "stall_pct": 14.88,
+      "mean_rate_rad_s": 1.926,
+      "wing_servo_slew_rms_deg_s": 292.8,
+      "wing_servo_sat_pct": 0.15,
+      "steps_alive_mean": 500.0,
+      "glide_mean_f_act_hz": 4.106,
+      "glide_mean_f_cmd_hz": 4.044,
+      "residual_abs_mean": [
+        1.58924,
+        32.46984,
+        0.05969,
+        0.08114,
+        0.07029,
+        0.06183,
+        0.09493,
+        0.03
+      ],
+      "residual_abs_std": [
+        0.33698,
+        1.21119,
+        0.00906,
+        0.0143,
+        0.01066,
+        0.0071,
+        0.00484,
+        0.00454
+      ],
+      "base_feedback_abs_mean": [
+        0.08323,
+        0.08416,
+        0.059,
+        0.05827,
+        0.04045,
+        0.06233
+      ],
+      "residual_share_of_base_feedback": [
+        0.7171,
+        0.9642,
+        1.1913,
+        1.0611,
+        2.3471,
+        0.4813
+      ],
+      "residual_base_direction_cosine": -0.0163,
+      "residual_opposite_step_fraction": 0.478,
+      "estimator": {
+        "wind_x": {
+          "r2": -0.3444,
+          "rmse": 0.07188
+        },
+        "wind_y": {
+          "r2": -0.5487,
+          "rmse": 0.04835
+        },
+        "wind_z": {
+          "r2": -0.7159,
+          "rmse": 0.07877
+        },
+        "lift_to_weight": {
+          "r2": 0.6242,
+          "rmse": 0.20372
+        },
+        "health_FL": {
+          "r2": -425546874880.0,
+          "rmse": 0.06658
+        },
+        "health_FR": {
+          "r2": -415796887552.0,
+          "rmse": 0.06581
+        },
+        "health_HL": {
+          "r2": -248843763712.0,
+          "rmse": 0.05091
+        },
+        "health_HR": {
+          "r2": -716812517376.0,
+          "rmse": 0.08641
+        }
+      }
+    },
+    "AgileTraj": {
+      "episodes": 200,
+      "survived": 200,
+      "survival_rate": 100.0,
+      "survival_ci95_pct": [
+        98.17,
+        100.0
+      ],
+      "pos_err_m": 0.014,
+      "pos_err_std_m": 0.0015,
+      "pos_err_p95_m": 0.0167,
+      "pos_err_max_m": 0.0191,
+      "pos_rmse_m": 0.0158,
+      "final_pos_err_m": 0.0133,
+      "alt_err_abs_m": 0.0062,
+      "vel_err_mps": 0.093,
+      "return_mean": 2341.643,
+      "return_std": 16.835,
+      "power_W": 11.354,
+      "stall_pct": 3.44,
+      "mean_rate_rad_s": 1.879,
+      "wing_servo_slew_rms_deg_s": 319.6,
+      "wing_servo_sat_pct": 0.01,
+      "steps_alive_mean": 500.0,
+      "residual_abs_mean": [
+        0.91677,
+        26.48937,
+        0.09616,
+        0.1067,
+        0.07651,
+        0.0504,
+        0.0476,
+        0.02177
+      ],
+      "residual_abs_std": [
+        0.22535,
+        1.07664,
+        0.01082,
+        0.01715,
+        0.0057,
+        0.00365,
+        0.00855,
+        0.00214
+      ],
+      "base_feedback_abs_mean": [
+        0.05066,
+        0.05267,
+        0.05793,
+        0.05675,
+        0.03471,
+        0.12065
+      ],
+      "residual_share_of_base_feedback": [
+        1.8983,
+        2.0257,
+        1.3206,
+        0.8881,
+        1.3715,
+        0.1804
+      ],
+      "residual_base_direction_cosine": -0.1114,
+      "residual_opposite_step_fraction": 0.5428,
+      "estimator": {
+        "wind_x": {
+          "r2": -0.4353,
+          "rmse": 0.10189
+        },
+        "wind_y": {
+          "r2": 0.0677,
+          "rmse": 0.05497
+        },
+        "wind_z": {
+          "r2": -0.1432,
+          "rmse": 0.09047
+        },
+        "lift_to_weight": {
+          "r2": 0.7713,
+          "rmse": 0.14543
+        },
+        "health_FL": {
+          "r2": -108187500544.0,
+          "rmse": 0.03357
+        },
+        "health_FR": {
+          "r2": -126296875008.0,
+          "rmse": 0.03627
+        },
+        "health_HL": {
+          "r2": -56234377216.0,
+          "rmse": 0.0242
+        },
+        "health_HR": {
+          "r2": -136828125184.0,
+          "rmse": 0.03775
+        }
+      }
+    },
+    "Stall+Fault": {
+      "episodes": 200,
+      "survived": 200,
+      "survival_rate": 100.0,
+      "survival_ci95_pct": [
+        98.17,
+        100.0
+      ],
+      "pos_err_m": 0.0429,
+      "pos_err_std_m": 0.0206,
+      "pos_err_p95_m": 0.0818,
+      "pos_err_max_m": 0.1026,
+      "pos_rmse_m": 0.1171,
+      "final_pos_err_m": 0.011,
+      "alt_err_abs_m": 0.0071,
+      "vel_err_mps": 0.2006,
+      "return_mean": 2297.848,
+      "return_std": 51.213,
+      "power_W": 11.826,
+      "stall_pct": 0.26,
+      "mean_rate_rad_s": 1.588,
+      "wing_servo_slew_rms_deg_s": 265.9,
+      "wing_servo_sat_pct": 0.12,
+      "steps_alive_mean": 500.0,
+      "rate_norm_pre_fault": 1.861,
+      "rate_norm_post_fault": 1.261,
+      "residual_abs_mean": [
+        1.27401,
+        26.79845,
+        0.05032,
+        0.0566,
+        0.06708,
+        0.05786,
+        0.07805,
+        0.02203
+      ],
+      "residual_abs_std": [
+        0.43536,
+        1.71808,
+        0.01184,
+        0.01032,
+        0.01864,
+        0.0173,
+        0.02551,
+        0.00409
+      ],
+      "base_feedback_abs_mean": [
+        0.04853,
+        0.04899,
+        0.05794,
+        0.05746,
+        0.02022,
+        0.15788
+      ],
+      "residual_share_of_base_feedback": [
+        1.0369,
+        1.1552,
+        1.1576,
+        1.007,
+        3.8597,
+        0.1395
+      ],
+      "residual_base_direction_cosine": -0.101,
+      "residual_opposite_step_fraction": 0.459,
+      "estimator": {
+        "wind_x": {
+          "r2": 0.5731,
+          "rmse": 0.06932
+        },
+        "wind_y": {
+          "r2": 0.1145,
+          "rmse": 0.06911
+        },
+        "wind_z": {
+          "r2": 0.1823,
+          "rmse": 0.09826
+        },
+        "lift_to_weight": {
+          "r2": 0.6396,
+          "rmse": 0.1988
+        },
+        "health_FL": {
+          "r2": -0.1274,
+          "rmse": 0.25456
+        },
+        "health_FR": {
+          "r2": -0.2058,
+          "rmse": 0.24465
+        },
+        "health_HL": {
+          "r2": 0.4295,
+          "rmse": 0.18146
+        },
+        "health_HR": {
+          "r2": 0.436,
+          "rmse": 0.18558
+        }
+      }
+    }
+  },
+  "alpha_sweep": {
+    "0.00": {
+      "Hover+Gust": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.2729,
+        "pos_err_std_m": 0.1108,
+        "pos_err_p95_m": 0.46,
+        "pos_err_max_m": 0.7365,
+        "pos_rmse_m": 0.3135,
+        "final_pos_err_m": 0.318,
+        "alt_err_abs_m": 0.0877,
+        "vel_err_mps": 0.5601,
+        "return_mean": 1524.228,
+        "return_std": 277.463,
+        "power_W": 12.437,
+        "stall_pct": 0.93,
+        "mean_rate_rad_s": 1.527,
+        "wing_servo_slew_rms_deg_s": 140.3,
+        "wing_servo_sat_pct": 0.0,
+        "steps_alive_mean": 500.0
+      },
+      "Envelope+dPhi": {
+        "episodes": 200,
+        "survived": 198,
+        "survival_rate": 99.0,
+        "survival_ci95_pct": [
+          96.43,
+          99.88
+        ],
+        "pos_err_m": 0.2442,
+        "pos_err_std_m": 0.0847,
+        "pos_err_p95_m": 0.4312,
+        "pos_err_max_m": 0.5518,
+        "pos_rmse_m": 0.289,
+        "final_pos_err_m": 0.3226,
+        "alt_err_abs_m": 0.202,
+        "vel_err_mps": 0.9067,
+        "return_mean": 1384.615,
+        "return_std": 134.512,
+        "power_W": 10.001,
+        "stall_pct": 19.46,
+        "mean_rate_rad_s": 2.102,
+        "wing_servo_slew_rms_deg_s": 249.5,
+        "wing_servo_sat_pct": 2.27,
+        "steps_alive_mean": 499.4,
+        "glide_mean_f_act_hz": 5.232,
+        "glide_mean_f_cmd_hz": 5.214
+      },
+      "AgileTraj": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.2513,
+        "pos_err_std_m": 0.0545,
+        "pos_err_p95_m": 0.3409,
+        "pos_err_max_m": 0.4154,
+        "pos_rmse_m": 0.2766,
+        "final_pos_err_m": 0.2808,
+        "alt_err_abs_m": 0.0599,
+        "vel_err_mps": 0.4423,
+        "return_mean": 1558.4,
+        "return_std": 122.962,
+        "power_W": 12.765,
+        "stall_pct": 4.7,
+        "mean_rate_rad_s": 1.919,
+        "wing_servo_slew_rms_deg_s": 137.8,
+        "wing_servo_sat_pct": 0.05,
+        "steps_alive_mean": 500.0
+      },
+      "Stall+Fault": {
+        "episodes": 200,
+        "survived": 181,
+        "survival_rate": 90.5,
+        "survival_ci95_pct": [
+          85.56,
+          94.18
+        ],
+        "pos_err_m": 0.6455,
+        "pos_err_std_m": 0.4206,
+        "pos_err_p95_m": 1.5243,
+        "pos_err_max_m": 2.5075,
+        "pos_rmse_m": 0.7917,
+        "final_pos_err_m": 0.5244,
+        "alt_err_abs_m": 0.1344,
+        "vel_err_mps": 1.0542,
+        "return_mean": 1084.328,
+        "return_std": 488.382,
+        "power_W": 13.595,
+        "stall_pct": 1.26,
+        "mean_rate_rad_s": 1.924,
+        "wing_servo_slew_rms_deg_s": 151.1,
+        "wing_servo_sat_pct": 1.03,
+        "steps_alive_mean": 477.3,
+        "rate_norm_pre_fault": 1.606,
+        "rate_norm_post_fault": 1.737
+      }
+    },
+    "0.25": {
+      "Hover+Gust": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0824,
+        "pos_err_std_m": 0.0529,
+        "pos_err_p95_m": 0.1792,
+        "pos_err_max_m": 0.3893,
+        "pos_rmse_m": 0.1106,
+        "final_pos_err_m": 0.0643,
+        "alt_err_abs_m": 0.0389,
+        "vel_err_mps": 0.2126,
+        "return_mean": 2123.271,
+        "return_std": 183.964,
+        "power_W": 11.72,
+        "stall_pct": 0.31,
+        "mean_rate_rad_s": 1.393,
+        "wing_servo_slew_rms_deg_s": 164.6,
+        "wing_servo_sat_pct": 0.0,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          0.62976,
+          8.48116,
+          0.02346,
+          0.02395,
+          0.02876,
+          0.02178,
+          0.02574,
+          0.01182
+        ],
+        "residual_abs_std": [
+          0.15101,
+          1.25917,
+          0.00561,
+          0.0053,
+          0.00752,
+          0.00461,
+          0.00766,
+          0.00628
+        ],
+        "base_feedback_abs_mean": [
+          0.04685,
+          0.0479,
+          0.0635,
+          0.06282,
+          0.01951,
+          0.23496
+        ],
+        "residual_share_of_base_feedback": [
+          0.5008,
+          0.5,
+          0.4529,
+          0.3468,
+          1.3192,
+          0.0503
+        ],
+        "residual_base_direction_cosine": 0.1397,
+        "residual_opposite_step_fraction": 0.324,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.7849,
+            "rmse": 0.1399
+          },
+          "wind_y": {
+            "r2": 0.2943,
+            "rmse": 0.10547
+          },
+          "wind_z": {
+            "r2": 0.2365,
+            "rmse": 0.1934
+          },
+          "lift_to_weight": {
+            "r2": 0.3408,
+            "rmse": 0.24238
+          },
+          "health_FL": {
+            "r2": -2198843817984.0,
+            "rmse": 0.15134
+          },
+          "health_FR": {
+            "r2": -1783593828352.0,
+            "rmse": 0.13631
+          },
+          "health_HL": {
+            "r2": -965593792512.0,
+            "rmse": 0.10029
+          },
+          "health_HR": {
+            "r2": -1902875115520.0,
+            "rmse": 0.14079
+          }
+        }
+      },
+      "Envelope+dPhi": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.159,
+        "pos_err_std_m": 0.0314,
+        "pos_err_p95_m": 0.2164,
+        "pos_err_max_m": 0.2978,
+        "pos_rmse_m": 0.2042,
+        "final_pos_err_m": 0.0905,
+        "alt_err_abs_m": 0.1091,
+        "vel_err_mps": 0.8468,
+        "return_mean": 1571.505,
+        "return_std": 70.847,
+        "power_W": 9.218,
+        "stall_pct": 16.82,
+        "mean_rate_rad_s": 1.924,
+        "wing_servo_slew_rms_deg_s": 238.3,
+        "wing_servo_sat_pct": 0.5,
+        "steps_alive_mean": 500.0,
+        "glide_mean_f_act_hz": 4.867,
+        "glide_mean_f_cmd_hz": 4.844,
+        "residual_abs_mean": [
+          0.57772,
+          9.17457,
+          0.02285,
+          0.02329,
+          0.0193,
+          0.01738,
+          0.02911,
+          0.00745
+        ],
+        "residual_abs_std": [
+          0.21072,
+          0.57117,
+          0.00237,
+          0.00291,
+          0.00429,
+          0.00161,
+          0.002,
+          0.00097
+        ],
+        "base_feedback_abs_mean": [
+          0.09344,
+          0.09362,
+          0.07231,
+          0.07193,
+          0.04232,
+          0.044
+        ],
+        "residual_share_of_base_feedback": [
+          0.2445,
+          0.2488,
+          0.267,
+          0.2417,
+          0.6879,
+          0.1694
+        ],
+        "residual_base_direction_cosine": 0.1314,
+        "residual_opposite_step_fraction": 0.4257,
+        "estimator": {
+          "wind_x": {
+            "r2": -0.7041,
+            "rmse": 0.08063
+          },
+          "wind_y": {
+            "r2": -1.0067,
+            "rmse": 0.05501
+          },
+          "wind_z": {
+            "r2": -1.7078,
+            "rmse": 0.09894
+          },
+          "lift_to_weight": {
+            "r2": 0.5844,
+            "rmse": 0.21424
+          },
+          "health_FL": {
+            "r2": -616062517248.0,
+            "rmse": 0.08011
+          },
+          "health_FR": {
+            "r2": -494312521728.0,
+            "rmse": 0.07176
+          },
+          "health_HL": {
+            "r2": -262218760192.0,
+            "rmse": 0.05226
+          },
+          "health_HR": {
+            "r2": -806296879104.0,
+            "rmse": 0.09165
+          }
+        }
+      },
+      "AgileTraj": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0425,
+        "pos_err_std_m": 0.0122,
+        "pos_err_p95_m": 0.0699,
+        "pos_err_max_m": 0.0835,
+        "pos_rmse_m": 0.0486,
+        "final_pos_err_m": 0.0402,
+        "alt_err_abs_m": 0.0174,
+        "vel_err_mps": 0.1363,
+        "return_mean": 2190.592,
+        "return_std": 50.927,
+        "power_W": 12.137,
+        "stall_pct": 3.77,
+        "mean_rate_rad_s": 1.906,
+        "wing_servo_slew_rms_deg_s": 168.8,
+        "wing_servo_sat_pct": 0.02,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          0.44972,
+          8.06691,
+          0.02589,
+          0.03052,
+          0.02904,
+          0.02058,
+          0.01818,
+          0.00992
+        ],
+        "residual_abs_std": [
+          0.19494,
+          1.26936,
+          0.00214,
+          0.00388,
+          0.00522,
+          0.00272,
+          0.00394,
+          0.00196
+        ],
+        "base_feedback_abs_mean": [
+          0.05307,
+          0.05203,
+          0.05764,
+          0.05828,
+          0.03567,
+          0.11337
+        ],
+        "residual_share_of_base_feedback": [
+          0.4879,
+          0.5866,
+          0.5038,
+          0.3531,
+          0.5096,
+          0.0875
+        ],
+        "residual_base_direction_cosine": 0.0285,
+        "residual_opposite_step_fraction": 0.4347,
+        "estimator": {
+          "wind_x": {
+            "r2": -1.3222,
+            "rmse": 0.12949
+          },
+          "wind_y": {
+            "r2": -0.1047,
+            "rmse": 0.05983
+          },
+          "wind_z": {
+            "r2": -0.5174,
+            "rmse": 0.10424
+          },
+          "lift_to_weight": {
+            "r2": 0.7086,
+            "rmse": 0.16416
+          },
+          "health_FL": {
+            "r2": -259453124608.0,
+            "rmse": 0.05199
+          },
+          "health_FR": {
+            "r2": -304750002176.0,
+            "rmse": 0.05634
+          },
+          "health_HL": {
+            "r2": -157484384256.0,
+            "rmse": 0.0405
+          },
+          "health_HR": {
+            "r2": -535312531456.0,
+            "rmse": 0.07467
+          }
+        }
+      },
+      "Stall+Fault": {
+        "episodes": 200,
+        "survived": 199,
+        "survival_rate": 99.5,
+        "survival_ci95_pct": [
+          97.25,
+          99.99
+        ],
+        "pos_err_m": 0.1623,
+        "pos_err_std_m": 0.2234,
+        "pos_err_p95_m": 0.2988,
+        "pos_err_max_m": 2.4412,
+        "pos_rmse_m": 0.2842,
+        "final_pos_err_m": 0.123,
+        "alt_err_abs_m": 0.0403,
+        "vel_err_mps": 0.3489,
+        "return_mean": 2028.331,
+        "return_std": 313.09,
+        "power_W": 12.236,
+        "stall_pct": 0.54,
+        "mean_rate_rad_s": 1.615,
+        "wing_servo_slew_rms_deg_s": 162.0,
+        "wing_servo_sat_pct": 0.21,
+        "steps_alive_mean": 499.8,
+        "rate_norm_pre_fault": 1.629,
+        "rate_norm_post_fault": 1.366,
+        "residual_abs_mean": [
+          0.64809,
+          8.89752,
+          0.02697,
+          0.02421,
+          0.03059,
+          0.03133,
+          0.03001,
+          0.011
+        ],
+        "residual_abs_std": [
+          0.19801,
+          2.03663,
+          0.01185,
+          0.00843,
+          0.01349,
+          0.01508,
+          0.00773,
+          0.00598
+        ],
+        "base_feedback_abs_mean": [
+          0.05983,
+          0.05952,
+          0.07166,
+          0.0718,
+          0.02535,
+          0.17715
+        ],
+        "residual_share_of_base_feedback": [
+          0.4508,
+          0.4068,
+          0.4269,
+          0.4364,
+          1.1835,
+          0.0621
+        ],
+        "residual_base_direction_cosine": 0.0888,
+        "residual_opposite_step_fraction": 0.3374,
+        "estimator": {
+          "wind_x": {
+            "r2": -0.1255,
+            "rmse": 0.11277
+          },
+          "wind_y": {
+            "r2": -0.1108,
+            "rmse": 0.07756
+          },
+          "wind_z": {
+            "r2": -0.1274,
+            "rmse": 0.11549
+          },
+          "lift_to_weight": {
+            "r2": 0.5138,
+            "rmse": 0.23094
+          },
+          "health_FL": {
+            "r2": -0.1067,
+            "rmse": 0.25224
+          },
+          "health_FR": {
+            "r2": -0.1571,
+            "rmse": 0.2397
+          },
+          "health_HL": {
+            "r2": 0.1128,
+            "rmse": 0.22601
+          },
+          "health_HR": {
+            "r2": 0.0799,
+            "rmse": 0.23707
+          }
+        }
+      }
+    },
+    "0.50": {
+      "Hover+Gust": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0342,
+        "pos_err_std_m": 0.0243,
+        "pos_err_p95_m": 0.0792,
+        "pos_err_max_m": 0.1749,
+        "pos_rmse_m": 0.0501,
+        "final_pos_err_m": 0.0243,
+        "alt_err_abs_m": 0.0152,
+        "vel_err_mps": 0.1351,
+        "return_mean": 2302.777,
+        "return_std": 90.854,
+        "power_W": 11.359,
+        "stall_pct": 0.2,
+        "mean_rate_rad_s": 1.382,
+        "wing_servo_slew_rms_deg_s": 210.9,
+        "wing_servo_sat_pct": 0.0,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          1.0406,
+          14.73461,
+          0.03797,
+          0.03771,
+          0.04776,
+          0.03608,
+          0.04982,
+          0.01277
+        ],
+        "residual_abs_std": [
+          0.30642,
+          2.44447,
+          0.00893,
+          0.0071,
+          0.01343,
+          0.00874,
+          0.01446,
+          0.00497
+        ],
+        "base_feedback_abs_mean": [
+          0.04287,
+          0.04429,
+          0.05826,
+          0.05753,
+          0.01762,
+          0.18091
+        ],
+        "residual_share_of_base_feedback": [
+          0.8858,
+          0.8513,
+          0.8197,
+          0.6271,
+          2.8266,
+          0.0706
+        ],
+        "residual_base_direction_cosine": 0.0286,
+        "residual_opposite_step_fraction": 0.438,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.8908,
+            "rmse": 0.09966
+          },
+          "wind_y": {
+            "r2": 0.3093,
+            "rmse": 0.10435
+          },
+          "wind_z": {
+            "r2": 0.295,
+            "rmse": 0.18583
+          },
+          "lift_to_weight": {
+            "r2": 0.4429,
+            "rmse": 0.22283
+          },
+          "health_FL": {
+            "r2": -2703499984896.0,
+            "rmse": 0.16781
+          },
+          "health_FR": {
+            "r2": -2356656209920.0,
+            "rmse": 0.15668
+          },
+          "health_HL": {
+            "r2": -767093768192.0,
+            "rmse": 0.08939
+          },
+          "health_HR": {
+            "r2": -1726843846656.0,
+            "rmse": 0.13412
+          }
+        }
+      },
+      "Envelope+dPhi": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.1367,
+        "pos_err_std_m": 0.019,
+        "pos_err_p95_m": 0.1673,
+        "pos_err_max_m": 0.2036,
+        "pos_rmse_m": 0.1806,
+        "final_pos_err_m": 0.0547,
+        "alt_err_abs_m": 0.0822,
+        "vel_err_mps": 0.7456,
+        "return_mean": 1671.891,
+        "return_std": 48.17,
+        "power_W": 8.795,
+        "stall_pct": 16.22,
+        "mean_rate_rad_s": 1.851,
+        "wing_servo_slew_rms_deg_s": 236.8,
+        "wing_servo_sat_pct": 0.2,
+        "steps_alive_mean": 500.0,
+        "glide_mean_f_act_hz": 4.596,
+        "glide_mean_f_cmd_hz": 4.559,
+        "residual_abs_mean": [
+          0.95389,
+          16.97902,
+          0.0354,
+          0.04097,
+          0.03788,
+          0.03181,
+          0.05579,
+          0.01359
+        ],
+        "residual_abs_std": [
+          0.29348,
+          1.1312,
+          0.00324,
+          0.00433,
+          0.00777,
+          0.00256,
+          0.00304,
+          0.0015
+        ],
+        "base_feedback_abs_mean": [
+          0.08556,
+          0.08579,
+          0.06378,
+          0.06318,
+          0.03973,
+          0.04977
+        ],
+        "residual_share_of_base_feedback": [
+          0.4137,
+          0.4776,
+          0.5939,
+          0.5035,
+          1.4043,
+          0.273
+        ],
+        "residual_base_direction_cosine": -0.0208,
+        "residual_opposite_step_fraction": 0.5211,
+        "estimator": {
+          "wind_x": {
+            "r2": -0.4424,
+            "rmse": 0.07434
+          },
+          "wind_y": {
+            "r2": -0.6942,
+            "rmse": 0.05057
+          },
+          "wind_z": {
+            "r2": -1.2147,
+            "rmse": 0.08938
+          },
+          "lift_to_weight": {
+            "r2": 0.6316,
+            "rmse": 0.20169
+          },
+          "health_FL": {
+            "r2": -504531255296.0,
+            "rmse": 0.0725
+          },
+          "health_FR": {
+            "r2": -457593749504.0,
+            "rmse": 0.06904
+          },
+          "health_HL": {
+            "r2": -219671887872.0,
+            "rmse": 0.04784
+          },
+          "health_HR": {
+            "r2": -708437540864.0,
+            "rmse": 0.0859
+          }
+        }
+      },
+      "AgileTraj": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0209,
+        "pos_err_std_m": 0.0047,
+        "pos_err_p95_m": 0.0307,
+        "pos_err_max_m": 0.0412,
+        "pos_rmse_m": 0.0242,
+        "final_pos_err_m": 0.0197,
+        "alt_err_abs_m": 0.0079,
+        "vel_err_mps": 0.1031,
+        "return_mean": 2297.659,
+        "return_std": 24.36,
+        "power_W": 11.846,
+        "stall_pct": 3.59,
+        "mean_rate_rad_s": 1.899,
+        "wing_servo_slew_rms_deg_s": 214.2,
+        "wing_servo_sat_pct": 0.01,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          0.64062,
+          13.93516,
+          0.04648,
+          0.05917,
+          0.04634,
+          0.03094,
+          0.02912,
+          0.01276
+        ],
+        "residual_abs_std": [
+          0.24461,
+          1.32578,
+          0.00494,
+          0.00911,
+          0.007,
+          0.00351,
+          0.00637,
+          0.00109
+        ],
+        "base_feedback_abs_mean": [
+          0.05078,
+          0.05095,
+          0.05627,
+          0.05621,
+          0.03483,
+          0.09174
+        ],
+        "residual_share_of_base_feedback": [
+          0.9152,
+          1.1612,
+          0.8235,
+          0.5505,
+          0.8358,
+          0.1391
+        ],
+        "residual_base_direction_cosine": -0.0627,
+        "residual_opposite_step_fraction": 0.5114,
+        "estimator": {
+          "wind_x": {
+            "r2": -0.6672,
+            "rmse": 0.10972
+          },
+          "wind_y": {
+            "r2": 0.0105,
+            "rmse": 0.0566
+          },
+          "wind_z": {
+            "r2": -0.2634,
+            "rmse": 0.09515
+          },
+          "lift_to_weight": {
+            "r2": 0.7765,
+            "rmse": 0.14378
+          },
+          "health_FL": {
+            "r2": -164781260800.0,
+            "rmse": 0.04143
+          },
+          "health_FR": {
+            "r2": -198468763648.0,
+            "rmse": 0.04547
+          },
+          "health_HL": {
+            "r2": -74546880512.0,
+            "rmse": 0.02787
+          },
+          "health_HR": {
+            "r2": -205015629824.0,
+            "rmse": 0.04621
+          }
+        }
+      },
+      "Stall+Fault": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0717,
+        "pos_err_std_m": 0.0399,
+        "pos_err_p95_m": 0.1437,
+        "pos_err_max_m": 0.2372,
+        "pos_rmse_m": 0.1725,
+        "final_pos_err_m": 0.0199,
+        "alt_err_abs_m": 0.0146,
+        "vel_err_mps": 0.2395,
+        "return_mean": 2226.207,
+        "return_std": 80.953,
+        "power_W": 11.877,
+        "stall_pct": 0.29,
+        "mean_rate_rad_s": 1.574,
+        "wing_servo_slew_rms_deg_s": 195.0,
+        "wing_servo_sat_pct": 0.07,
+        "steps_alive_mean": 500.0,
+        "rate_norm_pre_fault": 1.703,
+        "rate_norm_post_fault": 1.299,
+        "residual_abs_mean": [
+          1.0249,
+          14.82242,
+          0.03973,
+          0.03622,
+          0.04554,
+          0.04136,
+          0.05589,
+          0.01407
+        ],
+        "residual_abs_std": [
+          0.38436,
+          2.48888,
+          0.0137,
+          0.0095,
+          0.02073,
+          0.01903,
+          0.0166,
+          0.00595
+        ],
+        "base_feedback_abs_mean": [
+          0.04998,
+          0.0502,
+          0.06203,
+          0.06186,
+          0.02155,
+          0.14665
+        ],
+        "residual_share_of_base_feedback": [
+          0.7947,
+          0.7214,
+          0.7343,
+          0.6686,
+          2.5939,
+          0.096
+        ],
+        "residual_base_direction_cosine": -0.0005,
+        "residual_opposite_step_fraction": 0.4165,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.4176,
+            "rmse": 0.081
+          },
+          "wind_y": {
+            "r2": 0.0529,
+            "rmse": 0.07153
+          },
+          "wind_z": {
+            "r2": 0.1388,
+            "rmse": 0.10083
+          },
+          "lift_to_weight": {
+            "r2": 0.6215,
+            "rmse": 0.20374
+          },
+          "health_FL": {
+            "r2": -0.1317,
+            "rmse": 0.25503
+          },
+          "health_FR": {
+            "r2": -0.1345,
+            "rmse": 0.23731
+          },
+          "health_HL": {
+            "r2": 0.3778,
+            "rmse": 0.1895
+          },
+          "health_HR": {
+            "r2": 0.3506,
+            "rmse": 0.19913
+          }
+        }
+      }
+    },
+    "0.75": {
+      "Hover+Gust": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.02,
+        "pos_err_std_m": 0.0132,
+        "pos_err_p95_m": 0.04,
+        "pos_err_max_m": 0.1152,
+        "pos_rmse_m": 0.0286,
+        "final_pos_err_m": 0.0152,
+        "alt_err_abs_m": 0.0085,
+        "vel_err_mps": 0.1143,
+        "return_mean": 2357.924,
+        "return_std": 56.809,
+        "power_W": 11.248,
+        "stall_pct": 0.17,
+        "mean_rate_rad_s": 1.384,
+        "wing_servo_slew_rms_deg_s": 249.6,
+        "wing_servo_sat_pct": 0.01,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          1.23111,
+          20.27226,
+          0.04548,
+          0.04873,
+          0.05792,
+          0.04676,
+          0.06458,
+          0.01526
+        ],
+        "residual_abs_std": [
+          0.35397,
+          2.74947,
+          0.01051,
+          0.00787,
+          0.01532,
+          0.01083,
+          0.01828,
+          0.00384
+        ],
+        "base_feedback_abs_mean": [
+          0.04093,
+          0.04238,
+          0.05597,
+          0.05529,
+          0.01672,
+          0.17227
+        ],
+        "residual_share_of_base_feedback": [
+          1.1111,
+          1.1499,
+          1.0348,
+          0.8457,
+          3.8618,
+          0.0886
+        ],
+        "residual_base_direction_cosine": -0.0112,
+        "residual_opposite_step_fraction": 0.4672,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.9038,
+            "rmse": 0.09358
+          },
+          "wind_y": {
+            "r2": 0.2785,
+            "rmse": 0.10664
+          },
+          "wind_z": {
+            "r2": 0.2815,
+            "rmse": 0.1876
+          },
+          "lift_to_weight": {
+            "r2": 0.4589,
+            "rmse": 0.2196
+          },
+          "health_FL": {
+            "r2": -3118218870784.0,
+            "rmse": 0.18023
+          },
+          "health_FR": {
+            "r2": -2873343868928.0,
+            "rmse": 0.173
+          },
+          "health_HL": {
+            "r2": -733624991744.0,
+            "rmse": 0.08742
+          },
+          "health_HR": {
+            "r2": -1613000081408.0,
+            "rmse": 0.12962
+          }
+        }
+      },
+      "Envelope+dPhi": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.1264,
+        "pos_err_std_m": 0.0159,
+        "pos_err_p95_m": 0.1542,
+        "pos_err_max_m": 0.1664,
+        "pos_rmse_m": 0.166,
+        "final_pos_err_m": 0.0448,
+        "alt_err_abs_m": 0.0698,
+        "vel_err_mps": 0.6743,
+        "return_mean": 1733.865,
+        "return_std": 37.852,
+        "power_W": 8.505,
+        "stall_pct": 15.75,
+        "mean_rate_rad_s": 1.845,
+        "wing_servo_slew_rms_deg_s": 257.9,
+        "wing_servo_sat_pct": 0.12,
+        "steps_alive_mean": 500.0,
+        "glide_mean_f_act_hz": 4.333,
+        "glide_mean_f_cmd_hz": 4.281,
+        "residual_abs_mean": [
+          1.26502,
+          24.75413,
+          0.04312,
+          0.05863,
+          0.05431,
+          0.04628,
+          0.078,
+          0.02115
+        ],
+        "residual_abs_std": [
+          0.32156,
+          1.22065,
+          0.00396,
+          0.00868,
+          0.00993,
+          0.00461,
+          0.00382,
+          0.00272
+        ],
+        "base_feedback_abs_mean": [
+          0.08389,
+          0.08428,
+          0.06022,
+          0.05937,
+          0.03971,
+          0.05427
+        ],
+        "residual_share_of_base_feedback": [
+          0.514,
+          0.6956,
+          0.9019,
+          0.7796,
+          1.9642,
+          0.3898
+        ],
+        "residual_base_direction_cosine": -0.0378,
+        "residual_opposite_step_fraction": 0.5056,
+        "estimator": {
+          "wind_x": {
+            "r2": -0.3202,
+            "rmse": 0.07115
+          },
+          "wind_y": {
+            "r2": -0.5971,
+            "rmse": 0.04911
+          },
+          "wind_z": {
+            "r2": -0.9122,
+            "rmse": 0.08303
+          },
+          "lift_to_weight": {
+            "r2": 0.6379,
+            "rmse": 0.19997
+          },
+          "health_FL": {
+            "r2": -465703141376.0,
+            "rmse": 0.06965
+          },
+          "health_FR": {
+            "r2": -450656272384.0,
+            "rmse": 0.06852
+          },
+          "health_HL": {
+            "r2": -218312507392.0,
+            "rmse": 0.04769
+          },
+          "health_HR": {
+            "r2": -715437506560.0,
+            "rmse": 0.08633
+          }
+        }
+      },
+      "AgileTraj": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.016,
+        "pos_err_std_m": 0.0022,
+        "pos_err_p95_m": 0.0207,
+        "pos_err_max_m": 0.0248,
+        "pos_rmse_m": 0.0182,
+        "final_pos_err_m": 0.0151,
+        "alt_err_abs_m": 0.0063,
+        "vel_err_mps": 0.0959,
+        "return_mean": 2327.832,
+        "return_std": 18.46,
+        "power_W": 11.586,
+        "stall_pct": 3.5,
+        "mean_rate_rad_s": 1.887,
+        "wing_servo_slew_rms_deg_s": 262.0,
+        "wing_servo_sat_pct": 0.01,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          0.79632,
+          20.08209,
+          0.07006,
+          0.08514,
+          0.05999,
+          0.04069,
+          0.03851,
+          0.01683
+        ],
+        "residual_abs_std": [
+          0.24112,
+          1.15037,
+          0.00842,
+          0.0137,
+          0.00663,
+          0.00366,
+          0.00764,
+          0.0015
+        ],
+        "base_feedback_abs_mean": [
+          0.0494,
+          0.05041,
+          0.0557,
+          0.05511,
+          0.03387,
+          0.1084
+        ],
+        "residual_share_of_base_feedback": [
+          1.4182,
+          1.689,
+          1.077,
+          0.7385,
+          1.1371,
+          0.1553
+        ],
+        "residual_base_direction_cosine": -0.0884,
+        "residual_opposite_step_fraction": 0.5281,
+        "estimator": {
+          "wind_x": {
+            "r2": -0.4968,
+            "rmse": 0.10401
+          },
+          "wind_y": {
+            "r2": 0.0516,
+            "rmse": 0.05543
+          },
+          "wind_z": {
+            "r2": -0.1783,
+            "rmse": 0.09187
+          },
+          "lift_to_weight": {
+            "r2": 0.7805,
+            "rmse": 0.14247
+          },
+          "health_FL": {
+            "r2": -127765626880.0,
+            "rmse": 0.03648
+          },
+          "health_FR": {
+            "r2": -159093751808.0,
+            "rmse": 0.04071
+          },
+          "health_HL": {
+            "r2": -50812502016.0,
+            "rmse": 0.02301
+          },
+          "health_HR": {
+            "r2": -161546878976.0,
+            "rmse": 0.04102
+          }
+        }
+      },
+      "Stall+Fault": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0507,
+        "pos_err_std_m": 0.0253,
+        "pos_err_p95_m": 0.0972,
+        "pos_err_max_m": 0.14,
+        "pos_rmse_m": 0.1354,
+        "final_pos_err_m": 0.0122,
+        "alt_err_abs_m": 0.0085,
+        "vel_err_mps": 0.2134,
+        "return_mean": 2278.029,
+        "return_std": 56.675,
+        "power_W": 11.877,
+        "stall_pct": 0.27,
+        "mean_rate_rad_s": 1.573,
+        "wing_servo_slew_rms_deg_s": 228.8,
+        "wing_servo_sat_pct": 0.08,
+        "steps_alive_mean": 500.0,
+        "rate_norm_pre_fault": 1.779,
+        "rate_norm_post_fault": 1.273,
+        "residual_abs_mean": [
+          1.17809,
+          20.34892,
+          0.04685,
+          0.04691,
+          0.05524,
+          0.04845,
+          0.07046,
+          0.01712
+        ],
+        "residual_abs_std": [
+          0.43602,
+          1.90582,
+          0.01365,
+          0.01019,
+          0.02064,
+          0.01868,
+          0.02183,
+          0.00515
+        ],
+        "base_feedback_abs_mean": [
+          0.04754,
+          0.04786,
+          0.05841,
+          0.05807,
+          0.02018,
+          0.14948
+        ],
+        "residual_share_of_base_feedback": [
+          0.9854,
+          0.9801,
+          0.9457,
+          0.8344,
+          3.4915,
+          0.1145
+        ],
+        "residual_base_direction_cosine": -0.052,
+        "residual_opposite_step_fraction": 0.4396,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.5633,
+            "rmse": 0.07012
+          },
+          "wind_y": {
+            "r2": 0.0993,
+            "rmse": 0.06971
+          },
+          "wind_z": {
+            "r2": 0.1854,
+            "rmse": 0.09809
+          },
+          "lift_to_weight": {
+            "r2": 0.6442,
+            "rmse": 0.19752
+          },
+          "health_FL": {
+            "r2": -0.1379,
+            "rmse": 0.25573
+          },
+          "health_FR": {
+            "r2": -0.1737,
+            "rmse": 0.24138
+          },
+          "health_HL": {
+            "r2": 0.4406,
+            "rmse": 0.17968
+          },
+          "health_HR": {
+            "r2": 0.3931,
+            "rmse": 0.19251
+          }
+        }
+      }
+    },
+    "1.00": {
+      "Hover+Gust": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0157,
+        "pos_err_std_m": 0.0082,
+        "pos_err_p95_m": 0.0296,
+        "pos_err_max_m": 0.0791,
+        "pos_rmse_m": 0.0212,
+        "final_pos_err_m": 0.0129,
+        "alt_err_abs_m": 0.0064,
+        "vel_err_mps": 0.1062,
+        "return_mean": 2377.784,
+        "return_std": 41.755,
+        "power_W": 11.131,
+        "stall_pct": 0.16,
+        "mean_rate_rad_s": 1.387,
+        "wing_servo_slew_rms_deg_s": 286.7,
+        "wing_servo_sat_pct": 0.02,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          1.34079,
+          26.22865,
+          0.04877,
+          0.05875,
+          0.06661,
+          0.05656,
+          0.07186,
+          0.02093
+        ],
+        "residual_abs_std": [
+          0.35408,
+          2.67879,
+          0.00993,
+          0.00848,
+          0.0146,
+          0.01112,
+          0.02035,
+          0.00398
+        ],
+        "base_feedback_abs_mean": [
+          0.03962,
+          0.04106,
+          0.05314,
+          0.0524,
+          0.01588,
+          0.17506
+        ],
+        "residual_share_of_base_feedback": [
+          1.2308,
+          1.431,
+          1.2534,
+          1.0793,
+          4.5242,
+          0.1196
+        ],
+        "residual_base_direction_cosine": -0.018,
+        "residual_opposite_step_fraction": 0.4766,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.889,
+            "rmse": 0.1005
+          },
+          "wind_y": {
+            "r2": 0.2528,
+            "rmse": 0.10852
+          },
+          "wind_z": {
+            "r2": 0.2594,
+            "rmse": 0.19047
+          },
+          "lift_to_weight": {
+            "r2": 0.4606,
+            "rmse": 0.21925
+          },
+          "health_FL": {
+            "r2": -3398406242304.0,
+            "rmse": 0.18815
+          },
+          "health_FR": {
+            "r2": -3136859406336.0,
+            "rmse": 0.18076
+          },
+          "health_HL": {
+            "r2": -971484430336.0,
+            "rmse": 0.1006
+          },
+          "health_HR": {
+            "r2": -1358265712640.0,
+            "rmse": 0.11895
+          }
+        }
+      },
+      "Envelope+dPhi": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.1224,
+        "pos_err_std_m": 0.0141,
+        "pos_err_p95_m": 0.1482,
+        "pos_err_max_m": 0.1557,
+        "pos_rmse_m": 0.159,
+        "final_pos_err_m": 0.0426,
+        "alt_err_abs_m": 0.0643,
+        "vel_err_mps": 0.637,
+        "return_mean": 1765.253,
+        "return_std": 41.609,
+        "power_W": 8.358,
+        "stall_pct": 14.88,
+        "mean_rate_rad_s": 1.926,
+        "wing_servo_slew_rms_deg_s": 292.8,
+        "wing_servo_sat_pct": 0.15,
+        "steps_alive_mean": 500.0,
+        "glide_mean_f_act_hz": 4.106,
+        "glide_mean_f_cmd_hz": 4.044,
+        "residual_abs_mean": [
+          1.58924,
+          32.46984,
+          0.05969,
+          0.08114,
+          0.07029,
+          0.06183,
+          0.09493,
+          0.03
+        ],
+        "residual_abs_std": [
+          0.33698,
+          1.21119,
+          0.00906,
+          0.0143,
+          0.01066,
+          0.0071,
+          0.00484,
+          0.00454
+        ],
+        "base_feedback_abs_mean": [
+          0.08323,
+          0.08416,
+          0.059,
+          0.05827,
+          0.04045,
+          0.06233
+        ],
+        "residual_share_of_base_feedback": [
+          0.7171,
+          0.9642,
+          1.1913,
+          1.0611,
+          2.3471,
+          0.4813
+        ],
+        "residual_base_direction_cosine": -0.0163,
+        "residual_opposite_step_fraction": 0.478,
+        "estimator": {
+          "wind_x": {
+            "r2": -0.3444,
+            "rmse": 0.07188
+          },
+          "wind_y": {
+            "r2": -0.5487,
+            "rmse": 0.04835
+          },
+          "wind_z": {
+            "r2": -0.7159,
+            "rmse": 0.07877
+          },
+          "lift_to_weight": {
+            "r2": 0.6242,
+            "rmse": 0.20372
+          },
+          "health_FL": {
+            "r2": -425546874880.0,
+            "rmse": 0.06658
+          },
+          "health_FR": {
+            "r2": -415796887552.0,
+            "rmse": 0.06581
+          },
+          "health_HL": {
+            "r2": -248843763712.0,
+            "rmse": 0.05091
+          },
+          "health_HR": {
+            "r2": -716812517376.0,
+            "rmse": 0.08641
+          }
+        }
+      },
+      "AgileTraj": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.014,
+        "pos_err_std_m": 0.0015,
+        "pos_err_p95_m": 0.0167,
+        "pos_err_max_m": 0.0191,
+        "pos_rmse_m": 0.0158,
+        "final_pos_err_m": 0.0133,
+        "alt_err_abs_m": 0.0062,
+        "vel_err_mps": 0.093,
+        "return_mean": 2341.643,
+        "return_std": 16.835,
+        "power_W": 11.354,
+        "stall_pct": 3.44,
+        "mean_rate_rad_s": 1.879,
+        "wing_servo_slew_rms_deg_s": 319.6,
+        "wing_servo_sat_pct": 0.01,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          0.91677,
+          26.48937,
+          0.09616,
+          0.1067,
+          0.07651,
+          0.0504,
+          0.0476,
+          0.02177
+        ],
+        "residual_abs_std": [
+          0.22535,
+          1.07664,
+          0.01082,
+          0.01715,
+          0.0057,
+          0.00365,
+          0.00855,
+          0.00214
+        ],
+        "base_feedback_abs_mean": [
+          0.05066,
+          0.05267,
+          0.05793,
+          0.05675,
+          0.03471,
+          0.12065
+        ],
+        "residual_share_of_base_feedback": [
+          1.8983,
+          2.0257,
+          1.3206,
+          0.8881,
+          1.3715,
+          0.1804
+        ],
+        "residual_base_direction_cosine": -0.1114,
+        "residual_opposite_step_fraction": 0.5428,
+        "estimator": {
+          "wind_x": {
+            "r2": -0.4353,
+            "rmse": 0.10189
+          },
+          "wind_y": {
+            "r2": 0.0677,
+            "rmse": 0.05497
+          },
+          "wind_z": {
+            "r2": -0.1432,
+            "rmse": 0.09047
+          },
+          "lift_to_weight": {
+            "r2": 0.7713,
+            "rmse": 0.14543
+          },
+          "health_FL": {
+            "r2": -108187500544.0,
+            "rmse": 0.03357
+          },
+          "health_FR": {
+            "r2": -126296875008.0,
+            "rmse": 0.03627
+          },
+          "health_HL": {
+            "r2": -56234377216.0,
+            "rmse": 0.0242
+          },
+          "health_HR": {
+            "r2": -136828125184.0,
+            "rmse": 0.03775
+          }
+        }
+      },
+      "Stall+Fault": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0429,
+        "pos_err_std_m": 0.0206,
+        "pos_err_p95_m": 0.0818,
+        "pos_err_max_m": 0.1026,
+        "pos_rmse_m": 0.1171,
+        "final_pos_err_m": 0.011,
+        "alt_err_abs_m": 0.0071,
+        "vel_err_mps": 0.2006,
+        "return_mean": 2297.848,
+        "return_std": 51.213,
+        "power_W": 11.826,
+        "stall_pct": 0.26,
+        "mean_rate_rad_s": 1.588,
+        "wing_servo_slew_rms_deg_s": 265.9,
+        "wing_servo_sat_pct": 0.12,
+        "steps_alive_mean": 500.0,
+        "rate_norm_pre_fault": 1.861,
+        "rate_norm_post_fault": 1.261,
+        "residual_abs_mean": [
+          1.27401,
+          26.79845,
+          0.05032,
+          0.0566,
+          0.06708,
+          0.05786,
+          0.07805,
+          0.02203
+        ],
+        "residual_abs_std": [
+          0.43536,
+          1.71808,
+          0.01184,
+          0.01032,
+          0.01864,
+          0.0173,
+          0.02551,
+          0.00409
+        ],
+        "base_feedback_abs_mean": [
+          0.04853,
+          0.04899,
+          0.05794,
+          0.05746,
+          0.02022,
+          0.15788
+        ],
+        "residual_share_of_base_feedback": [
+          1.0369,
+          1.1552,
+          1.1576,
+          1.007,
+          3.8597,
+          0.1395
+        ],
+        "residual_base_direction_cosine": -0.101,
+        "residual_opposite_step_fraction": 0.459,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.5731,
+            "rmse": 0.06932
+          },
+          "wind_y": {
+            "r2": 0.1145,
+            "rmse": 0.06911
+          },
+          "wind_z": {
+            "r2": 0.1823,
+            "rmse": 0.09826
+          },
+          "lift_to_weight": {
+            "r2": 0.6396,
+            "rmse": 0.1988
+          },
+          "health_FL": {
+            "r2": -0.1274,
+            "rmse": 0.25456
+          },
+          "health_FR": {
+            "r2": -0.2058,
+            "rmse": 0.24465
+          },
+          "health_HL": {
+            "r2": 0.4295,
+            "rmse": 0.18146
+          },
+          "health_HR": {
+            "r2": 0.436,
+            "rmse": 0.18558
+          }
+        }
+      }
+    }
+  },
+  "training_sufficiency": {
+    "upd_90": {
+      "Hover+Gust": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.034,
+        "pos_err_std_m": 0.0194,
+        "pos_err_p95_m": 0.0725,
+        "pos_err_max_m": 0.1403,
+        "pos_rmse_m": 0.0457,
+        "final_pos_err_m": 0.0275,
+        "alt_err_abs_m": 0.0136,
+        "vel_err_mps": 0.136,
+        "return_mean": 2305.017,
+        "return_std": 68.297,
+        "power_W": 11.543,
+        "stall_pct": 0.19,
+        "mean_rate_rad_s": 1.462,
+        "wing_servo_slew_rms_deg_s": 268.4,
+        "wing_servo_sat_pct": 0.02,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          1.20567,
+          19.85459,
+          0.04486,
+          0.05099,
+          0.0579,
+          0.05669,
+          0.02375,
+          0.02191
+        ],
+        "residual_abs_std": [
+          0.31694,
+          2.78425,
+          0.00884,
+          0.00835,
+          0.014,
+          0.01103,
+          0.00642,
+          0.00667
+        ],
+        "base_feedback_abs_mean": [
+          0.04759,
+          0.0468,
+          0.0621,
+          0.06303,
+          0.0188,
+          0.20824
+        ],
+        "residual_share_of_base_feedback": [
+          0.9427,
+          1.0896,
+          0.9325,
+          0.8994,
+          1.2631,
+          0.1052
+        ],
+        "residual_base_direction_cosine": 0.0227,
+        "residual_opposite_step_fraction": 0.4856,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.8718,
+            "rmse": 0.10802
+          },
+          "wind_y": {
+            "r2": 0.2653,
+            "rmse": 0.10761
+          },
+          "wind_z": {
+            "r2": 0.2305,
+            "rmse": 0.19415
+          },
+          "lift_to_weight": {
+            "r2": 0.3901,
+            "rmse": 0.23313
+          },
+          "health_FL": {
+            "r2": -3152625008640.0,
+            "rmse": 0.18122
+          },
+          "health_FR": {
+            "r2": -3778187624448.0,
+            "rmse": 0.19838
+          },
+          "health_HL": {
+            "r2": -1629796958208.0,
+            "rmse": 0.1303
+          },
+          "health_HR": {
+            "r2": -1591078158336.0,
+            "rmse": 0.12874
+          }
+        }
+      },
+      "Envelope+dPhi": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.1309,
+        "pos_err_std_m": 0.0179,
+        "pos_err_p95_m": 0.158,
+        "pos_err_max_m": 0.1792,
+        "pos_rmse_m": 0.1733,
+        "final_pos_err_m": 0.0528,
+        "alt_err_abs_m": 0.0727,
+        "vel_err_mps": 0.793,
+        "return_mean": 1656.577,
+        "return_std": 45.271,
+        "power_W": 8.743,
+        "stall_pct": 18.07,
+        "mean_rate_rad_s": 1.995,
+        "wing_servo_slew_rms_deg_s": 257.8,
+        "wing_servo_sat_pct": 0.21,
+        "steps_alive_mean": 500.0,
+        "glide_mean_f_act_hz": 4.979,
+        "glide_mean_f_cmd_hz": 4.941,
+        "residual_abs_mean": [
+          1.1829,
+          24.77941,
+          0.04785,
+          0.05699,
+          0.05138,
+          0.04581,
+          0.06591,
+          0.01744
+        ],
+        "residual_abs_std": [
+          0.25592,
+          2.81064,
+          0.00426,
+          0.00481,
+          0.00596,
+          0.00397,
+          0.00482,
+          0.00169
+        ],
+        "base_feedback_abs_mean": [
+          0.08524,
+          0.0867,
+          0.06714,
+          0.06483,
+          0.04273,
+          0.07055
+        ],
+        "residual_share_of_base_feedback": [
+          0.5613,
+          0.6573,
+          0.7652,
+          0.7065,
+          1.5426,
+          0.2472
+        ],
+        "residual_base_direction_cosine": -0.1288,
+        "residual_opposite_step_fraction": 0.5635,
+        "estimator": {
+          "wind_x": {
+            "r2": -0.0699,
+            "rmse": 0.06399
+          },
+          "wind_y": {
+            "r2": -0.5643,
+            "rmse": 0.04857
+          },
+          "wind_z": {
+            "r2": -0.4766,
+            "rmse": 0.07292
+          },
+          "lift_to_weight": {
+            "r2": 0.576,
+            "rmse": 0.21638
+          },
+          "health_FL": {
+            "r2": -278609395712.0,
+            "rmse": 0.05387
+          },
+          "health_FR": {
+            "r2": -591156281344.0,
+            "rmse": 0.07847
+          },
+          "health_HL": {
+            "r2": -163234381824.0,
+            "rmse": 0.04124
+          },
+          "health_HR": {
+            "r2": -308281245696.0,
+            "rmse": 0.05667
+          }
+        }
+      },
+      "AgileTraj": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0302,
+        "pos_err_std_m": 0.0062,
+        "pos_err_p95_m": 0.0407,
+        "pos_err_max_m": 0.0618,
+        "pos_rmse_m": 0.033,
+        "final_pos_err_m": 0.0297,
+        "alt_err_abs_m": 0.0172,
+        "vel_err_mps": 0.1128,
+        "return_mean": 2263.86,
+        "return_std": 25.112,
+        "power_W": 12.054,
+        "stall_pct": 3.45,
+        "mean_rate_rad_s": 1.937,
+        "wing_servo_slew_rms_deg_s": 262.3,
+        "wing_servo_sat_pct": 0.05,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          0.73714,
+          21.42891,
+          0.05006,
+          0.04993,
+          0.05108,
+          0.04238,
+          0.04712,
+          0.01481
+        ],
+        "residual_abs_std": [
+          0.26853,
+          1.66946,
+          0.00639,
+          0.00497,
+          0.00654,
+          0.00394,
+          0.00635,
+          0.00136
+        ],
+        "base_feedback_abs_mean": [
+          0.06066,
+          0.06018,
+          0.06261,
+          0.06282,
+          0.04004,
+          0.11199
+        ],
+        "residual_share_of_base_feedback": [
+          0.8253,
+          0.8298,
+          0.8159,
+          0.6746,
+          1.1768,
+          0.1322
+        ],
+        "residual_base_direction_cosine": -0.0255,
+        "residual_opposite_step_fraction": 0.4803,
+        "estimator": {
+          "wind_x": {
+            "r2": -0.4436,
+            "rmse": 0.1021
+          },
+          "wind_y": {
+            "r2": 0.0965,
+            "rmse": 0.0541
+          },
+          "wind_z": {
+            "r2": -0.1753,
+            "rmse": 0.09182
+          },
+          "lift_to_weight": {
+            "r2": 0.7447,
+            "rmse": 0.15365
+          },
+          "health_FL": {
+            "r2": -78109376512.0,
+            "rmse": 0.02852
+          },
+          "health_FR": {
+            "r2": -151734386688.0,
+            "rmse": 0.03976
+          },
+          "health_HL": {
+            "r2": -163531259904.0,
+            "rmse": 0.04127
+          },
+          "health_HR": {
+            "r2": -135265632256.0,
+            "rmse": 0.03754
+          }
+        }
+      },
+      "Stall+Fault": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0752,
+        "pos_err_std_m": 0.0365,
+        "pos_err_p95_m": 0.1463,
+        "pos_err_max_m": 0.1977,
+        "pos_rmse_m": 0.1577,
+        "final_pos_err_m": 0.0313,
+        "alt_err_abs_m": 0.0173,
+        "vel_err_mps": 0.2341,
+        "return_mean": 2208.144,
+        "return_std": 80.254,
+        "power_W": 12.14,
+        "stall_pct": 0.27,
+        "mean_rate_rad_s": 1.663,
+        "wing_servo_slew_rms_deg_s": 265.0,
+        "wing_servo_sat_pct": 0.16,
+        "steps_alive_mean": 500.0,
+        "rate_norm_pre_fault": 1.792,
+        "rate_norm_post_fault": 1.391,
+        "residual_abs_mean": [
+          1.12937,
+          19.80936,
+          0.05117,
+          0.05424,
+          0.05296,
+          0.05816,
+          0.02429,
+          0.02086
+        ],
+        "residual_abs_std": [
+          0.36114,
+          1.99799,
+          0.0125,
+          0.0144,
+          0.01463,
+          0.02197,
+          0.01232,
+          0.00672
+        ],
+        "base_feedback_abs_mean": [
+          0.05308,
+          0.05274,
+          0.06582,
+          0.0664,
+          0.02272,
+          0.18366
+        ],
+        "residual_share_of_base_feedback": [
+          0.964,
+          1.0285,
+          0.8046,
+          0.8759,
+          1.0689,
+          0.1136
+        ],
+        "residual_base_direction_cosine": -0.0393,
+        "residual_opposite_step_fraction": 0.439,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.4782,
+            "rmse": 0.07664
+          },
+          "wind_y": {
+            "r2": 0.0809,
+            "rmse": 0.07045
+          },
+          "wind_z": {
+            "r2": -0.0192,
+            "rmse": 0.10971
+          },
+          "lift_to_weight": {
+            "r2": 0.6371,
+            "rmse": 0.1995
+          },
+          "health_FL": {
+            "r2": -0.1101,
+            "rmse": 0.2526
+          },
+          "health_FR": {
+            "r2": -0.166,
+            "rmse": 0.24058
+          },
+          "health_HL": {
+            "r2": 0.3312,
+            "rmse": 0.19647
+          },
+          "health_HR": {
+            "r2": 0.408,
+            "rmse": 0.19012
+          }
+        }
+      }
+    },
+    "upd_150": {
+      "Hover+Gust": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0241,
+        "pos_err_std_m": 0.0117,
+        "pos_err_p95_m": 0.0436,
+        "pos_err_max_m": 0.1027,
+        "pos_rmse_m": 0.0319,
+        "final_pos_err_m": 0.0197,
+        "alt_err_abs_m": 0.0107,
+        "vel_err_mps": 0.1229,
+        "return_mean": 2341.634,
+        "return_std": 50.209,
+        "power_W": 11.316,
+        "stall_pct": 0.17,
+        "mean_rate_rad_s": 1.436,
+        "wing_servo_slew_rms_deg_s": 277.4,
+        "wing_servo_sat_pct": 0.03,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          1.26426,
+          23.6272,
+          0.05073,
+          0.05515,
+          0.06792,
+          0.05494,
+          0.04141,
+          0.02185
+        ],
+        "residual_abs_std": [
+          0.35542,
+          2.6385,
+          0.00937,
+          0.00783,
+          0.01978,
+          0.01053,
+          0.01327,
+          0.00414
+        ],
+        "base_feedback_abs_mean": [
+          0.04342,
+          0.04327,
+          0.05855,
+          0.05869,
+          0.01741,
+          0.18925
+        ],
+        "residual_share_of_base_feedback": [
+          1.1684,
+          1.2747,
+          1.1599,
+          0.9361,
+          2.3788,
+          0.1154
+        ],
+        "residual_base_direction_cosine": -0.0293,
+        "residual_opposite_step_fraction": 0.5132,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.863,
+            "rmse": 0.11165
+          },
+          "wind_y": {
+            "r2": 0.2106,
+            "rmse": 0.11155
+          },
+          "wind_z": {
+            "r2": 0.2125,
+            "rmse": 0.1964
+          },
+          "lift_to_weight": {
+            "r2": 0.3981,
+            "rmse": 0.23161
+          },
+          "health_FL": {
+            "r2": -277890629632.0,
+            "rmse": 0.0538
+          },
+          "health_FR": {
+            "r2": -246625009664.0,
+            "rmse": 0.05069
+          },
+          "health_HL": {
+            "r2": -196937498624.0,
+            "rmse": 0.04529
+          },
+          "health_HR": {
+            "r2": -202515628032.0,
+            "rmse": 0.04593
+          }
+        }
+      },
+      "Envelope+dPhi": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.1233,
+        "pos_err_std_m": 0.0179,
+        "pos_err_p95_m": 0.1531,
+        "pos_err_max_m": 0.1621,
+        "pos_rmse_m": 0.1588,
+        "final_pos_err_m": 0.0481,
+        "alt_err_abs_m": 0.0644,
+        "vel_err_mps": 0.725,
+        "return_mean": 1712.701,
+        "return_std": 42.577,
+        "power_W": 8.485,
+        "stall_pct": 17.4,
+        "mean_rate_rad_s": 1.928,
+        "wing_servo_slew_rms_deg_s": 288.5,
+        "wing_servo_sat_pct": 0.15,
+        "steps_alive_mean": 500.0,
+        "glide_mean_f_act_hz": 4.576,
+        "glide_mean_f_cmd_hz": 4.526,
+        "residual_abs_mean": [
+          1.43196,
+          27.93296,
+          0.0582,
+          0.06031,
+          0.06019,
+          0.0588,
+          0.09193,
+          0.01866
+        ],
+        "residual_abs_std": [
+          0.31614,
+          2.20831,
+          0.00475,
+          0.00465,
+          0.00744,
+          0.00562,
+          0.00456,
+          0.00143
+        ],
+        "base_feedback_abs_mean": [
+          0.08594,
+          0.08703,
+          0.06455,
+          0.06339,
+          0.0432,
+          0.06801
+        ],
+        "residual_share_of_base_feedback": [
+          0.6773,
+          0.6929,
+          0.9325,
+          0.9276,
+          2.128,
+          0.2744
+        ],
+        "residual_base_direction_cosine": -0.178,
+        "residual_opposite_step_fraction": 0.5736,
+        "estimator": {
+          "wind_x": {
+            "r2": -0.0338,
+            "rmse": 0.06288
+          },
+          "wind_y": {
+            "r2": -0.2349,
+            "rmse": 0.04316
+          },
+          "wind_z": {
+            "r2": -0.2897,
+            "rmse": 0.0682
+          },
+          "lift_to_weight": {
+            "r2": 0.6074,
+            "rmse": 0.20821
+          },
+          "health_FL": {
+            "r2": -105109381120.0,
+            "rmse": 0.03309
+          },
+          "health_FR": {
+            "r2": -165812502528.0,
+            "rmse": 0.04156
+          },
+          "health_HL": {
+            "r2": -141718749184.0,
+            "rmse": 0.03842
+          },
+          "health_HR": {
+            "r2": -181375008768.0,
+            "rmse": 0.04347
+          }
+        }
+      },
+      "AgileTraj": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0183,
+        "pos_err_std_m": 0.0026,
+        "pos_err_p95_m": 0.0237,
+        "pos_err_max_m": 0.0325,
+        "pos_rmse_m": 0.0207,
+        "final_pos_err_m": 0.0175,
+        "alt_err_abs_m": 0.0076,
+        "vel_err_mps": 0.1023,
+        "return_mean": 2313.51,
+        "return_std": 18.132,
+        "power_W": 11.566,
+        "stall_pct": 3.48,
+        "mean_rate_rad_s": 1.901,
+        "wing_servo_slew_rms_deg_s": 292.5,
+        "wing_servo_sat_pct": 0.02,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          0.82225,
+          23.76556,
+          0.08231,
+          0.07453,
+          0.06744,
+          0.04767,
+          0.05433,
+          0.02093
+        ],
+        "residual_abs_std": [
+          0.23706,
+          1.53415,
+          0.00886,
+          0.00708,
+          0.0072,
+          0.005,
+          0.00639,
+          0.00304
+        ],
+        "base_feedback_abs_mean": [
+          0.05386,
+          0.05414,
+          0.05892,
+          0.05888,
+          0.03631,
+          0.1254
+        ],
+        "residual_share_of_base_feedback": [
+          1.5284,
+          1.3767,
+          1.1446,
+          0.8095,
+          1.4963,
+          0.1669
+        ],
+        "residual_base_direction_cosine": -0.0736,
+        "residual_opposite_step_fraction": 0.5116,
+        "estimator": {
+          "wind_x": {
+            "r2": -0.3181,
+            "rmse": 0.09759
+          },
+          "wind_y": {
+            "r2": 0.0658,
+            "rmse": 0.05501
+          },
+          "wind_z": {
+            "r2": -0.0947,
+            "rmse": 0.08857
+          },
+          "lift_to_weight": {
+            "r2": 0.7777,
+            "rmse": 0.1434
+          },
+          "health_FL": {
+            "r2": -18312501248.0,
+            "rmse": 0.01381
+          },
+          "health_FR": {
+            "r2": -20640624640.0,
+            "rmse": 0.01466
+          },
+          "health_HL": {
+            "r2": -51203125248.0,
+            "rmse": 0.02309
+          },
+          "health_HR": {
+            "r2": -76437504000.0,
+            "rmse": 0.02822
+          }
+        }
+      },
+      "Stall+Fault": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0556,
+        "pos_err_std_m": 0.0257,
+        "pos_err_p95_m": 0.1006,
+        "pos_err_max_m": 0.1406,
+        "pos_rmse_m": 0.1319,
+        "final_pos_err_m": 0.0186,
+        "alt_err_abs_m": 0.0127,
+        "vel_err_mps": 0.2143,
+        "return_mean": 2258.48,
+        "return_std": 59.049,
+        "power_W": 11.959,
+        "stall_pct": 0.26,
+        "mean_rate_rad_s": 1.618,
+        "wing_servo_slew_rms_deg_s": 271.9,
+        "wing_servo_sat_pct": 0.14,
+        "steps_alive_mean": 500.0,
+        "rate_norm_pre_fault": 1.827,
+        "rate_norm_post_fault": 1.325,
+        "residual_abs_mean": [
+          1.20909,
+          24.23056,
+          0.05789,
+          0.05587,
+          0.06255,
+          0.05891,
+          0.04768,
+          0.02153
+        ],
+        "residual_abs_std": [
+          0.41898,
+          1.85335,
+          0.01441,
+          0.01251,
+          0.0208,
+          0.01874,
+          0.01963,
+          0.00442
+        ],
+        "base_feedback_abs_mean": [
+          0.05007,
+          0.05034,
+          0.06289,
+          0.06295,
+          0.02135,
+          0.16688
+        ],
+        "residual_share_of_base_feedback": [
+          1.1563,
+          1.1099,
+          0.9945,
+          0.9358,
+          2.2337,
+          0.129
+        ],
+        "residual_base_direction_cosine": -0.1134,
+        "residual_opposite_step_fraction": 0.4813,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.509,
+            "rmse": 0.07433
+          },
+          "wind_y": {
+            "r2": 0.1062,
+            "rmse": 0.06945
+          },
+          "wind_z": {
+            "r2": 0.163,
+            "rmse": 0.09941
+          },
+          "lift_to_weight": {
+            "r2": 0.6598,
+            "rmse": 0.19314
+          },
+          "health_FL": {
+            "r2": -0.1015,
+            "rmse": 0.25161
+          },
+          "health_FR": {
+            "r2": -0.0511,
+            "rmse": 0.22842
+          },
+          "health_HL": {
+            "r2": 0.4634,
+            "rmse": 0.17598
+          },
+          "health_HR": {
+            "r2": 0.2725,
+            "rmse": 0.21077
+          }
+        }
+      }
+    },
+    "upd_200": {
+      "Hover+Gust": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0202,
+        "pos_err_std_m": 0.0101,
+        "pos_err_p95_m": 0.0389,
+        "pos_err_max_m": 0.0911,
+        "pos_rmse_m": 0.0269,
+        "final_pos_err_m": 0.0166,
+        "alt_err_abs_m": 0.0086,
+        "vel_err_mps": 0.1163,
+        "return_mean": 2356.896,
+        "return_std": 45.736,
+        "power_W": 11.258,
+        "stall_pct": 0.16,
+        "mean_rate_rad_s": 1.453,
+        "wing_servo_slew_rms_deg_s": 283.6,
+        "wing_servo_sat_pct": 0.03,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          1.29526,
+          23.26957,
+          0.05079,
+          0.05507,
+          0.06912,
+          0.05686,
+          0.0456,
+          0.02487
+        ],
+        "residual_abs_std": [
+          0.36222,
+          2.38066,
+          0.01067,
+          0.00939,
+          0.01847,
+          0.01061,
+          0.01497,
+          0.00364
+        ],
+        "base_feedback_abs_mean": [
+          0.04247,
+          0.04253,
+          0.05619,
+          0.05591,
+          0.0168,
+          0.18473
+        ],
+        "residual_share_of_base_feedback": [
+          1.1959,
+          1.2951,
+          1.2302,
+          1.0169,
+          2.7146,
+          0.1347
+        ],
+        "residual_base_direction_cosine": -0.0225,
+        "residual_opposite_step_fraction": 0.4987,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.8865,
+            "rmse": 0.10164
+          },
+          "wind_y": {
+            "r2": 0.255,
+            "rmse": 0.10837
+          },
+          "wind_z": {
+            "r2": 0.2448,
+            "rmse": 0.19233
+          },
+          "lift_to_weight": {
+            "r2": 0.4431,
+            "rmse": 0.22277
+          },
+          "health_FL": {
+            "r2": -3814234521600.0,
+            "rmse": 0.19933
+          },
+          "health_FR": {
+            "r2": -3389687595008.0,
+            "rmse": 0.18791
+          },
+          "health_HL": {
+            "r2": -846515666944.0,
+            "rmse": 0.0939
+          },
+          "health_HR": {
+            "r2": -1516718784512.0,
+            "rmse": 0.12569
+          }
+        }
+      },
+      "Envelope+dPhi": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.1197,
+        "pos_err_std_m": 0.0153,
+        "pos_err_p95_m": 0.1423,
+        "pos_err_max_m": 0.1562,
+        "pos_rmse_m": 0.1546,
+        "final_pos_err_m": 0.0428,
+        "alt_err_abs_m": 0.0634,
+        "vel_err_mps": 0.6835,
+        "return_mean": 1741.39,
+        "return_std": 39.735,
+        "power_W": 8.406,
+        "stall_pct": 17.32,
+        "mean_rate_rad_s": 1.926,
+        "wing_servo_slew_rms_deg_s": 286.9,
+        "wing_servo_sat_pct": 0.14,
+        "steps_alive_mean": 500.0,
+        "glide_mean_f_act_hz": 4.507,
+        "glide_mean_f_cmd_hz": 4.461,
+        "residual_abs_mean": [
+          1.44164,
+          29.92274,
+          0.06306,
+          0.06422,
+          0.06512,
+          0.05906,
+          0.10597,
+          0.02139
+        ],
+        "residual_abs_std": [
+          0.33778,
+          2.01589,
+          0.00455,
+          0.00886,
+          0.00854,
+          0.00467,
+          0.00442,
+          0.00241
+        ],
+        "base_feedback_abs_mean": [
+          0.08665,
+          0.08668,
+          0.06213,
+          0.06244,
+          0.04351,
+          0.06017
+        ],
+        "residual_share_of_base_feedback": [
+          0.7277,
+          0.7409,
+          1.0482,
+          0.9459,
+          2.4352,
+          0.3554
+        ],
+        "residual_base_direction_cosine": -0.1591,
+        "residual_opposite_step_fraction": 0.5531,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.0557,
+            "rmse": 0.06015
+          },
+          "wind_y": {
+            "r2": -0.435,
+            "rmse": 0.04654
+          },
+          "wind_z": {
+            "r2": -0.6167,
+            "rmse": 0.07641
+          },
+          "lift_to_weight": {
+            "r2": 0.6742,
+            "rmse": 0.18968
+          },
+          "health_FL": {
+            "r2": -422156271616.0,
+            "rmse": 0.06631
+          },
+          "health_FR": {
+            "r2": -303312502784.0,
+            "rmse": 0.05621
+          },
+          "health_HL": {
+            "r2": -196937498624.0,
+            "rmse": 0.04529
+          },
+          "health_HR": {
+            "r2": -383124996096.0,
+            "rmse": 0.06317
+          }
+        }
+      },
+      "AgileTraj": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0164,
+        "pos_err_std_m": 0.002,
+        "pos_err_p95_m": 0.0199,
+        "pos_err_max_m": 0.0231,
+        "pos_rmse_m": 0.0186,
+        "final_pos_err_m": 0.0157,
+        "alt_err_abs_m": 0.0064,
+        "vel_err_mps": 0.0998,
+        "return_mean": 2326.668,
+        "return_std": 18.093,
+        "power_W": 11.428,
+        "stall_pct": 3.55,
+        "mean_rate_rad_s": 1.891,
+        "wing_servo_slew_rms_deg_s": 318.8,
+        "wing_servo_sat_pct": 0.01,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          0.85775,
+          25.29189,
+          0.09599,
+          0.09415,
+          0.07064,
+          0.05542,
+          0.04101,
+          0.02762
+        ],
+        "residual_abs_std": [
+          0.23974,
+          1.0925,
+          0.01016,
+          0.00791,
+          0.00618,
+          0.0048,
+          0.00545,
+          0.00282
+        ],
+        "base_feedback_abs_mean": [
+          0.05571,
+          0.05691,
+          0.06286,
+          0.06214,
+          0.03806,
+          0.12553
+        ],
+        "residual_share_of_base_feedback": [
+          1.723,
+          1.6543,
+          1.1239,
+          0.8919,
+          1.0773,
+          0.22
+        ],
+        "residual_base_direction_cosine": -0.1321,
+        "residual_opposite_step_fraction": 0.5524,
+        "estimator": {
+          "wind_x": {
+            "r2": -0.3994,
+            "rmse": 0.1006
+          },
+          "wind_y": {
+            "r2": 0.0413,
+            "rmse": 0.05572
+          },
+          "wind_z": {
+            "r2": -0.1544,
+            "rmse": 0.09091
+          },
+          "lift_to_weight": {
+            "r2": 0.7812,
+            "rmse": 0.14225
+          },
+          "health_FL": {
+            "r2": -109218750464.0,
+            "rmse": 0.03373
+          },
+          "health_FR": {
+            "r2": -109843750912.0,
+            "rmse": 0.03383
+          },
+          "health_HL": {
+            "r2": -95234375680.0,
+            "rmse": 0.0315
+          },
+          "health_HR": {
+            "r2": -129687502848.0,
+            "rmse": 0.03675
+          }
+        }
+      },
+      "Stall+Fault": {
+        "episodes": 200,
+        "survived": 199,
+        "survival_rate": 99.5,
+        "survival_ci95_pct": [
+          97.25,
+          99.99
+        ],
+        "pos_err_m": 0.0509,
+        "pos_err_std_m": 0.0293,
+        "pos_err_p95_m": 0.0911,
+        "pos_err_max_m": 0.3131,
+        "pos_rmse_m": 0.1264,
+        "final_pos_err_m": 0.0153,
+        "alt_err_abs_m": 0.0096,
+        "vel_err_mps": 0.214,
+        "return_mean": 2265.303,
+        "return_std": 168.367,
+        "power_W": 11.94,
+        "stall_pct": 0.27,
+        "mean_rate_rad_s": 1.634,
+        "wing_servo_slew_rms_deg_s": 272.6,
+        "wing_servo_sat_pct": 0.18,
+        "steps_alive_mean": 497.6,
+        "rate_norm_pre_fault": 1.864,
+        "rate_norm_post_fault": 1.305,
+        "residual_abs_mean": [
+          1.25893,
+          24.51435,
+          0.05739,
+          0.05811,
+          0.06463,
+          0.05949,
+          0.05108,
+          0.02397
+        ],
+        "residual_abs_std": [
+          0.43637,
+          2.64725,
+          0.02017,
+          0.01543,
+          0.02255,
+          0.018,
+          0.02283,
+          0.00314
+        ],
+        "base_feedback_abs_mean": [
+          0.0525,
+          0.05233,
+          0.06185,
+          0.06175,
+          0.02245,
+          0.16511
+        ],
+        "residual_share_of_base_feedback": [
+          1.0933,
+          1.1104,
+          1.045,
+          0.9633,
+          2.2749,
+          0.1452
+        ],
+        "residual_base_direction_cosine": -0.1227,
+        "residual_opposite_step_fraction": 0.4667,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.612,
+            "rmse": 0.06619
+          },
+          "wind_y": {
+            "r2": 0.0983,
+            "rmse": 0.06961
+          },
+          "wind_z": {
+            "r2": 0.0458,
+            "rmse": 0.10619
+          },
+          "lift_to_weight": {
+            "r2": 0.6261,
+            "rmse": 0.20155
+          },
+          "health_FL": {
+            "r2": -0.1085,
+            "rmse": 0.25288
+          },
+          "health_FR": {
+            "r2": -0.1527,
+            "rmse": 0.23968
+          },
+          "health_HL": {
+            "r2": 0.5065,
+            "rmse": 0.1691
+          },
+          "health_HR": {
+            "r2": 0.4024,
+            "rmse": 0.19019
+          }
+        }
+      }
+    },
+    "upd_250": {
+      "Hover+Gust": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0172,
+        "pos_err_std_m": 0.0092,
+        "pos_err_p95_m": 0.0325,
+        "pos_err_max_m": 0.0852,
+        "pos_rmse_m": 0.0234,
+        "final_pos_err_m": 0.0138,
+        "alt_err_abs_m": 0.0076,
+        "vel_err_mps": 0.1101,
+        "return_mean": 2370.658,
+        "return_std": 44.396,
+        "power_W": 11.2,
+        "stall_pct": 0.15,
+        "mean_rate_rad_s": 1.398,
+        "wing_servo_slew_rms_deg_s": 277.9,
+        "wing_servo_sat_pct": 0.02,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          1.29809,
+          25.31391,
+          0.05162,
+          0.05092,
+          0.06763,
+          0.05436,
+          0.0537,
+          0.02028
+        ],
+        "residual_abs_std": [
+          0.36334,
+          2.46345,
+          0.0113,
+          0.00999,
+          0.0172,
+          0.01034,
+          0.01984,
+          0.00383
+        ],
+        "base_feedback_abs_mean": [
+          0.0409,
+          0.04196,
+          0.05543,
+          0.05478,
+          0.01653,
+          0.18076
+        ],
+        "residual_share_of_base_feedback": [
+          1.2621,
+          1.2133,
+          1.2201,
+          0.9925,
+          3.2482,
+          0.1122
+        ],
+        "residual_base_direction_cosine": -0.0408,
+        "residual_opposite_step_fraction": 0.5014,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.8792,
+            "rmse": 0.10485
+          },
+          "wind_y": {
+            "r2": 0.2319,
+            "rmse": 0.11004
+          },
+          "wind_z": {
+            "r2": 0.2231,
+            "rmse": 0.19508
+          },
+          "lift_to_weight": {
+            "r2": 0.4453,
+            "rmse": 0.22234
+          },
+          "health_FL": {
+            "r2": -3024031318016.0,
+            "rmse": 0.17748
+          },
+          "health_FR": {
+            "r2": -3623640629248.0,
+            "rmse": 0.19428
+          },
+          "health_HL": {
+            "r2": -1092218781696.0,
+            "rmse": 0.10666
+          },
+          "health_HR": {
+            "r2": -1147859369984.0,
+            "rmse": 0.10935
+          }
+        }
+      },
+      "Envelope+dPhi": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.1225,
+        "pos_err_std_m": 0.0146,
+        "pos_err_p95_m": 0.1448,
+        "pos_err_max_m": 0.152,
+        "pos_rmse_m": 0.1573,
+        "final_pos_err_m": 0.047,
+        "alt_err_abs_m": 0.0681,
+        "vel_err_mps": 0.6749,
+        "return_mean": 1743.263,
+        "return_std": 37.907,
+        "power_W": 8.415,
+        "stall_pct": 15.86,
+        "mean_rate_rad_s": 1.876,
+        "wing_servo_slew_rms_deg_s": 295.7,
+        "wing_servo_sat_pct": 0.11,
+        "steps_alive_mean": 500.0,
+        "glide_mean_f_act_hz": 4.171,
+        "glide_mean_f_cmd_hz": 4.123,
+        "residual_abs_mean": [
+          1.57317,
+          29.25746,
+          0.05764,
+          0.07095,
+          0.06801,
+          0.05892,
+          0.08719,
+          0.01908
+        ],
+        "residual_abs_std": [
+          0.36529,
+          1.81353,
+          0.00646,
+          0.00999,
+          0.00712,
+          0.00503,
+          0.00734,
+          0.00211
+        ],
+        "base_feedback_abs_mean": [
+          0.08169,
+          0.08311,
+          0.06042,
+          0.05983,
+          0.03974,
+          0.05733
+        ],
+        "residual_share_of_base_feedback": [
+          0.7056,
+          0.8537,
+          1.1257,
+          0.9847,
+          2.194,
+          0.3329
+        ],
+        "residual_base_direction_cosine": -0.0421,
+        "residual_opposite_step_fraction": 0.4892,
+        "estimator": {
+          "wind_x": {
+            "r2": -0.2344,
+            "rmse": 0.06864
+          },
+          "wind_y": {
+            "r2": -0.5433,
+            "rmse": 0.04832
+          },
+          "wind_z": {
+            "r2": -0.4945,
+            "rmse": 0.0735
+          },
+          "lift_to_weight": {
+            "r2": 0.5628,
+            "rmse": 0.21973
+          },
+          "health_FL": {
+            "r2": -408375001088.0,
+            "rmse": 0.06522
+          },
+          "health_FR": {
+            "r2": -493203128320.0,
+            "rmse": 0.07168
+          },
+          "health_HL": {
+            "r2": -332656246784.0,
+            "rmse": 0.05887
+          },
+          "health_HR": {
+            "r2": -549031280640.0,
+            "rmse": 0.07562
+          }
+        }
+      },
+      "AgileTraj": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0148,
+        "pos_err_std_m": 0.0016,
+        "pos_err_p95_m": 0.0177,
+        "pos_err_max_m": 0.0197,
+        "pos_rmse_m": 0.0167,
+        "final_pos_err_m": 0.014,
+        "alt_err_abs_m": 0.0058,
+        "vel_err_mps": 0.0958,
+        "return_mean": 2335.167,
+        "return_std": 17.446,
+        "power_W": 11.342,
+        "stall_pct": 3.51,
+        "mean_rate_rad_s": 1.889,
+        "wing_servo_slew_rms_deg_s": 329.9,
+        "wing_servo_sat_pct": 0.01,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          0.95024,
+          26.57868,
+          0.10102,
+          0.09803,
+          0.08253,
+          0.05157,
+          0.0445,
+          0.02424
+        ],
+        "residual_abs_std": [
+          0.21604,
+          1.13035,
+          0.01117,
+          0.01075,
+          0.00637,
+          0.00349,
+          0.00752,
+          0.00234
+        ],
+        "base_feedback_abs_mean": [
+          0.0535,
+          0.05496,
+          0.06084,
+          0.06005,
+          0.03656,
+          0.12663
+        ],
+        "residual_share_of_base_feedback": [
+          1.8881,
+          1.7835,
+          1.3566,
+          0.8587,
+          1.2173,
+          0.1914
+        ],
+        "residual_base_direction_cosine": -0.1145,
+        "residual_opposite_step_fraction": 0.5427,
+        "estimator": {
+          "wind_x": {
+            "r2": -0.3682,
+            "rmse": 0.09946
+          },
+          "wind_y": {
+            "r2": 0.0915,
+            "rmse": 0.05425
+          },
+          "wind_z": {
+            "r2": -0.089,
+            "rmse": 0.08831
+          },
+          "lift_to_weight": {
+            "r2": 0.757,
+            "rmse": 0.14991
+          },
+          "health_FL": {
+            "r2": -141109379072.0,
+            "rmse": 0.03834
+          },
+          "health_FR": {
+            "r2": -94656249856.0,
+            "rmse": 0.0314
+          },
+          "health_HL": {
+            "r2": -106328129536.0,
+            "rmse": 0.03328
+          },
+          "health_HR": {
+            "r2": -125265625088.0,
+            "rmse": 0.03612
+          }
+        }
+      },
+      "Stall+Fault": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0454,
+        "pos_err_std_m": 0.0223,
+        "pos_err_p95_m": 0.0848,
+        "pos_err_max_m": 0.1195,
+        "pos_rmse_m": 0.1211,
+        "final_pos_err_m": 0.0123,
+        "alt_err_abs_m": 0.0079,
+        "vel_err_mps": 0.2016,
+        "return_mean": 2291.517,
+        "return_std": 51.847,
+        "power_W": 11.895,
+        "stall_pct": 0.26,
+        "mean_rate_rad_s": 1.582,
+        "wing_servo_slew_rms_deg_s": 263.9,
+        "wing_servo_sat_pct": 0.13,
+        "steps_alive_mean": 500.0,
+        "rate_norm_pre_fault": 1.845,
+        "rate_norm_post_fault": 1.26,
+        "residual_abs_mean": [
+          1.23528,
+          26.13902,
+          0.05567,
+          0.05173,
+          0.06601,
+          0.05722,
+          0.0622,
+          0.02131
+        ],
+        "residual_abs_std": [
+          0.4346,
+          1.69147,
+          0.01444,
+          0.0116,
+          0.02125,
+          0.01621,
+          0.02692,
+          0.00255
+        ],
+        "base_feedback_abs_mean": [
+          0.04877,
+          0.04945,
+          0.05974,
+          0.05921,
+          0.02071,
+          0.16265
+        ],
+        "residual_share_of_base_feedback": [
+          1.1415,
+          1.0462,
+          1.105,
+          0.9664,
+          3.0041,
+          0.131
+        ],
+        "residual_base_direction_cosine": -0.1268,
+        "residual_opposite_step_fraction": 0.4769,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.6044,
+            "rmse": 0.06672
+          },
+          "wind_y": {
+            "r2": 0.1016,
+            "rmse": 0.06962
+          },
+          "wind_z": {
+            "r2": 0.1185,
+            "rmse": 0.10202
+          },
+          "lift_to_weight": {
+            "r2": 0.6467,
+            "rmse": 0.19682
+          },
+          "health_FL": {
+            "r2": -0.0336,
+            "rmse": 0.24374
+          },
+          "health_FR": {
+            "r2": -0.2715,
+            "rmse": 0.25123
+          },
+          "health_HL": {
+            "r2": 0.403,
+            "rmse": 0.18562
+          },
+          "health_HR": {
+            "r2": 0.4595,
+            "rmse": 0.18166
+          }
+        }
+      }
+    },
+    "upd_300": {
+      "Hover+Gust": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0157,
+        "pos_err_std_m": 0.0082,
+        "pos_err_p95_m": 0.0296,
+        "pos_err_max_m": 0.0791,
+        "pos_rmse_m": 0.0212,
+        "final_pos_err_m": 0.0129,
+        "alt_err_abs_m": 0.0064,
+        "vel_err_mps": 0.1062,
+        "return_mean": 2377.784,
+        "return_std": 41.755,
+        "power_W": 11.131,
+        "stall_pct": 0.16,
+        "mean_rate_rad_s": 1.387,
+        "wing_servo_slew_rms_deg_s": 286.7,
+        "wing_servo_sat_pct": 0.02,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          1.34079,
+          26.22865,
+          0.04877,
+          0.05875,
+          0.06661,
+          0.05656,
+          0.07186,
+          0.02093
+        ],
+        "residual_abs_std": [
+          0.35408,
+          2.67879,
+          0.00993,
+          0.00848,
+          0.0146,
+          0.01112,
+          0.02035,
+          0.00398
+        ],
+        "base_feedback_abs_mean": [
+          0.03962,
+          0.04106,
+          0.05314,
+          0.0524,
+          0.01588,
+          0.17506
+        ],
+        "residual_share_of_base_feedback": [
+          1.2308,
+          1.431,
+          1.2534,
+          1.0793,
+          4.5242,
+          0.1196
+        ],
+        "residual_base_direction_cosine": -0.018,
+        "residual_opposite_step_fraction": 0.4766,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.889,
+            "rmse": 0.1005
+          },
+          "wind_y": {
+            "r2": 0.2528,
+            "rmse": 0.10852
+          },
+          "wind_z": {
+            "r2": 0.2594,
+            "rmse": 0.19047
+          },
+          "lift_to_weight": {
+            "r2": 0.4606,
+            "rmse": 0.21925
+          },
+          "health_FL": {
+            "r2": -3398406242304.0,
+            "rmse": 0.18815
+          },
+          "health_FR": {
+            "r2": -3136859406336.0,
+            "rmse": 0.18076
+          },
+          "health_HL": {
+            "r2": -971484430336.0,
+            "rmse": 0.1006
+          },
+          "health_HR": {
+            "r2": -1358265712640.0,
+            "rmse": 0.11895
+          }
+        }
+      },
+      "Envelope+dPhi": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.1224,
+        "pos_err_std_m": 0.0141,
+        "pos_err_p95_m": 0.1482,
+        "pos_err_max_m": 0.1557,
+        "pos_rmse_m": 0.159,
+        "final_pos_err_m": 0.0426,
+        "alt_err_abs_m": 0.0643,
+        "vel_err_mps": 0.637,
+        "return_mean": 1765.253,
+        "return_std": 41.609,
+        "power_W": 8.358,
+        "stall_pct": 14.88,
+        "mean_rate_rad_s": 1.926,
+        "wing_servo_slew_rms_deg_s": 292.8,
+        "wing_servo_sat_pct": 0.15,
+        "steps_alive_mean": 500.0,
+        "glide_mean_f_act_hz": 4.106,
+        "glide_mean_f_cmd_hz": 4.044,
+        "residual_abs_mean": [
+          1.58924,
+          32.46984,
+          0.05969,
+          0.08114,
+          0.07029,
+          0.06183,
+          0.09493,
+          0.03
+        ],
+        "residual_abs_std": [
+          0.33698,
+          1.21119,
+          0.00906,
+          0.0143,
+          0.01066,
+          0.0071,
+          0.00484,
+          0.00454
+        ],
+        "base_feedback_abs_mean": [
+          0.08323,
+          0.08416,
+          0.059,
+          0.05827,
+          0.04045,
+          0.06233
+        ],
+        "residual_share_of_base_feedback": [
+          0.7171,
+          0.9642,
+          1.1913,
+          1.0611,
+          2.3471,
+          0.4813
+        ],
+        "residual_base_direction_cosine": -0.0163,
+        "residual_opposite_step_fraction": 0.478,
+        "estimator": {
+          "wind_x": {
+            "r2": -0.3444,
+            "rmse": 0.07188
+          },
+          "wind_y": {
+            "r2": -0.5487,
+            "rmse": 0.04835
+          },
+          "wind_z": {
+            "r2": -0.7159,
+            "rmse": 0.07877
+          },
+          "lift_to_weight": {
+            "r2": 0.6242,
+            "rmse": 0.20372
+          },
+          "health_FL": {
+            "r2": -425546874880.0,
+            "rmse": 0.06658
+          },
+          "health_FR": {
+            "r2": -415796887552.0,
+            "rmse": 0.06581
+          },
+          "health_HL": {
+            "r2": -248843763712.0,
+            "rmse": 0.05091
+          },
+          "health_HR": {
+            "r2": -716812517376.0,
+            "rmse": 0.08641
+          }
+        }
+      },
+      "AgileTraj": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.014,
+        "pos_err_std_m": 0.0015,
+        "pos_err_p95_m": 0.0167,
+        "pos_err_max_m": 0.0191,
+        "pos_rmse_m": 0.0158,
+        "final_pos_err_m": 0.0133,
+        "alt_err_abs_m": 0.0062,
+        "vel_err_mps": 0.093,
+        "return_mean": 2341.643,
+        "return_std": 16.835,
+        "power_W": 11.354,
+        "stall_pct": 3.44,
+        "mean_rate_rad_s": 1.879,
+        "wing_servo_slew_rms_deg_s": 319.6,
+        "wing_servo_sat_pct": 0.01,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          0.91677,
+          26.48937,
+          0.09616,
+          0.1067,
+          0.07651,
+          0.0504,
+          0.0476,
+          0.02177
+        ],
+        "residual_abs_std": [
+          0.22535,
+          1.07664,
+          0.01082,
+          0.01715,
+          0.0057,
+          0.00365,
+          0.00855,
+          0.00214
+        ],
+        "base_feedback_abs_mean": [
+          0.05066,
+          0.05267,
+          0.05793,
+          0.05675,
+          0.03471,
+          0.12065
+        ],
+        "residual_share_of_base_feedback": [
+          1.8983,
+          2.0257,
+          1.3206,
+          0.8881,
+          1.3715,
+          0.1804
+        ],
+        "residual_base_direction_cosine": -0.1114,
+        "residual_opposite_step_fraction": 0.5428,
+        "estimator": {
+          "wind_x": {
+            "r2": -0.4353,
+            "rmse": 0.10189
+          },
+          "wind_y": {
+            "r2": 0.0677,
+            "rmse": 0.05497
+          },
+          "wind_z": {
+            "r2": -0.1432,
+            "rmse": 0.09047
+          },
+          "lift_to_weight": {
+            "r2": 0.7713,
+            "rmse": 0.14543
+          },
+          "health_FL": {
+            "r2": -108187500544.0,
+            "rmse": 0.03357
+          },
+          "health_FR": {
+            "r2": -126296875008.0,
+            "rmse": 0.03627
+          },
+          "health_HL": {
+            "r2": -56234377216.0,
+            "rmse": 0.0242
+          },
+          "health_HR": {
+            "r2": -136828125184.0,
+            "rmse": 0.03775
+          }
+        }
+      },
+      "Stall+Fault": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0429,
+        "pos_err_std_m": 0.0206,
+        "pos_err_p95_m": 0.0818,
+        "pos_err_max_m": 0.1026,
+        "pos_rmse_m": 0.1171,
+        "final_pos_err_m": 0.011,
+        "alt_err_abs_m": 0.0071,
+        "vel_err_mps": 0.2006,
+        "return_mean": 2297.848,
+        "return_std": 51.213,
+        "power_W": 11.826,
+        "stall_pct": 0.26,
+        "mean_rate_rad_s": 1.588,
+        "wing_servo_slew_rms_deg_s": 265.9,
+        "wing_servo_sat_pct": 0.12,
+        "steps_alive_mean": 500.0,
+        "rate_norm_pre_fault": 1.861,
+        "rate_norm_post_fault": 1.261,
+        "residual_abs_mean": [
+          1.27401,
+          26.79845,
+          0.05032,
+          0.0566,
+          0.06708,
+          0.05786,
+          0.07805,
+          0.02203
+        ],
+        "residual_abs_std": [
+          0.43536,
+          1.71808,
+          0.01184,
+          0.01032,
+          0.01864,
+          0.0173,
+          0.02551,
+          0.00409
+        ],
+        "base_feedback_abs_mean": [
+          0.04853,
+          0.04899,
+          0.05794,
+          0.05746,
+          0.02022,
+          0.15788
+        ],
+        "residual_share_of_base_feedback": [
+          1.0369,
+          1.1552,
+          1.1576,
+          1.007,
+          3.8597,
+          0.1395
+        ],
+        "residual_base_direction_cosine": -0.101,
+        "residual_opposite_step_fraction": 0.459,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.5731,
+            "rmse": 0.06932
+          },
+          "wind_y": {
+            "r2": 0.1145,
+            "rmse": 0.06911
+          },
+          "wind_z": {
+            "r2": 0.1823,
+            "rmse": 0.09826
+          },
+          "lift_to_weight": {
+            "r2": 0.6396,
+            "rmse": 0.1988
+          },
+          "health_FL": {
+            "r2": -0.1274,
+            "rmse": 0.25456
+          },
+          "health_FR": {
+            "r2": -0.2058,
+            "rmse": 0.24465
+          },
+          "health_HL": {
+            "r2": 0.4295,
+            "rmse": 0.18146
+          },
+          "health_HR": {
+            "r2": 0.436,
+            "rmse": 0.18558
+          }
+        }
+      }
+    },
+    "upd_350": {
+      "Hover+Gust": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0149,
+        "pos_err_std_m": 0.0067,
+        "pos_err_p95_m": 0.0262,
+        "pos_err_max_m": 0.0591,
+        "pos_rmse_m": 0.0193,
+        "final_pos_err_m": 0.0122,
+        "alt_err_abs_m": 0.006,
+        "vel_err_mps": 0.102,
+        "return_mean": 2383.247,
+        "return_std": 36.903,
+        "power_W": 10.975,
+        "stall_pct": 0.15,
+        "mean_rate_rad_s": 1.39,
+        "wing_servo_slew_rms_deg_s": 278.8,
+        "wing_servo_sat_pct": 0.03,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          1.35134,
+          27.15941,
+          0.048,
+          0.05898,
+          0.07012,
+          0.06169,
+          0.07128,
+          0.01978
+        ],
+        "residual_abs_std": [
+          0.34922,
+          2.67146,
+          0.00992,
+          0.00874,
+          0.01614,
+          0.01237,
+          0.02247,
+          0.00398
+        ],
+        "base_feedback_abs_mean": [
+          0.04018,
+          0.04156,
+          0.05278,
+          0.052,
+          0.01587,
+          0.17356
+        ],
+        "residual_share_of_base_feedback": [
+          1.1947,
+          1.4192,
+          1.3285,
+          1.1864,
+          4.4927,
+          0.114
+        ],
+        "residual_base_direction_cosine": -0.0558,
+        "residual_opposite_step_fraction": 0.5,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.8918,
+            "rmse": 0.09924
+          },
+          "wind_y": {
+            "r2": 0.2464,
+            "rmse": 0.10899
+          },
+          "wind_z": {
+            "r2": 0.3487,
+            "rmse": 0.17862
+          },
+          "lift_to_weight": {
+            "r2": 0.4705,
+            "rmse": 0.21723
+          },
+          "health_FL": {
+            "r2": -2910125031424.0,
+            "rmse": 0.17411
+          },
+          "health_FR": {
+            "r2": -3379422035968.0,
+            "rmse": 0.18762
+          },
+          "health_HL": {
+            "r2": -987656290304.0,
+            "rmse": 0.10143
+          },
+          "health_HR": {
+            "r2": -1424515661824.0,
+            "rmse": 0.12181
+          }
+        }
+      },
+      "Envelope+dPhi": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.1248,
+        "pos_err_std_m": 0.0126,
+        "pos_err_p95_m": 0.1477,
+        "pos_err_max_m": 0.1614,
+        "pos_rmse_m": 0.1618,
+        "final_pos_err_m": 0.047,
+        "alt_err_abs_m": 0.0678,
+        "vel_err_mps": 0.6479,
+        "return_mean": 1771.521,
+        "return_std": 40.325,
+        "power_W": 8.333,
+        "stall_pct": 12.83,
+        "mean_rate_rad_s": 1.903,
+        "wing_servo_slew_rms_deg_s": 296.4,
+        "wing_servo_sat_pct": 0.2,
+        "steps_alive_mean": 500.0,
+        "glide_mean_f_act_hz": 3.883,
+        "glide_mean_f_cmd_hz": 3.826,
+        "residual_abs_mean": [
+          1.63063,
+          34.81472,
+          0.06253,
+          0.07838,
+          0.07888,
+          0.07067,
+          0.07524,
+          0.02842
+        ],
+        "residual_abs_std": [
+          0.29507,
+          1.36622,
+          0.00974,
+          0.01281,
+          0.0089,
+          0.0055,
+          0.00744,
+          0.00333
+        ],
+        "base_feedback_abs_mean": [
+          0.08649,
+          0.08624,
+          0.05834,
+          0.05865,
+          0.04098,
+          0.05543
+        ],
+        "residual_share_of_base_feedback": [
+          0.723,
+          0.9088,
+          1.3522,
+          1.205,
+          1.836,
+          0.5127
+        ],
+        "residual_base_direction_cosine": -0.0021,
+        "residual_opposite_step_fraction": 0.4663,
+        "estimator": {
+          "wind_x": {
+            "r2": -0.8439,
+            "rmse": 0.08406
+          },
+          "wind_y": {
+            "r2": -0.7141,
+            "rmse": 0.05088
+          },
+          "wind_z": {
+            "r2": -1.2795,
+            "rmse": 0.09058
+          },
+          "lift_to_weight": {
+            "r2": 0.6123,
+            "rmse": 0.2069
+          },
+          "health_FL": {
+            "r2": -377374998528.0,
+            "rmse": 0.0627
+          },
+          "health_FR": {
+            "r2": -580937515008.0,
+            "rmse": 0.07779
+          },
+          "health_HL": {
+            "r2": -370218762240.0,
+            "rmse": 0.0621
+          },
+          "health_HR": {
+            "r2": -910203158528.0,
+            "rmse": 0.09737
+          }
+        }
+      },
+      "AgileTraj": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0144,
+        "pos_err_std_m": 0.0016,
+        "pos_err_p95_m": 0.0169,
+        "pos_err_max_m": 0.0193,
+        "pos_rmse_m": 0.016,
+        "final_pos_err_m": 0.0138,
+        "alt_err_abs_m": 0.0052,
+        "vel_err_mps": 0.0905,
+        "return_mean": 2345.831,
+        "return_std": 16.268,
+        "power_W": 11.281,
+        "stall_pct": 3.42,
+        "mean_rate_rad_s": 1.873,
+        "wing_servo_slew_rms_deg_s": 339.8,
+        "wing_servo_sat_pct": 0.0,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          0.92571,
+          26.89388,
+          0.10157,
+          0.11737,
+          0.08449,
+          0.05656,
+          0.04342,
+          0.02544
+        ],
+        "residual_abs_std": [
+          0.20448,
+          1.2776,
+          0.01467,
+          0.01587,
+          0.00489,
+          0.00402,
+          0.01021,
+          0.00354
+        ],
+        "base_feedback_abs_mean": [
+          0.05258,
+          0.05468,
+          0.06089,
+          0.05968,
+          0.03598,
+          0.11895
+        ],
+        "residual_share_of_base_feedback": [
+          1.9317,
+          2.1465,
+          1.3875,
+          0.9478,
+          1.2069,
+          0.2139
+        ],
+        "residual_base_direction_cosine": -0.1488,
+        "residual_opposite_step_fraction": 0.5725,
+        "estimator": {
+          "wind_x": {
+            "r2": -0.4244,
+            "rmse": 0.10144
+          },
+          "wind_y": {
+            "r2": 0.0753,
+            "rmse": 0.05474
+          },
+          "wind_z": {
+            "r2": -0.1581,
+            "rmse": 0.09107
+          },
+          "lift_to_weight": {
+            "r2": 0.7693,
+            "rmse": 0.14609
+          },
+          "health_FL": {
+            "r2": -81171873792.0,
+            "rmse": 0.02908
+          },
+          "health_FR": {
+            "r2": -98984378368.0,
+            "rmse": 0.03211
+          },
+          "health_HL": {
+            "r2": -78703124480.0,
+            "rmse": 0.02863
+          },
+          "health_HR": {
+            "r2": -134765625344.0,
+            "rmse": 0.03747
+          }
+        }
+      },
+      "Stall+Fault": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0431,
+        "pos_err_std_m": 0.0215,
+        "pos_err_p95_m": 0.0838,
+        "pos_err_max_m": 0.1083,
+        "pos_rmse_m": 0.119,
+        "final_pos_err_m": 0.0102,
+        "alt_err_abs_m": 0.0071,
+        "vel_err_mps": 0.1989,
+        "return_mean": 2300.057,
+        "return_std": 53.289,
+        "power_W": 11.695,
+        "stall_pct": 0.26,
+        "mean_rate_rad_s": 1.584,
+        "wing_servo_slew_rms_deg_s": 263.9,
+        "wing_servo_sat_pct": 0.14,
+        "steps_alive_mean": 500.0,
+        "rate_norm_pre_fault": 1.888,
+        "rate_norm_post_fault": 1.247,
+        "residual_abs_mean": [
+          1.28466,
+          27.43489,
+          0.05061,
+          0.06019,
+          0.06844,
+          0.06207,
+          0.07963,
+          0.02165
+        ],
+        "residual_abs_std": [
+          0.42674,
+          1.71585,
+          0.01311,
+          0.01325,
+          0.02176,
+          0.01769,
+          0.02876,
+          0.00561
+        ],
+        "base_feedback_abs_mean": [
+          0.04671,
+          0.04729,
+          0.05597,
+          0.05549,
+          0.01943,
+          0.15939
+        ],
+        "residual_share_of_base_feedback": [
+          1.0835,
+          1.2729,
+          1.2228,
+          1.1186,
+          4.0973,
+          0.1358
+        ],
+        "residual_base_direction_cosine": -0.0752,
+        "residual_opposite_step_fraction": 0.4835,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.5471,
+            "rmse": 0.0714
+          },
+          "wind_y": {
+            "r2": 0.1115,
+            "rmse": 0.06923
+          },
+          "wind_z": {
+            "r2": 0.2395,
+            "rmse": 0.09476
+          },
+          "lift_to_weight": {
+            "r2": 0.6594,
+            "rmse": 0.19327
+          },
+          "health_FL": {
+            "r2": -0.0514,
+            "rmse": 0.24583
+          },
+          "health_FR": {
+            "r2": -0.158,
+            "rmse": 0.23976
+          },
+          "health_HL": {
+            "r2": 0.4256,
+            "rmse": 0.18208
+          },
+          "health_HR": {
+            "r2": 0.4474,
+            "rmse": 0.18368
+          }
+        }
+      }
+    },
+    "upd_400": {
+      "Hover+Gust": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0137,
+        "pos_err_std_m": 0.0062,
+        "pos_err_p95_m": 0.0232,
+        "pos_err_max_m": 0.0613,
+        "pos_rmse_m": 0.0174,
+        "final_pos_err_m": 0.0117,
+        "alt_err_abs_m": 0.0059,
+        "vel_err_mps": 0.0974,
+        "return_mean": 2389.988,
+        "return_std": 36.439,
+        "power_W": 10.967,
+        "stall_pct": 0.15,
+        "mean_rate_rad_s": 1.384,
+        "wing_servo_slew_rms_deg_s": 286.7,
+        "wing_servo_sat_pct": 0.02,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          1.43896,
+          26.98166,
+          0.0492,
+          0.05888,
+          0.07404,
+          0.06565,
+          0.08983,
+          0.02026
+        ],
+        "residual_abs_std": [
+          0.33931,
+          2.52355,
+          0.00906,
+          0.00943,
+          0.01645,
+          0.01442,
+          0.01984,
+          0.00533
+        ],
+        "base_feedback_abs_mean": [
+          0.0396,
+          0.04088,
+          0.05255,
+          0.05191,
+          0.01574,
+          0.16909
+        ],
+        "residual_share_of_base_feedback": [
+          1.2422,
+          1.4402,
+          1.4089,
+          1.2647,
+          5.7075,
+          0.1198
+        ],
+        "residual_base_direction_cosine": -0.0579,
+        "residual_opposite_step_fraction": 0.5027,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.8892,
+            "rmse": 0.10042
+          },
+          "wind_y": {
+            "r2": 0.267,
+            "rmse": 0.10749
+          },
+          "wind_z": {
+            "r2": 0.3707,
+            "rmse": 0.17557
+          },
+          "lift_to_weight": {
+            "r2": 0.485,
+            "rmse": 0.21424
+          },
+          "health_FL": {
+            "r2": -2940437528576.0,
+            "rmse": 0.17501
+          },
+          "health_FR": {
+            "r2": -3272265695232.0,
+            "rmse": 0.18462
+          },
+          "health_HL": {
+            "r2": -956125020160.0,
+            "rmse": 0.0998
+          },
+          "health_HR": {
+            "r2": -1581843742720.0,
+            "rmse": 0.12836
+          }
+        }
+      },
+      "Envelope+dPhi": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.1245,
+        "pos_err_std_m": 0.0148,
+        "pos_err_p95_m": 0.1458,
+        "pos_err_max_m": 0.2407,
+        "pos_rmse_m": 0.1608,
+        "final_pos_err_m": 0.0454,
+        "alt_err_abs_m": 0.0675,
+        "vel_err_mps": 0.5995,
+        "return_mean": 1790.419,
+        "return_std": 45.936,
+        "power_W": 8.249,
+        "stall_pct": 12.75,
+        "mean_rate_rad_s": 1.9,
+        "wing_servo_slew_rms_deg_s": 299.6,
+        "wing_servo_sat_pct": 0.2,
+        "steps_alive_mean": 500.0,
+        "glide_mean_f_act_hz": 3.669,
+        "glide_mean_f_cmd_hz": 3.61,
+        "residual_abs_mean": [
+          1.70371,
+          33.21172,
+          0.06886,
+          0.07826,
+          0.08197,
+          0.07772,
+          0.08088,
+          0.02679
+        ],
+        "residual_abs_std": [
+          0.28854,
+          1.74099,
+          0.01181,
+          0.01412,
+          0.00822,
+          0.00687,
+          0.00877,
+          0.00345
+        ],
+        "base_feedback_abs_mean": [
+          0.08506,
+          0.08508,
+          0.05755,
+          0.05777,
+          0.04106,
+          0.05293
+        ],
+        "residual_share_of_base_feedback": [
+          0.8095,
+          0.9198,
+          1.4244,
+          1.3454,
+          1.9696,
+          0.5062
+        ],
+        "residual_base_direction_cosine": -0.0033,
+        "residual_opposite_step_fraction": 0.4758,
+        "estimator": {
+          "wind_x": {
+            "r2": -0.9723,
+            "rmse": 0.08689
+          },
+          "wind_y": {
+            "r2": -0.7091,
+            "rmse": 0.05083
+          },
+          "wind_z": {
+            "r2": -1.049,
+            "rmse": 0.08598
+          },
+          "lift_to_weight": {
+            "r2": 0.6298,
+            "rmse": 0.20218
+          },
+          "health_FL": {
+            "r2": -307359383552.0,
+            "rmse": 0.05658
+          },
+          "health_FR": {
+            "r2": -405687500800.0,
+            "rmse": 0.06501
+          },
+          "health_HL": {
+            "r2": -233187508224.0,
+            "rmse": 0.04929
+          },
+          "health_HR": {
+            "r2": -1048390664192.0,
+            "rmse": 0.1045
+          }
+        }
+      },
+      "AgileTraj": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0131,
+        "pos_err_std_m": 0.0014,
+        "pos_err_p95_m": 0.0154,
+        "pos_err_max_m": 0.0179,
+        "pos_rmse_m": 0.0148,
+        "final_pos_err_m": 0.0125,
+        "alt_err_abs_m": 0.0054,
+        "vel_err_mps": 0.0869,
+        "return_mean": 2351.47,
+        "return_std": 16.059,
+        "power_W": 11.342,
+        "stall_pct": 3.34,
+        "mean_rate_rad_s": 1.875,
+        "wing_servo_slew_rms_deg_s": 348.2,
+        "wing_servo_sat_pct": 0.0,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          1.00968,
+          28.17921,
+          0.10581,
+          0.11342,
+          0.08296,
+          0.06451,
+          0.06201,
+          0.0251
+        ],
+        "residual_abs_std": [
+          0.18106,
+          2.0465,
+          0.01463,
+          0.0156,
+          0.00585,
+          0.00544,
+          0.01457,
+          0.00303
+        ],
+        "base_feedback_abs_mean": [
+          0.05178,
+          0.05235,
+          0.05814,
+          0.05817,
+          0.0349,
+          0.11438
+        ],
+        "residual_share_of_base_feedback": [
+          2.0435,
+          2.1665,
+          1.427,
+          1.109,
+          1.7769,
+          0.2194
+        ],
+        "residual_base_direction_cosine": -0.1116,
+        "residual_opposite_step_fraction": 0.5492,
+        "estimator": {
+          "wind_x": {
+            "r2": -0.4269,
+            "rmse": 0.10158
+          },
+          "wind_y": {
+            "r2": 0.0643,
+            "rmse": 0.05507
+          },
+          "wind_z": {
+            "r2": -0.171,
+            "rmse": 0.09158
+          },
+          "lift_to_weight": {
+            "r2": 0.7816,
+            "rmse": 0.14212
+          },
+          "health_FL": {
+            "r2": -106875002880.0,
+            "rmse": 0.03337
+          },
+          "health_FR": {
+            "r2": -143906258944.0,
+            "rmse": 0.03872
+          },
+          "health_HL": {
+            "r2": -85421875200.0,
+            "rmse": 0.02983
+          },
+          "health_HR": {
+            "r2": -142140637184.0,
+            "rmse": 0.03848
+          }
+        }
+      },
+      "Stall+Fault": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.04,
+        "pos_err_std_m": 0.0195,
+        "pos_err_p95_m": 0.075,
+        "pos_err_max_m": 0.1023,
+        "pos_rmse_m": 0.1112,
+        "final_pos_err_m": 0.0097,
+        "alt_err_abs_m": 0.0066,
+        "vel_err_mps": 0.1907,
+        "return_mean": 2309.149,
+        "return_std": 51.271,
+        "power_W": 11.732,
+        "stall_pct": 0.25,
+        "mean_rate_rad_s": 1.588,
+        "wing_servo_slew_rms_deg_s": 274.3,
+        "wing_servo_sat_pct": 0.13,
+        "steps_alive_mean": 500.0,
+        "rate_norm_pre_fault": 1.909,
+        "rate_norm_post_fault": 1.238,
+        "residual_abs_mean": [
+          1.36616,
+          27.09508,
+          0.05352,
+          0.05948,
+          0.07355,
+          0.06851,
+          0.09918,
+          0.02164
+        ],
+        "residual_abs_std": [
+          0.40345,
+          2.23137,
+          0.01313,
+          0.01205,
+          0.0226,
+          0.02095,
+          0.02507,
+          0.00661
+        ],
+        "base_feedback_abs_mean": [
+          0.04701,
+          0.04782,
+          0.05598,
+          0.05546,
+          0.01955,
+          0.15685
+        ],
+        "residual_share_of_base_feedback": [
+          1.1385,
+          1.2438,
+          1.3138,
+          1.2354,
+          5.0738,
+          0.1379
+        ],
+        "residual_base_direction_cosine": -0.0979,
+        "residual_opposite_step_fraction": 0.4915,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.5038,
+            "rmse": 0.07473
+          },
+          "wind_y": {
+            "r2": 0.1199,
+            "rmse": 0.0689
+          },
+          "wind_z": {
+            "r2": 0.2475,
+            "rmse": 0.09425
+          },
+          "lift_to_weight": {
+            "r2": 0.6321,
+            "rmse": 0.20086
+          },
+          "health_FL": {
+            "r2": -0.0214,
+            "rmse": 0.24229
+          },
+          "health_FR": {
+            "r2": -0.1704,
+            "rmse": 0.24103
+          },
+          "health_HL": {
+            "r2": 0.3919,
+            "rmse": 0.18734
+          },
+          "health_HR": {
+            "r2": 0.4531,
+            "rmse": 0.18274
+          }
+        }
+      }
+    },
+    "upd_450": {
+      "Hover+Gust": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0129,
+        "pos_err_std_m": 0.0069,
+        "pos_err_p95_m": 0.0229,
+        "pos_err_max_m": 0.0742,
+        "pos_rmse_m": 0.0167,
+        "final_pos_err_m": 0.0109,
+        "alt_err_abs_m": 0.0051,
+        "vel_err_mps": 0.0945,
+        "return_mean": 2394.716,
+        "return_std": 38.342,
+        "power_W": 10.929,
+        "stall_pct": 0.15,
+        "mean_rate_rad_s": 1.387,
+        "wing_servo_slew_rms_deg_s": 290.2,
+        "wing_servo_sat_pct": 0.03,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          1.45266,
+          26.5415,
+          0.0497,
+          0.05639,
+          0.07759,
+          0.06617,
+          0.10123,
+          0.02541
+        ],
+        "residual_abs_std": [
+          0.35025,
+          2.62852,
+          0.00906,
+          0.00895,
+          0.01518,
+          0.01311,
+          0.02486,
+          0.0065
+        ],
+        "base_feedback_abs_mean": [
+          0.0386,
+          0.03985,
+          0.05118,
+          0.05042,
+          0.01534,
+          0.16725
+        ],
+        "residual_share_of_base_feedback": [
+          1.2876,
+          1.4148,
+          1.516,
+          1.3123,
+          6.6005,
+          0.1519
+        ],
+        "residual_base_direction_cosine": -0.0563,
+        "residual_opposite_step_fraction": 0.5155,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.8848,
+            "rmse": 0.10239
+          },
+          "wind_y": {
+            "r2": 0.2359,
+            "rmse": 0.10974
+          },
+          "wind_z": {
+            "r2": 0.3572,
+            "rmse": 0.17744
+          },
+          "lift_to_weight": {
+            "r2": 0.4731,
+            "rmse": 0.2167
+          },
+          "health_FL": {
+            "r2": -3038250008576.0,
+            "rmse": 0.1779
+          },
+          "health_FR": {
+            "r2": -3066515685376.0,
+            "rmse": 0.17873
+          },
+          "health_HL": {
+            "r2": -1112000036864.0,
+            "rmse": 0.10763
+          },
+          "health_HR": {
+            "r2": -1343093735424.0,
+            "rmse": 0.11828
+          }
+        }
+      },
+      "Envelope+dPhi": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.1256,
+        "pos_err_std_m": 0.0117,
+        "pos_err_p95_m": 0.1478,
+        "pos_err_max_m": 0.1552,
+        "pos_rmse_m": 0.1635,
+        "final_pos_err_m": 0.0424,
+        "alt_err_abs_m": 0.0689,
+        "vel_err_mps": 0.5737,
+        "return_mean": 1806.313,
+        "return_std": 35.2,
+        "power_W": 8.225,
+        "stall_pct": 11.24,
+        "mean_rate_rad_s": 1.957,
+        "wing_servo_slew_rms_deg_s": 298.5,
+        "wing_servo_sat_pct": 0.23,
+        "steps_alive_mean": 500.0,
+        "glide_mean_f_act_hz": 3.528,
+        "glide_mean_f_cmd_hz": 3.46,
+        "residual_abs_mean": [
+          1.70797,
+          34.90222,
+          0.07189,
+          0.07935,
+          0.08805,
+          0.08408,
+          0.09264,
+          0.03617
+        ],
+        "residual_abs_std": [
+          0.25409,
+          2.34933,
+          0.01353,
+          0.01632,
+          0.00726,
+          0.00559,
+          0.01024,
+          0.00315
+        ],
+        "base_feedback_abs_mean": [
+          0.08688,
+          0.086,
+          0.05756,
+          0.05856,
+          0.04179,
+          0.05187
+        ],
+        "residual_share_of_base_feedback": [
+          0.8274,
+          0.9226,
+          1.5298,
+          1.4358,
+          2.2171,
+          0.6972
+        ],
+        "residual_base_direction_cosine": -0.0035,
+        "residual_opposite_step_fraction": 0.4866,
+        "estimator": {
+          "wind_x": {
+            "r2": -1.8842,
+            "rmse": 0.10519
+          },
+          "wind_y": {
+            "r2": -0.6554,
+            "rmse": 0.04996
+          },
+          "wind_z": {
+            "r2": -0.8946,
+            "rmse": 0.08268
+          },
+          "lift_to_weight": {
+            "r2": 0.6058,
+            "rmse": 0.20865
+          },
+          "health_FL": {
+            "r2": -346828144640.0,
+            "rmse": 0.06011
+          },
+          "health_FR": {
+            "r2": -411093762048.0,
+            "rmse": 0.06544
+          },
+          "health_HL": {
+            "r2": -245046886400.0,
+            "rmse": 0.05052
+          },
+          "health_HR": {
+            "r2": -1007812542464.0,
+            "rmse": 0.10246
+          }
+        }
+      },
+      "AgileTraj": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0121,
+        "pos_err_std_m": 0.0014,
+        "pos_err_p95_m": 0.0147,
+        "pos_err_max_m": 0.0169,
+        "pos_rmse_m": 0.0139,
+        "final_pos_err_m": 0.0115,
+        "alt_err_abs_m": 0.0044,
+        "vel_err_mps": 0.0843,
+        "return_mean": 2357.395,
+        "return_std": 16.05,
+        "power_W": 11.306,
+        "stall_pct": 3.23,
+        "mean_rate_rad_s": 1.879,
+        "wing_servo_slew_rms_deg_s": 361.5,
+        "wing_servo_sat_pct": 0.0,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          1.03989,
+          27.92966,
+          0.10731,
+          0.11496,
+          0.08771,
+          0.06909,
+          0.08052,
+          0.03527
+        ],
+        "residual_abs_std": [
+          0.15259,
+          1.72319,
+          0.01566,
+          0.01651,
+          0.00574,
+          0.00514,
+          0.01973,
+          0.00508
+        ],
+        "base_feedback_abs_mean": [
+          0.05162,
+          0.05181,
+          0.05759,
+          0.05784,
+          0.03453,
+          0.11317
+        ],
+        "residual_share_of_base_feedback": [
+          2.0789,
+          2.2187,
+          1.5231,
+          1.1944,
+          2.3317,
+          0.3116
+        ],
+        "residual_base_direction_cosine": -0.0839,
+        "residual_opposite_step_fraction": 0.5323,
+        "estimator": {
+          "wind_x": {
+            "r2": -0.4352,
+            "rmse": 0.10182
+          },
+          "wind_y": {
+            "r2": 0.0674,
+            "rmse": 0.05497
+          },
+          "wind_z": {
+            "r2": -0.1388,
+            "rmse": 0.09033
+          },
+          "lift_to_weight": {
+            "r2": 0.7956,
+            "rmse": 0.13748
+          },
+          "health_FL": {
+            "r2": -76671877120.0,
+            "rmse": 0.02826
+          },
+          "health_FR": {
+            "r2": -97906253824.0,
+            "rmse": 0.03194
+          },
+          "health_HL": {
+            "r2": -70374998016.0,
+            "rmse": 0.02708
+          },
+          "health_HR": {
+            "r2": -194609381376.0,
+            "rmse": 0.04502
+          }
+        }
+      },
+      "Stall+Fault": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0405,
+        "pos_err_std_m": 0.0206,
+        "pos_err_p95_m": 0.0819,
+        "pos_err_max_m": 0.1095,
+        "pos_rmse_m": 0.1139,
+        "final_pos_err_m": 0.0091,
+        "alt_err_abs_m": 0.0063,
+        "vel_err_mps": 0.1914,
+        "return_mean": 2309.55,
+        "return_std": 54.718,
+        "power_W": 11.748,
+        "stall_pct": 0.25,
+        "mean_rate_rad_s": 1.586,
+        "wing_servo_slew_rms_deg_s": 275.5,
+        "wing_servo_sat_pct": 0.16,
+        "steps_alive_mean": 500.0,
+        "rate_norm_pre_fault": 1.908,
+        "rate_norm_post_fault": 1.236,
+        "residual_abs_mean": [
+          1.36538,
+          26.85997,
+          0.05424,
+          0.05944,
+          0.07645,
+          0.06949,
+          0.11227,
+          0.02547
+        ],
+        "residual_abs_std": [
+          0.41472,
+          2.16087,
+          0.01384,
+          0.01305,
+          0.01896,
+          0.01938,
+          0.0304,
+          0.00398
+        ],
+        "base_feedback_abs_mean": [
+          0.04684,
+          0.04684,
+          0.05589,
+          0.05578,
+          0.01949,
+          0.15362
+        ],
+        "residual_share_of_base_feedback": [
+          1.158,
+          1.2691,
+          1.3677,
+          1.2457,
+          5.7614,
+          0.1658
+        ],
+        "residual_base_direction_cosine": -0.1044,
+        "residual_opposite_step_fraction": 0.5086,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.4981,
+            "rmse": 0.07516
+          },
+          "wind_y": {
+            "r2": 0.0907,
+            "rmse": 0.07004
+          },
+          "wind_z": {
+            "r2": 0.2351,
+            "rmse": 0.09502
+          },
+          "lift_to_weight": {
+            "r2": 0.6442,
+            "rmse": 0.19753
+          },
+          "health_FL": {
+            "r2": -0.0656,
+            "rmse": 0.24748
+          },
+          "health_FR": {
+            "r2": -0.1091,
+            "rmse": 0.23464
+          },
+          "health_HL": {
+            "r2": 0.3544,
+            "rmse": 0.19303
+          },
+          "health_HR": {
+            "r2": 0.4437,
+            "rmse": 0.18431
+          }
+        }
+      }
+    },
+    "upd_500": {
+      "Hover+Gust": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0121,
+        "pos_err_std_m": 0.0068,
+        "pos_err_p95_m": 0.0213,
+        "pos_err_max_m": 0.0743,
+        "pos_rmse_m": 0.0158,
+        "final_pos_err_m": 0.0102,
+        "alt_err_abs_m": 0.0049,
+        "vel_err_mps": 0.0921,
+        "return_mean": 2398.077,
+        "return_std": 38.458,
+        "power_W": 10.743,
+        "stall_pct": 0.15,
+        "mean_rate_rad_s": 1.391,
+        "wing_servo_slew_rms_deg_s": 300.7,
+        "wing_servo_sat_pct": 0.03,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          1.52843,
+          24.64147,
+          0.06013,
+          0.06086,
+          0.07909,
+          0.07652,
+          0.12604,
+          0.03024
+        ],
+        "residual_abs_std": [
+          0.33601,
+          2.97632,
+          0.0118,
+          0.0092,
+          0.01484,
+          0.01368,
+          0.02267,
+          0.00778
+        ],
+        "base_feedback_abs_mean": [
+          0.04229,
+          0.04316,
+          0.05368,
+          0.05307,
+          0.01638,
+          0.16562
+        ],
+        "residual_share_of_base_feedback": [
+          1.4219,
+          1.41,
+          1.4732,
+          1.4418,
+          7.6946,
+          0.1826
+        ],
+        "residual_base_direction_cosine": -0.0861,
+        "residual_opposite_step_fraction": 0.5579,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.8895,
+            "rmse": 0.10029
+          },
+          "wind_y": {
+            "r2": 0.2371,
+            "rmse": 0.10966
+          },
+          "wind_z": {
+            "r2": 0.3505,
+            "rmse": 0.17836
+          },
+          "lift_to_weight": {
+            "r2": 0.4656,
+            "rmse": 0.21824
+          },
+          "health_FL": {
+            "r2": -3168250101760.0,
+            "rmse": 0.18167
+          },
+          "health_FR": {
+            "r2": -2894531395584.0,
+            "rmse": 0.17364
+          },
+          "health_HL": {
+            "r2": -1087640633344.0,
+            "rmse": 0.10644
+          },
+          "health_HR": {
+            "r2": -1350078169088.0,
+            "rmse": 0.11859
+          }
+        }
+      },
+      "Envelope+dPhi": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.1239,
+        "pos_err_std_m": 0.0099,
+        "pos_err_p95_m": 0.1421,
+        "pos_err_max_m": 0.1478,
+        "pos_rmse_m": 0.1599,
+        "final_pos_err_m": 0.0423,
+        "alt_err_abs_m": 0.0665,
+        "vel_err_mps": 0.5546,
+        "return_mean": 1819.646,
+        "return_std": 31.616,
+        "power_W": 8.107,
+        "stall_pct": 10.77,
+        "mean_rate_rad_s": 1.956,
+        "wing_servo_slew_rms_deg_s": 302.5,
+        "wing_servo_sat_pct": 0.21,
+        "steps_alive_mean": 500.0,
+        "glide_mean_f_act_hz": 3.381,
+        "glide_mean_f_cmd_hz": 3.317,
+        "residual_abs_mean": [
+          1.78838,
+          34.65249,
+          0.08348,
+          0.09071,
+          0.09908,
+          0.08991,
+          0.10715,
+          0.03956
+        ],
+        "residual_abs_std": [
+          0.24531,
+          2.82508,
+          0.01791,
+          0.01682,
+          0.00764,
+          0.00775,
+          0.0122,
+          0.00282
+        ],
+        "base_feedback_abs_mean": [
+          0.08717,
+          0.08635,
+          0.0595,
+          0.05945,
+          0.04275,
+          0.05117
+        ],
+        "residual_share_of_base_feedback": [
+          0.9577,
+          1.0504,
+          1.6653,
+          1.5124,
+          2.5067,
+          0.7731
+        ],
+        "residual_base_direction_cosine": -0.0292,
+        "residual_opposite_step_fraction": 0.5083,
+        "estimator": {
+          "wind_x": {
+            "r2": -1.3094,
+            "rmse": 0.09406
+          },
+          "wind_y": {
+            "r2": -0.5875,
+            "rmse": 0.04897
+          },
+          "wind_z": {
+            "r2": -1.0645,
+            "rmse": 0.08634
+          },
+          "lift_to_weight": {
+            "r2": 0.6022,
+            "rmse": 0.20958
+          },
+          "health_FL": {
+            "r2": -378171883520.0,
+            "rmse": 0.06276
+          },
+          "health_FR": {
+            "r2": -263765639168.0,
+            "rmse": 0.05242
+          },
+          "health_HL": {
+            "r2": -258781249536.0,
+            "rmse": 0.05192
+          },
+          "health_HR": {
+            "r2": -804468752384.0,
+            "rmse": 0.09154
+          }
+        }
+      },
+      "AgileTraj": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0112,
+        "pos_err_std_m": 0.0013,
+        "pos_err_p95_m": 0.0136,
+        "pos_err_max_m": 0.0149,
+        "pos_rmse_m": 0.013,
+        "final_pos_err_m": 0.0106,
+        "alt_err_abs_m": 0.0042,
+        "vel_err_mps": 0.0828,
+        "return_mean": 2361.837,
+        "return_std": 16.242,
+        "power_W": 11.236,
+        "stall_pct": 3.21,
+        "mean_rate_rad_s": 1.869,
+        "wing_servo_slew_rms_deg_s": 369.5,
+        "wing_servo_sat_pct": 0.0,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          1.09147,
+          26.93234,
+          0.1195,
+          0.1211,
+          0.0842,
+          0.07798,
+          0.08992,
+          0.03637
+        ],
+        "residual_abs_std": [
+          0.14201,
+          2.0085,
+          0.01839,
+          0.01689,
+          0.00605,
+          0.00619,
+          0.01996,
+          0.00535
+        ],
+        "base_feedback_abs_mean": [
+          0.05188,
+          0.05272,
+          0.05867,
+          0.05841,
+          0.03476,
+          0.11624
+        ],
+        "residual_share_of_base_feedback": [
+          2.3032,
+          2.297,
+          1.435,
+          1.335,
+          2.5871,
+          0.3129
+        ],
+        "residual_base_direction_cosine": -0.1027,
+        "residual_opposite_step_fraction": 0.5561,
+        "estimator": {
+          "wind_x": {
+            "r2": -0.4396,
+            "rmse": 0.10199
+          },
+          "wind_y": {
+            "r2": 0.074,
+            "rmse": 0.05477
+          },
+          "wind_z": {
+            "r2": -0.1623,
+            "rmse": 0.09123
+          },
+          "lift_to_weight": {
+            "r2": 0.7805,
+            "rmse": 0.1425
+          },
+          "health_FL": {
+            "r2": -104359378944.0,
+            "rmse": 0.03297
+          },
+          "health_FR": {
+            "r2": -92796878848.0,
+            "rmse": 0.03109
+          },
+          "health_HL": {
+            "r2": -80781254656.0,
+            "rmse": 0.02901
+          },
+          "health_HR": {
+            "r2": -141609385984.0,
+            "rmse": 0.03841
+          }
+        }
+      },
+      "Stall+Fault": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.04,
+        "pos_err_std_m": 0.0207,
+        "pos_err_p95_m": 0.083,
+        "pos_err_max_m": 0.108,
+        "pos_rmse_m": 0.1142,
+        "final_pos_err_m": 0.0086,
+        "alt_err_abs_m": 0.0057,
+        "vel_err_mps": 0.1872,
+        "return_mean": 2313.073,
+        "return_std": 53.835,
+        "power_W": 11.507,
+        "stall_pct": 0.25,
+        "mean_rate_rad_s": 1.595,
+        "wing_servo_slew_rms_deg_s": 285.3,
+        "wing_servo_sat_pct": 0.2,
+        "steps_alive_mean": 500.0,
+        "rate_norm_pre_fault": 1.92,
+        "rate_norm_post_fault": 1.243,
+        "residual_abs_mean": [
+          1.44932,
+          25.09543,
+          0.06262,
+          0.06275,
+          0.07837,
+          0.07961,
+          0.13494,
+          0.02979
+        ],
+        "residual_abs_std": [
+          0.40372,
+          2.29238,
+          0.01271,
+          0.01394,
+          0.01658,
+          0.01905,
+          0.02775,
+          0.0048
+        ],
+        "base_feedback_abs_mean": [
+          0.05182,
+          0.05167,
+          0.06006,
+          0.06012,
+          0.02128,
+          0.15352
+        ],
+        "residual_share_of_base_feedback": [
+          1.2084,
+          1.2144,
+          1.3048,
+          1.3242,
+          6.3425,
+          0.194
+        ],
+        "residual_base_direction_cosine": -0.1394,
+        "residual_opposite_step_fraction": 0.558,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.4639,
+            "rmse": 0.07767
+          },
+          "wind_y": {
+            "r2": 0.1082,
+            "rmse": 0.06936
+          },
+          "wind_z": {
+            "r2": 0.2238,
+            "rmse": 0.09571
+          },
+          "lift_to_weight": {
+            "r2": 0.6348,
+            "rmse": 0.20012
+          },
+          "health_FL": {
+            "r2": -0.0719,
+            "rmse": 0.24821
+          },
+          "health_FR": {
+            "r2": -0.1077,
+            "rmse": 0.23448
+          },
+          "health_HL": {
+            "r2": 0.3673,
+            "rmse": 0.1911
+          },
+          "health_HR": {
+            "r2": 0.4202,
+            "rmse": 0.18816
+          }
+        }
+      }
+    },
+    "upd_550": {
+      "Hover+Gust": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0125,
+        "pos_err_std_m": 0.0075,
+        "pos_err_p95_m": 0.0217,
+        "pos_err_max_m": 0.0873,
+        "pos_rmse_m": 0.0166,
+        "final_pos_err_m": 0.0103,
+        "alt_err_abs_m": 0.0048,
+        "vel_err_mps": 0.0914,
+        "return_mean": 2398.857,
+        "return_std": 40.969,
+        "power_W": 10.673,
+        "stall_pct": 0.15,
+        "mean_rate_rad_s": 1.383,
+        "wing_servo_slew_rms_deg_s": 302.0,
+        "wing_servo_sat_pct": 0.03,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          1.45314,
+          23.47746,
+          0.06021,
+          0.0656,
+          0.08046,
+          0.07256,
+          0.13183,
+          0.03844
+        ],
+        "residual_abs_std": [
+          0.32266,
+          2.95945,
+          0.01084,
+          0.00926,
+          0.0146,
+          0.01304,
+          0.02681,
+          0.00876
+        ],
+        "base_feedback_abs_mean": [
+          0.04245,
+          0.04374,
+          0.05428,
+          0.05338,
+          0.01655,
+          0.16597
+        ],
+        "residual_share_of_base_feedback": [
+          1.4183,
+          1.4997,
+          1.4824,
+          1.3593,
+          7.9646,
+          0.2316
+        ],
+        "residual_base_direction_cosine": -0.0896,
+        "residual_opposite_step_fraction": 0.5677,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.8857,
+            "rmse": 0.10197
+          },
+          "wind_y": {
+            "r2": 0.254,
+            "rmse": 0.10844
+          },
+          "wind_z": {
+            "r2": 0.3432,
+            "rmse": 0.17937
+          },
+          "lift_to_weight": {
+            "r2": 0.4685,
+            "rmse": 0.21764
+          },
+          "health_FL": {
+            "r2": -3135984369664.0,
+            "rmse": 0.18074
+          },
+          "health_FR": {
+            "r2": -3100734390272.0,
+            "rmse": 0.17972
+          },
+          "health_HL": {
+            "r2": -1223437582336.0,
+            "rmse": 0.11289
+          },
+          "health_HR": {
+            "r2": -1263796879360.0,
+            "rmse": 0.11474
+          }
+        }
+      },
+      "Envelope+dPhi": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.1209,
+        "pos_err_std_m": 0.0102,
+        "pos_err_p95_m": 0.1381,
+        "pos_err_max_m": 0.1512,
+        "pos_rmse_m": 0.1551,
+        "final_pos_err_m": 0.0412,
+        "alt_err_abs_m": 0.0625,
+        "vel_err_mps": 0.5386,
+        "return_mean": 1836.505,
+        "return_std": 31.66,
+        "power_W": 8.067,
+        "stall_pct": 10.71,
+        "mean_rate_rad_s": 1.958,
+        "wing_servo_slew_rms_deg_s": 293.6,
+        "wing_servo_sat_pct": 0.26,
+        "steps_alive_mean": 500.0,
+        "glide_mean_f_act_hz": 3.242,
+        "glide_mean_f_cmd_hz": 3.183,
+        "residual_abs_mean": [
+          1.75362,
+          35.06631,
+          0.0846,
+          0.08946,
+          0.10359,
+          0.09348,
+          0.10576,
+          0.05012
+        ],
+        "residual_abs_std": [
+          0.26425,
+          2.79595,
+          0.01791,
+          0.01782,
+          0.00799,
+          0.0087,
+          0.01231,
+          0.00307
+        ],
+        "base_feedback_abs_mean": [
+          0.08981,
+          0.08956,
+          0.05923,
+          0.05935,
+          0.04428,
+          0.05301
+        ],
+        "residual_share_of_base_feedback": [
+          0.942,
+          0.9988,
+          1.7489,
+          1.5751,
+          2.3881,
+          0.9455
+        ],
+        "residual_base_direction_cosine": -0.029,
+        "residual_opposite_step_fraction": 0.507,
+        "estimator": {
+          "wind_x": {
+            "r2": -1.0856,
+            "rmse": 0.08948
+          },
+          "wind_y": {
+            "r2": -0.8324,
+            "rmse": 0.05267
+          },
+          "wind_z": {
+            "r2": -0.969,
+            "rmse": 0.08441
+          },
+          "lift_to_weight": {
+            "r2": 0.6308,
+            "rmse": 0.20192
+          },
+          "health_FL": {
+            "r2": -420000006144.0,
+            "rmse": 0.06614
+          },
+          "health_FR": {
+            "r2": -275890634752.0,
+            "rmse": 0.05361
+          },
+          "health_HL": {
+            "r2": -296437514240.0,
+            "rmse": 0.05557
+          },
+          "health_HR": {
+            "r2": -514250014720.0,
+            "rmse": 0.07319
+          }
+        }
+      },
+      "AgileTraj": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0113,
+        "pos_err_std_m": 0.0012,
+        "pos_err_p95_m": 0.0134,
+        "pos_err_max_m": 0.0147,
+        "pos_rmse_m": 0.013,
+        "final_pos_err_m": 0.0106,
+        "alt_err_abs_m": 0.0042,
+        "vel_err_mps": 0.0827,
+        "return_mean": 2363.408,
+        "return_std": 16.663,
+        "power_W": 11.19,
+        "stall_pct": 3.21,
+        "mean_rate_rad_s": 1.864,
+        "wing_servo_slew_rms_deg_s": 368.6,
+        "wing_servo_sat_pct": 0.0,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          1.09178,
+          25.33979,
+          0.12021,
+          0.12152,
+          0.08784,
+          0.07494,
+          0.08309,
+          0.03811
+        ],
+        "residual_abs_std": [
+          0.15645,
+          1.96197,
+          0.01665,
+          0.01789,
+          0.00731,
+          0.00552,
+          0.02209,
+          0.00437
+        ],
+        "base_feedback_abs_mean": [
+          0.05215,
+          0.05413,
+          0.0603,
+          0.05922,
+          0.03527,
+          0.11723
+        ],
+        "residual_share_of_base_feedback": [
+          2.305,
+          2.2449,
+          1.4566,
+          1.2656,
+          2.3557,
+          0.3251
+        ],
+        "residual_base_direction_cosine": -0.1299,
+        "residual_opposite_step_fraction": 0.5706,
+        "estimator": {
+          "wind_x": {
+            "r2": -0.4102,
+            "rmse": 0.10095
+          },
+          "wind_y": {
+            "r2": 0.0759,
+            "rmse": 0.05471
+          },
+          "wind_z": {
+            "r2": -0.1503,
+            "rmse": 0.09075
+          },
+          "lift_to_weight": {
+            "r2": 0.798,
+            "rmse": 0.13668
+          },
+          "health_FL": {
+            "r2": -125718757376.0,
+            "rmse": 0.03619
+          },
+          "health_FR": {
+            "r2": -89140625408.0,
+            "rmse": 0.03047
+          },
+          "health_HL": {
+            "r2": -91437506560.0,
+            "rmse": 0.03086
+          },
+          "health_HR": {
+            "r2": -137437503488.0,
+            "rmse": 0.03784
+          }
+        }
+      },
+      "Stall+Fault": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.04,
+        "pos_err_std_m": 0.0208,
+        "pos_err_p95_m": 0.0799,
+        "pos_err_max_m": 0.1182,
+        "pos_rmse_m": 0.1137,
+        "final_pos_err_m": 0.0091,
+        "alt_err_abs_m": 0.0057,
+        "vel_err_mps": 0.1874,
+        "return_mean": 2313.583,
+        "return_std": 57.346,
+        "power_W": 11.421,
+        "stall_pct": 0.26,
+        "mean_rate_rad_s": 1.599,
+        "wing_servo_slew_rms_deg_s": 287.9,
+        "wing_servo_sat_pct": 0.14,
+        "steps_alive_mean": 500.0,
+        "rate_norm_pre_fault": 1.93,
+        "rate_norm_post_fault": 1.241,
+        "residual_abs_mean": [
+          1.3632,
+          23.88403,
+          0.06292,
+          0.06877,
+          0.07954,
+          0.0758,
+          0.14054,
+          0.03817
+        ],
+        "residual_abs_std": [
+          0.39618,
+          2.13113,
+          0.01269,
+          0.01544,
+          0.01653,
+          0.01762,
+          0.03331,
+          0.00662
+        ],
+        "base_feedback_abs_mean": [
+          0.0522,
+          0.05268,
+          0.06115,
+          0.06103,
+          0.02139,
+          0.15484
+        ],
+        "residual_share_of_base_feedback": [
+          1.2053,
+          1.3054,
+          1.3009,
+          1.242,
+          6.5711,
+          0.2465
+        ],
+        "residual_base_direction_cosine": -0.1557,
+        "residual_opposite_step_fraction": 0.5713,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.5096,
+            "rmse": 0.0743
+          },
+          "wind_y": {
+            "r2": 0.1047,
+            "rmse": 0.0695
+          },
+          "wind_z": {
+            "r2": 0.2235,
+            "rmse": 0.09575
+          },
+          "lift_to_weight": {
+            "r2": 0.6401,
+            "rmse": 0.19867
+          },
+          "health_FL": {
+            "r2": -0.0668,
+            "rmse": 0.24761
+          },
+          "health_FR": {
+            "r2": -0.0778,
+            "rmse": 0.2313
+          },
+          "health_HL": {
+            "r2": 0.3792,
+            "rmse": 0.18929
+          },
+          "health_HR": {
+            "r2": 0.4842,
+            "rmse": 0.17748
+          }
+        }
+      }
+    },
+    "upd_600": {
+      "Hover+Gust": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0123,
+        "pos_err_std_m": 0.0071,
+        "pos_err_p95_m": 0.0211,
+        "pos_err_max_m": 0.0886,
+        "pos_rmse_m": 0.016,
+        "final_pos_err_m": 0.0102,
+        "alt_err_abs_m": 0.0045,
+        "vel_err_mps": 0.0896,
+        "return_mean": 2399.946,
+        "return_std": 43.304,
+        "power_W": 10.698,
+        "stall_pct": 0.15,
+        "mean_rate_rad_s": 1.386,
+        "wing_servo_slew_rms_deg_s": 291.8,
+        "wing_servo_sat_pct": 0.03,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          1.47424,
+          23.05828,
+          0.05801,
+          0.06744,
+          0.07754,
+          0.0729,
+          0.13749,
+          0.0405
+        ],
+        "residual_abs_std": [
+          0.32,
+          2.92385,
+          0.01143,
+          0.01013,
+          0.01527,
+          0.0126,
+          0.02952,
+          0.00894
+        ],
+        "base_feedback_abs_mean": [
+          0.04268,
+          0.04344,
+          0.05396,
+          0.05341,
+          0.01652,
+          0.16589
+        ],
+        "residual_share_of_base_feedback": [
+          1.359,
+          1.5523,
+          1.4371,
+          1.365,
+          8.325,
+          0.2441
+        ],
+        "residual_base_direction_cosine": -0.0967,
+        "residual_opposite_step_fraction": 0.5695,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.8887,
+            "rmse": 0.10063
+          },
+          "wind_y": {
+            "r2": 0.2444,
+            "rmse": 0.10913
+          },
+          "wind_z": {
+            "r2": 0.3597,
+            "rmse": 0.1771
+          },
+          "lift_to_weight": {
+            "r2": 0.4675,
+            "rmse": 0.21785
+          },
+          "health_FL": {
+            "r2": -3036921987072.0,
+            "rmse": 0.17786
+          },
+          "health_FR": {
+            "r2": -3057281400832.0,
+            "rmse": 0.17846
+          },
+          "health_HL": {
+            "r2": -1041671913472.0,
+            "rmse": 0.10417
+          },
+          "health_HR": {
+            "r2": -1163343822848.0,
+            "rmse": 0.11008
+          }
+        }
+      },
+      "Envelope+dPhi": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.1215,
+        "pos_err_std_m": 0.0111,
+        "pos_err_p95_m": 0.1396,
+        "pos_err_max_m": 0.155,
+        "pos_rmse_m": 0.1561,
+        "final_pos_err_m": 0.0388,
+        "alt_err_abs_m": 0.0611,
+        "vel_err_mps": 0.5146,
+        "return_mean": 1849.162,
+        "return_std": 32.844,
+        "power_W": 7.892,
+        "stall_pct": 10.86,
+        "mean_rate_rad_s": 1.911,
+        "wing_servo_slew_rms_deg_s": 277.9,
+        "wing_servo_sat_pct": 0.19,
+        "steps_alive_mean": 500.0,
+        "glide_mean_f_act_hz": 3.22,
+        "glide_mean_f_cmd_hz": 3.157,
+        "residual_abs_mean": [
+          1.70158,
+          35.15517,
+          0.08492,
+          0.08598,
+          0.09627,
+          0.09328,
+          0.1127,
+          0.04703
+        ],
+        "residual_abs_std": [
+          0.27239,
+          2.53006,
+          0.01935,
+          0.01745,
+          0.01263,
+          0.01295,
+          0.01349,
+          0.00312
+        ],
+        "base_feedback_abs_mean": [
+          0.08986,
+          0.08999,
+          0.05842,
+          0.05832,
+          0.04505,
+          0.04869
+        ],
+        "residual_share_of_base_feedback": [
+          0.945,
+          0.9554,
+          1.6479,
+          1.5994,
+          2.5014,
+          0.9658
+        ],
+        "residual_base_direction_cosine": -0.0601,
+        "residual_opposite_step_fraction": 0.5182,
+        "estimator": {
+          "wind_x": {
+            "r2": -0.76,
+            "rmse": 0.08222
+          },
+          "wind_y": {
+            "r2": -0.7425,
+            "rmse": 0.05132
+          },
+          "wind_z": {
+            "r2": -0.7856,
+            "rmse": 0.0803
+          },
+          "lift_to_weight": {
+            "r2": 0.642,
+            "rmse": 0.19882
+          },
+          "health_FL": {
+            "r2": -312187518976.0,
+            "rmse": 0.05703
+          },
+          "health_FR": {
+            "r2": -248437506048.0,
+            "rmse": 0.05087
+          },
+          "health_HL": {
+            "r2": -260562501632.0,
+            "rmse": 0.0521
+          },
+          "health_HR": {
+            "r2": -426921885696.0,
+            "rmse": 0.06669
+          }
+        }
+      },
+      "AgileTraj": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0109,
+        "pos_err_std_m": 0.0012,
+        "pos_err_p95_m": 0.013,
+        "pos_err_max_m": 0.0149,
+        "pos_rmse_m": 0.0127,
+        "final_pos_err_m": 0.0101,
+        "alt_err_abs_m": 0.0041,
+        "vel_err_mps": 0.0811,
+        "return_mean": 2366.758,
+        "return_std": 16.592,
+        "power_W": 11.143,
+        "stall_pct": 3.16,
+        "mean_rate_rad_s": 1.86,
+        "wing_servo_slew_rms_deg_s": 370.5,
+        "wing_servo_sat_pct": 0.0,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          1.10473,
+          24.49418,
+          0.12263,
+          0.12348,
+          0.08814,
+          0.07604,
+          0.09097,
+          0.04043
+        ],
+        "residual_abs_std": [
+          0.14767,
+          1.86518,
+          0.01731,
+          0.01736,
+          0.00695,
+          0.00616,
+          0.02453,
+          0.00423
+        ],
+        "base_feedback_abs_mean": [
+          0.05246,
+          0.05232,
+          0.05855,
+          0.059,
+          0.03459,
+          0.11463
+        ],
+        "residual_share_of_base_feedback": [
+          2.3376,
+          2.3599,
+          1.5055,
+          1.2888,
+          2.6298,
+          0.3527
+        ],
+        "residual_base_direction_cosine": -0.1218,
+        "residual_opposite_step_fraction": 0.5672,
+        "estimator": {
+          "wind_x": {
+            "r2": -0.4093,
+            "rmse": 0.1009
+          },
+          "wind_y": {
+            "r2": 0.079,
+            "rmse": 0.05461
+          },
+          "wind_z": {
+            "r2": -0.1635,
+            "rmse": 0.09128
+          },
+          "lift_to_weight": {
+            "r2": 0.7917,
+            "rmse": 0.1388
+          },
+          "health_FL": {
+            "r2": -98375000064.0,
+            "rmse": 0.03201
+          },
+          "health_FR": {
+            "r2": -96390627328.0,
+            "rmse": 0.03169
+          },
+          "health_HL": {
+            "r2": -72296873984.0,
+            "rmse": 0.02744
+          },
+          "health_HR": {
+            "r2": -100531249152.0,
+            "rmse": 0.03236
+          }
+        }
+      },
+      "Stall+Fault": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0392,
+        "pos_err_std_m": 0.0192,
+        "pos_err_p95_m": 0.0782,
+        "pos_err_max_m": 0.1017,
+        "pos_rmse_m": 0.1118,
+        "final_pos_err_m": 0.0089,
+        "alt_err_abs_m": 0.0058,
+        "vel_err_mps": 0.1816,
+        "return_mean": 2317.013,
+        "return_std": 50.614,
+        "power_W": 11.418,
+        "stall_pct": 0.25,
+        "mean_rate_rad_s": 1.592,
+        "wing_servo_slew_rms_deg_s": 273.6,
+        "wing_servo_sat_pct": 0.14,
+        "steps_alive_mean": 500.0,
+        "rate_norm_pre_fault": 1.946,
+        "rate_norm_post_fault": 1.231,
+        "residual_abs_mean": [
+          1.39344,
+          23.51346,
+          0.0594,
+          0.06932,
+          0.077,
+          0.07772,
+          0.14372,
+          0.04141
+        ],
+        "residual_abs_std": [
+          0.39706,
+          2.1412,
+          0.01206,
+          0.01546,
+          0.0177,
+          0.0197,
+          0.03465,
+          0.00682
+        ],
+        "base_feedback_abs_mean": [
+          0.05153,
+          0.05183,
+          0.05997,
+          0.06002,
+          0.02109,
+          0.15527
+        ],
+        "residual_share_of_base_feedback": [
+          1.1528,
+          1.3373,
+          1.2841,
+          1.2948,
+          6.8143,
+          0.2667
+        ],
+        "residual_base_direction_cosine": -0.1685,
+        "residual_opposite_step_fraction": 0.5754,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.5355,
+            "rmse": 0.07231
+          },
+          "wind_y": {
+            "r2": 0.0971,
+            "rmse": 0.06978
+          },
+          "wind_z": {
+            "r2": 0.2518,
+            "rmse": 0.09398
+          },
+          "lift_to_weight": {
+            "r2": 0.6434,
+            "rmse": 0.19774
+          },
+          "health_FL": {
+            "r2": -0.0278,
+            "rmse": 0.24304
+          },
+          "health_FR": {
+            "r2": -0.0592,
+            "rmse": 0.2293
+          },
+          "health_HL": {
+            "r2": 0.4013,
+            "rmse": 0.18589
+          },
+          "health_HR": {
+            "r2": 0.4736,
+            "rmse": 0.17928
+          }
+        }
+      }
+    },
+    "best_policy": {
+      "Hover+Gust": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0157,
+        "pos_err_std_m": 0.0082,
+        "pos_err_p95_m": 0.0296,
+        "pos_err_max_m": 0.0791,
+        "pos_rmse_m": 0.0212,
+        "final_pos_err_m": 0.0129,
+        "alt_err_abs_m": 0.0064,
+        "vel_err_mps": 0.1062,
+        "return_mean": 2377.784,
+        "return_std": 41.755,
+        "power_W": 11.131,
+        "stall_pct": 0.16,
+        "mean_rate_rad_s": 1.387,
+        "wing_servo_slew_rms_deg_s": 286.7,
+        "wing_servo_sat_pct": 0.02,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          1.34079,
+          26.22865,
+          0.04877,
+          0.05875,
+          0.06661,
+          0.05656,
+          0.07186,
+          0.02093
+        ],
+        "residual_abs_std": [
+          0.35408,
+          2.67879,
+          0.00993,
+          0.00848,
+          0.0146,
+          0.01112,
+          0.02035,
+          0.00398
+        ],
+        "base_feedback_abs_mean": [
+          0.03962,
+          0.04106,
+          0.05314,
+          0.0524,
+          0.01588,
+          0.17506
+        ],
+        "residual_share_of_base_feedback": [
+          1.2308,
+          1.431,
+          1.2534,
+          1.0793,
+          4.5242,
+          0.1196
+        ],
+        "residual_base_direction_cosine": -0.018,
+        "residual_opposite_step_fraction": 0.4766,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.889,
+            "rmse": 0.1005
+          },
+          "wind_y": {
+            "r2": 0.2528,
+            "rmse": 0.10852
+          },
+          "wind_z": {
+            "r2": 0.2594,
+            "rmse": 0.19047
+          },
+          "lift_to_weight": {
+            "r2": 0.4606,
+            "rmse": 0.21925
+          },
+          "health_FL": {
+            "r2": -3398406242304.0,
+            "rmse": 0.18815
+          },
+          "health_FR": {
+            "r2": -3136859406336.0,
+            "rmse": 0.18076
+          },
+          "health_HL": {
+            "r2": -971484430336.0,
+            "rmse": 0.1006
+          },
+          "health_HR": {
+            "r2": -1358265712640.0,
+            "rmse": 0.11895
+          }
+        }
+      },
+      "Envelope+dPhi": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.1224,
+        "pos_err_std_m": 0.0141,
+        "pos_err_p95_m": 0.1482,
+        "pos_err_max_m": 0.1557,
+        "pos_rmse_m": 0.159,
+        "final_pos_err_m": 0.0426,
+        "alt_err_abs_m": 0.0643,
+        "vel_err_mps": 0.637,
+        "return_mean": 1765.253,
+        "return_std": 41.609,
+        "power_W": 8.358,
+        "stall_pct": 14.88,
+        "mean_rate_rad_s": 1.926,
+        "wing_servo_slew_rms_deg_s": 292.8,
+        "wing_servo_sat_pct": 0.15,
+        "steps_alive_mean": 500.0,
+        "glide_mean_f_act_hz": 4.106,
+        "glide_mean_f_cmd_hz": 4.044,
+        "residual_abs_mean": [
+          1.58924,
+          32.46984,
+          0.05969,
+          0.08114,
+          0.07029,
+          0.06183,
+          0.09493,
+          0.03
+        ],
+        "residual_abs_std": [
+          0.33698,
+          1.21119,
+          0.00906,
+          0.0143,
+          0.01066,
+          0.0071,
+          0.00484,
+          0.00454
+        ],
+        "base_feedback_abs_mean": [
+          0.08323,
+          0.08416,
+          0.059,
+          0.05827,
+          0.04045,
+          0.06233
+        ],
+        "residual_share_of_base_feedback": [
+          0.7171,
+          0.9642,
+          1.1913,
+          1.0611,
+          2.3471,
+          0.4813
+        ],
+        "residual_base_direction_cosine": -0.0163,
+        "residual_opposite_step_fraction": 0.478,
+        "estimator": {
+          "wind_x": {
+            "r2": -0.3444,
+            "rmse": 0.07188
+          },
+          "wind_y": {
+            "r2": -0.5487,
+            "rmse": 0.04835
+          },
+          "wind_z": {
+            "r2": -0.7159,
+            "rmse": 0.07877
+          },
+          "lift_to_weight": {
+            "r2": 0.6242,
+            "rmse": 0.20372
+          },
+          "health_FL": {
+            "r2": -425546874880.0,
+            "rmse": 0.06658
+          },
+          "health_FR": {
+            "r2": -415796887552.0,
+            "rmse": 0.06581
+          },
+          "health_HL": {
+            "r2": -248843763712.0,
+            "rmse": 0.05091
+          },
+          "health_HR": {
+            "r2": -716812517376.0,
+            "rmse": 0.08641
+          }
+        }
+      },
+      "AgileTraj": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.014,
+        "pos_err_std_m": 0.0015,
+        "pos_err_p95_m": 0.0167,
+        "pos_err_max_m": 0.0191,
+        "pos_rmse_m": 0.0158,
+        "final_pos_err_m": 0.0133,
+        "alt_err_abs_m": 0.0062,
+        "vel_err_mps": 0.093,
+        "return_mean": 2341.643,
+        "return_std": 16.835,
+        "power_W": 11.354,
+        "stall_pct": 3.44,
+        "mean_rate_rad_s": 1.879,
+        "wing_servo_slew_rms_deg_s": 319.6,
+        "wing_servo_sat_pct": 0.01,
+        "steps_alive_mean": 500.0,
+        "residual_abs_mean": [
+          0.91677,
+          26.48937,
+          0.09616,
+          0.1067,
+          0.07651,
+          0.0504,
+          0.0476,
+          0.02177
+        ],
+        "residual_abs_std": [
+          0.22535,
+          1.07664,
+          0.01082,
+          0.01715,
+          0.0057,
+          0.00365,
+          0.00855,
+          0.00214
+        ],
+        "base_feedback_abs_mean": [
+          0.05066,
+          0.05267,
+          0.05793,
+          0.05675,
+          0.03471,
+          0.12065
+        ],
+        "residual_share_of_base_feedback": [
+          1.8983,
+          2.0257,
+          1.3206,
+          0.8881,
+          1.3715,
+          0.1804
+        ],
+        "residual_base_direction_cosine": -0.1114,
+        "residual_opposite_step_fraction": 0.5428,
+        "estimator": {
+          "wind_x": {
+            "r2": -0.4353,
+            "rmse": 0.10189
+          },
+          "wind_y": {
+            "r2": 0.0677,
+            "rmse": 0.05497
+          },
+          "wind_z": {
+            "r2": -0.1432,
+            "rmse": 0.09047
+          },
+          "lift_to_weight": {
+            "r2": 0.7713,
+            "rmse": 0.14543
+          },
+          "health_FL": {
+            "r2": -108187500544.0,
+            "rmse": 0.03357
+          },
+          "health_FR": {
+            "r2": -126296875008.0,
+            "rmse": 0.03627
+          },
+          "health_HL": {
+            "r2": -56234377216.0,
+            "rmse": 0.0242
+          },
+          "health_HR": {
+            "r2": -136828125184.0,
+            "rmse": 0.03775
+          }
+        }
+      },
+      "Stall+Fault": {
+        "episodes": 200,
+        "survived": 200,
+        "survival_rate": 100.0,
+        "survival_ci95_pct": [
+          98.17,
+          100.0
+        ],
+        "pos_err_m": 0.0429,
+        "pos_err_std_m": 0.0206,
+        "pos_err_p95_m": 0.0818,
+        "pos_err_max_m": 0.1026,
+        "pos_rmse_m": 0.1171,
+        "final_pos_err_m": 0.011,
+        "alt_err_abs_m": 0.0071,
+        "vel_err_mps": 0.2006,
+        "return_mean": 2297.848,
+        "return_std": 51.213,
+        "power_W": 11.826,
+        "stall_pct": 0.26,
+        "mean_rate_rad_s": 1.588,
+        "wing_servo_slew_rms_deg_s": 265.9,
+        "wing_servo_sat_pct": 0.12,
+        "steps_alive_mean": 500.0,
+        "rate_norm_pre_fault": 1.861,
+        "rate_norm_post_fault": 1.261,
+        "residual_abs_mean": [
+          1.27401,
+          26.79845,
+          0.05032,
+          0.0566,
+          0.06708,
+          0.05786,
+          0.07805,
+          0.02203
+        ],
+        "residual_abs_std": [
+          0.43536,
+          1.71808,
+          0.01184,
+          0.01032,
+          0.01864,
+          0.0173,
+          0.02551,
+          0.00409
+        ],
+        "base_feedback_abs_mean": [
+          0.04853,
+          0.04899,
+          0.05794,
+          0.05746,
+          0.02022,
+          0.15788
+        ],
+        "residual_share_of_base_feedback": [
+          1.0369,
+          1.1552,
+          1.1576,
+          1.007,
+          3.8597,
+          0.1395
+        ],
+        "residual_base_direction_cosine": -0.101,
+        "residual_opposite_step_fraction": 0.459,
+        "estimator": {
+          "wind_x": {
+            "r2": 0.5731,
+            "rmse": 0.06932
+          },
+          "wind_y": {
+            "r2": 0.1145,
+            "rmse": 0.06911
+          },
+          "wind_z": {
+            "r2": 0.1823,
+            "rmse": 0.09826
+          },
+          "lift_to_weight": {
+            "r2": 0.6396,
+            "rmse": 0.1988
+          },
+          "health_FL": {
+            "r2": -0.1274,
+            "rmse": 0.25456
+          },
+          "health_FR": {
+            "r2": -0.2058,
+            "rmse": 0.24465
+          },
+          "health_HL": {
+            "r2": 0.4295,
+            "rmse": 0.18146
+          },
+          "health_HR": {
+            "r2": 0.436,
+            "rmse": 0.18558
+          }
+        }
+      }
+    }
+  },
+  "estimator_accuracy": {
+    "pooled_all_tasks": {
+      "wind_x": {
+        "r2": 0.7323,
+        "rmse": 0.08733
+      },
+      "wind_y": {
+        "r2": 0.1568,
+        "rmse": 0.07414
+      },
+      "wind_z": {
+        "r2": 0.1616,
+        "rmse": 0.12292
+      },
+      "lift_to_weight": {
+        "r2": 0.629,
+        "rmse": 0.19375
+      },
+      "health_FL": {
+        "r2": -0.5282,
+        "rmse": 0.16294
+      },
+      "health_FR": {
+        "r2": -0.6931,
+        "rmse": 0.15702
+      },
+      "health_HL": {
+        "r2": 0.3236,
+        "rmse": 0.10784
+      },
+      "health_HR": {
+        "r2": 0.235,
+        "rmse": 0.11994
+      }
+    },
+    "task3_fault_only": {
+      "wind_x": {
+        "r2": 0.5805,
+        "rmse": 0.06894
+      },
+      "wind_y": {
+        "r2": 0.1196,
+        "rmse": 0.06915
+      },
+      "wind_z": {
+        "r2": 0.2042,
+        "rmse": 0.09728
+      },
+      "lift_to_weight": {
+        "r2": 0.6426,
+        "rmse": 0.19796
+      },
+      "health_FL": {
+        "r2": -0.1278,
+        "rmse": 0.25558
+      },
+      "health_FR": {
+        "r2": -0.2069,
+        "rmse": 0.24577
+      },
+      "health_HL": {
+        "r2": 0.4289,
+        "rmse": 0.18227
+      },
+      "health_HR": {
+        "r2": 0.4373,
+        "rmse": 0.18604
+      }
+    },
+    "mean_wind_r2": 0.3502,
+    "lift_to_weight_r2": 0.629,
+    "task3_fault_health_mean_r2": 0.1329
+  },
+  "switch_back_1_to_0": {
+    "Hover+Gust": {
+      "switch_time_s": 2.8,
+      "survival_rate": 100.0,
+      "survival_ci95_pct": [
+        98.17,
+        100.0
+      ],
+      "survived": 200,
+      "n_crashes": 0,
+      "pre_peak_rate_mean_rad_s": 2.415,
+      "pre_peak_rate_p95_rad_s": 2.922,
+      "post_peak_rate_mean_rad_s": 3.481,
+      "post_peak_rate_p95_rad_s": 4.778,
+      "post_peak_alt_dev_mean_m": 0.1848,
+      "post_peak_alt_dev_p95_m": 0.3518,
+      "post_peak_pos_err_mean_m": 0.4095,
+      "post_peak_pos_err_p95_m": 0.7756,
+      "episode_pos_err_m": 0.1928,
+      "episode_return_mean": 1765.043
+    },
+    "Envelope+dPhi": {
+      "switch_time_s": 3.5,
+      "survival_rate": 100.0,
+      "survival_ci95_pct": [
+        98.17,
+        100.0
+      ],
+      "survived": 200,
+      "n_crashes": 0,
+      "pre_peak_rate_mean_rad_s": 3.173,
+      "pre_peak_rate_p95_rad_s": 3.803,
+      "post_peak_rate_mean_rad_s": 5.534,
+      "post_peak_rate_p95_rad_s": 7.7,
+      "post_peak_alt_dev_mean_m": 0.2904,
+      "post_peak_alt_dev_p95_m": 0.6418,
+      "post_peak_pos_err_mean_m": 0.3196,
+      "post_peak_pos_err_p95_m": 0.6554,
+      "episode_pos_err_m": 0.2272,
+      "episode_return_mean": 1486.742
+    },
+    "AgileTraj": {
+      "switch_time_s": 5.0,
+      "survival_rate": 100.0,
+      "survival_ci95_pct": [
+        98.17,
+        100.0
+      ],
+      "survived": 200,
+      "n_crashes": 0,
+      "pre_peak_rate_mean_rad_s": 2.879,
+      "pre_peak_rate_p95_rad_s": 3.301,
+      "post_peak_rate_mean_rad_s": 3.182,
+      "post_peak_rate_p95_rad_s": 3.785,
+      "post_peak_alt_dev_mean_m": 0.1219,
+      "post_peak_alt_dev_p95_m": 0.2512,
+      "post_peak_pos_err_mean_m": 0.241,
+      "post_peak_pos_err_p95_m": 0.3697,
+      "episode_pos_err_m": 0.1145,
+      "episode_return_mean": 2005.771
+    },
+    "Stall+Fault": {
+      "switch_time_s": 4.0,
+      "survival_rate": 92.5,
+      "survival_ci95_pct": [
+        87.93,
+        95.74
+      ],
+      "survived": 185,
+      "n_crashes": 15,
+      "pre_peak_rate_mean_rad_s": 2.371,
+      "pre_peak_rate_p95_rad_s": 3.06,
+      "post_peak_rate_mean_rad_s": 3.368,
+      "post_peak_rate_p95_rad_s": 6.818,
+      "post_peak_alt_dev_mean_m": 0.1774,
+      "post_peak_alt_dev_p95_m": 0.5594,
+      "post_peak_pos_err_mean_m": 0.911,
+      "post_peak_pos_err_p95_m": 2.396,
+      "episode_pos_err_m": 0.3723,
+      "episode_return_mean": 1625.986
+    }
+  }
+}

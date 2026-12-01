@@ -20,6 +20,6 @@ experiments/checkpoints/runs/*/ckpt_upd*.pt
 Thumbs.db
 *.tmp
 *.log
-!experiments/results/cloud_pipeline.log
+*.tar.gz
 .vscode/
 .idea/

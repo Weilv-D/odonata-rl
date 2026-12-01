@@ -1,0 +1,174 @@
+{
+  "name": "M4_mlp_h1",
+  "ckpt": "/mnt/workspace/odonata-rl/experiments/checkpoints/runs/M4_mlp_h1_s42/best_policy.pt",
+  "seed_eval": 999,
+  "episodes_per_condition": 200,
+  "wall_s": 22.8,
+  "conditions": {
+    "T0_gust_4p0": {
+      "episodes": 200,
+      "survived": 198,
+      "survival_rate": 99.0,
+      "survival_ci95_pct": [
+        96.43,
+        99.88
+      ],
+      "pos_err_m": 0.0386,
+      "pos_err_std_m": 0.0312,
+      "pos_err_p95_m": 0.1089,
+      "return_mean": 2255.61,
+      "power_W": 11.049,
+      "steps_alive_mean": 496.5
+    },
+    "T0_gust_4p5": {
+      "episodes": 200,
+      "survived": 200,
+      "survival_rate": 100.0,
+      "survival_ci95_pct": [
+        98.17,
+        100.0
+      ],
+      "pos_err_m": 0.0448,
+      "pos_err_std_m": 0.0412,
+      "pos_err_p95_m": 0.1236,
+      "return_mean": 2243.9,
+      "power_W": 11.323,
+      "steps_alive_mean": 500.0
+    },
+    "DR_OOD_T0": {
+      "episodes": 200,
+      "survived": 200,
+      "survival_rate": 100.0,
+      "survival_ci95_pct": [
+        98.17,
+        100.0
+      ],
+      "pos_err_m": 0.0325,
+      "pos_err_std_m": 0.0355,
+      "pos_err_p95_m": 0.0726,
+      "return_mean": 2294.12,
+      "power_W": 11.671,
+      "steps_alive_mean": 500.0
+    },
+    "DR_OOD_T1": {
+      "episodes": 200,
+      "survived": 200,
+      "survival_rate": 100.0,
+      "survival_ci95_pct": [
+        98.17,
+        100.0
+      ],
+      "pos_err_m": 0.1314,
+      "pos_err_std_m": 0.0238,
+      "pos_err_p95_m": 0.1765,
+      "return_mean": 1731.68,
+      "power_W": 9.242,
+      "steps_alive_mean": 500.0
+    },
+    "DR_OOD_T2": {
+      "episodes": 200,
+      "survived": 200,
+      "survival_rate": 100.0,
+      "survival_ci95_pct": [
+        98.17,
+        100.0
+      ],
+      "pos_err_m": 0.022,
+      "pos_err_std_m": 0.0076,
+      "pos_err_p95_m": 0.0374,
+      "return_mean": 2288.13,
+      "power_W": 11.956,
+      "steps_alive_mean": 500.0
+    },
+    "Fault_85pct": {
+      "episodes": 200,
+      "survived": 200,
+      "survival_rate": 100.0,
+      "survival_ci95_pct": [
+        98.17,
+        100.0
+      ],
+      "pos_err_m": 0.0587,
+      "pos_err_std_m": 0.0444,
+      "pos_err_p95_m": 0.0977,
+      "return_mean": 2197.05,
+      "power_W": 11.441,
+      "steps_alive_mean": 500.0
+    },
+    "Fault_70pct_FL": {
+      "episodes": 200,
+      "survived": 200,
+      "survival_rate": 100.0,
+      "survival_ci95_pct": [
+        98.17,
+        100.0
+      ],
+      "pos_err_m": 0.0468,
+      "pos_err_std_m": 0.0214,
+      "pos_err_p95_m": 0.0877,
+      "return_mean": 2248.87,
+      "power_W": 11.617,
+      "steps_alive_mean": 500.0
+    },
+    "Fault_70pct_FR": {
+      "episodes": 200,
+      "survived": 200,
+      "survival_rate": 100.0,
+      "survival_ci95_pct": [
+        98.17,
+        100.0
+      ],
+      "pos_err_m": 0.0497,
+      "pos_err_std_m": 0.0199,
+      "pos_err_p95_m": 0.0837,
+      "return_mean": 2242.57,
+      "power_W": 11.26,
+      "steps_alive_mean": 500.0
+    },
+    "Fault_70pct_HL": {
+      "episodes": 200,
+      "survived": 200,
+      "survival_rate": 100.0,
+      "survival_ci95_pct": [
+        98.17,
+        100.0
+      ],
+      "pos_err_m": 0.0497,
+      "pos_err_std_m": 0.0201,
+      "pos_err_p95_m": 0.0858,
+      "return_mean": 2228.81,
+      "power_W": 11.118,
+      "steps_alive_mean": 500.0
+    },
+    "Fault_70pct_HR": {
+      "episodes": 200,
+      "survived": 200,
+      "survival_rate": 100.0,
+      "survival_ci95_pct": [
+        98.17,
+        100.0
+      ],
+      "pos_err_m": 0.0498,
+      "pos_err_std_m": 0.0204,
+      "pos_err_p95_m": 0.0871,
+      "return_mean": 2234.34,
+      "power_W": 11.341,
+      "steps_alive_mean": 500.0
+    },
+    "Fault_70pct_plus_Gust3p0": {
+      "episodes": 200,
+      "survived": 199,
+      "survival_rate": 99.5,
+      "survival_ci95_pct": [
+        97.25,
+        99.99
+      ],
+      "pos_err_m": 0.0577,
+      "pos_err_std_m": 0.0326,
+      "pos_err_p95_m": 0.1018,
+      "return_mean": 2192.57,
+      "power_W": 11.231,
+      "steps_alive_mean": 497.6
+    }
+  }
+}
