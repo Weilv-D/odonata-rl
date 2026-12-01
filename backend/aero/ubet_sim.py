@@ -1,19 +1,20 @@
 """PyTorch GPU-Vectorized 6-DoF Unsteady Blade-Element Theory (UBET) Dragonfly Simulator.
 
-Supports batch dimension B >= 1 (B=1 real-time API streaming, B=1024..2048 GPU RL training).
+Supports batch dimension B >= 1 (B=1 real-time API streaming, B=1024..4096 GPU RL training).
 Implements:
   - Full 6-DoF rigid-body dynamics with exact quaternion integration (Y-up right-handed)
   - 4-wing unsteady blade-element aerodynamics (Berman & Wang 2007; Sane & Dickinson 2002):
       * Attached linear lift + nonlinear Leading-Edge Vortex (LEV) high-AoA polar
-      * Rotational circulation lift (C_R)
-      * Potential-flow added mass (m_22 = pi/4 * rho * c^2)
-      * UVLM-calibrated forewing -> hindwing delayed downwash & swirl-recovery coupling
+      * Rotational circulation lift (C_R) with frame-invariant chordwise inflow sign
+      * Potential-flow added mass (m_22 = pi/4 * rho * c^2) in tilted stroke-plane frame S
+      * UVLM-calibrated forewing -> hindwing fractional-delay downwash & swirl-recovery coupling
   - 8-DoF physical actuator model:
       * Brushless fore/hind crank drive with 1st-order motor lag & electronic PLL phase lock
       * 4 independent wing-root pitch servos with 1st-order lag, pure delay & fault injection
       * 2-DoF articulated 7-segment abdomen (aerodynamic tail force + CG shift)
-  - 3D Dryden continuous atmospheric turbulence + discrete 1-cos gust impulses
+  - 3D Dryden continuous atmospheric turbulence + boundary-layer shear + thermal updraft
   - Per-environment Domain Randomization (mass, aero, wake, CG, servo health/degradation)
+  - Branchless, sync-free CUDA execution (fully compatible with torch.compile / CUDA Graphs)
 """
 from __future__ import annotations
 
@@ -138,13 +139,14 @@ class VectorizedDragonflySim:
         self.delay_steps = max(1, int(round(cfg.aero.servo_delay / dt)))
         # Fore-to-hind wake ring buffer depth (~120 ms covers hover to cruise)
         self.wake_ring_len = max(16, int(round(0.12 / dt)))
+        self._wake_delay_max = float(self.wake_ring_len - 2)
 
         # Allocate state tensors
         self._allocate_state()
         self.reset()
 
     def _precompute_wing_tables(self) -> None:
-        """Precompute static blade-element tables on device (shape: [4, n_strips])."""
+        """Precompute static blade-element tables and loop-invariant physics constants."""
         ns = self.n_strips
         s_vals = [(j + 0.5) / ns for j in range(ns)]
 
@@ -185,6 +187,9 @@ class VectorizedDragonflySim:
             amp_tbl.append(spec.stroke_amp_nom)
 
         dev = self.device
+        cfg = self.cfg
+        ac = cfg.aero
+
         self.t_r = torch.tensor(r_tbl, dtype=torch.float32, device=dev)          # (4, ns)
         self.t_dr = torch.tensor(dr_tbl, dtype=torch.float32, device=dev)        # (4, ns)
         self.t_chord = torch.tensor(c_tbl, dtype=torch.float32, device=dev)      # (4, ns)
@@ -195,6 +200,19 @@ class VectorizedDragonflySim:
         self.t_twist_shape = 0.20 + 0.80 * (self.t_s ** 1.05)                    # (4, ns)
         self.t_builtin_tw = (2.0 * DEG2RAD) * (1.0 - 0.5 * self.t_s)             # (4, ns)
 
+        # Broadcast-ready (1, 4, ns) geometry views to avoid repeated unsqueeze/multiplies in hot loop
+        self._r_b = self.t_r.unsqueeze(0)
+        self._chord_b = self.t_chord.unsqueeze(0)
+        self._chord_sq_dr_b = (self.t_chord * self.t_chord * self.t_dr).unsqueeze(0)
+        self._darea_b = self.t_darea.unsqueeze(0)
+        self._darea_tl_b = (self.t_darea * self.t_tiploss).unsqueeze(0)
+        self._zqc_b = self.t_zqc.unsqueeze(0)
+        self._builtin_tw_b = self.t_builtin_tw.unsqueeze(0)
+        self._rigid_tw_b = (0.88 + 0.12 * self.t_s).unsqueeze(0)
+        self._rot_coeff_b = (cfg.rho * ac.c_rot) * self._chord_sq_dr_b * self.t_tiploss.unsqueeze(0)
+        self._am_coeff_b = (ac.added_mass_scale * 0.25 * math.pi * cfg.rho) * self._chord_sq_dr_b
+        self._fore_wake_denom_b = (2.0 * cfg.rho) * self._darea_b[:, 0:2, :]
+
         self.t_side = torch.tensor(side_tbl, dtype=torch.float32, device=dev).view(1, 4, 1)
         self.t_is_hind = torch.tensor(is_hind_tbl, dtype=torch.float32, device=dev).view(1, 4, 1)
         self.t_zmount = torch.tensor(zm_tbl, dtype=torch.float32, device=dev).view(1, 4, 1)
@@ -202,29 +220,56 @@ class VectorizedDragonflySim:
         self.t_base_dih = torch.tensor(dih_tbl, dtype=torch.float32, device=dev).view(1, 4, 1)
         self.t_amp_nom = torch.tensor(amp_tbl, dtype=torch.float32, device=dev).view(1, 4, 1)
 
-        self.inertia_vec = torch.tensor(self.cfg.inertia, dtype=torch.float32, device=dev)
+        self._side_w = self.t_side.squeeze(-1)     # (1, 4)
+        self._ym_w = self.t_ymount.squeeze(-1)     # (1, 4)
+        self._zm_w = self.t_zmount.squeeze(-1)     # (1, 4)
+
+        self.inertia_vec = torch.tensor(cfg.inertia, dtype=torch.float32, device=dev)
         self.inv_inertia_vec = 1.0 / self.inertia_vec
 
         # Wing mass & CG radius for exact flapping inertial recoil
         self.t_wing_mass = torch.tensor(
-            [self.cfg.fore.mass_per_wing, self.cfg.fore.mass_per_wing,
-             self.cfg.hind.mass_per_wing, self.cfg.hind.mass_per_wing],
+            [cfg.fore.mass_per_wing, cfg.fore.mass_per_wing,
+             cfg.hind.mass_per_wing, cfg.hind.mass_per_wing],
             dtype=torch.float32, device=dev,
         ).view(1, 4)
         self.t_wing_rcg = torch.tensor(
-            [0.42 * self.cfg.fore.half_span, 0.42 * self.cfg.fore.half_span,
-             0.42 * self.cfg.hind.half_span, 0.42 * self.cfg.hind.half_span],
+            [0.42 * cfg.fore.half_span, 0.42 * cfg.fore.half_span,
+             0.42 * cfg.hind.half_span, 0.42 * cfg.hind.half_span],
             dtype=torch.float32, device=dev,
         ).view(1, 4)
+
+        # Loop-invariant physical scalar constants
+        self._two_pi = 2.0 * math.pi
+        self._cos_g = math.cos(cfg.stroke_plane_cant)
+        self._sin_g = math.sin(cfg.stroke_plane_cant)
+        self._stroke_cant = float(cfg.stroke_plane_cant)
+        self._v_hover_ind = math.sqrt(cfg.weight / (2.0 * cfg.rho * 0.22))
+        self._k_motor = 1.0 - math.exp(-self.dt / max(ac.motor_tau, 1e-4))
+        self._omega_h_max = self._two_pi * (cfg.freq_max + 2.5)
+        self._cl_att_slope = self._two_pi * self.finite_slope * ac.cl_slope_factor
+        self._inv_pi_ar_e = 1.0 / (math.pi * self.aspect_ratio * 0.84)
+        self._inv_phase_bw = 1.0 / max(ac.phase_bandwidth_deg, 10.0)
+        self._inv_32 = 1.0 / 32.0
+        self._half_rho = 0.5 * cfg.rho
+        self._tail_q_coeff = 0.5 * cfg.rho * cfg.abdomen_area
+        self._ge_span_inv = 4.0 / cfg.total_wingspan
+        self._hover_sup_extra = 86.0 * DEG2RAD
+        self._dmah_scale = 1000.0 * (self.dt / 3600.0)
+        self._motor_therm_alpha = self.dt / 35.0
+
+        # Reference landing-gear uprighting pitch (0.08 rad nose-up) for singularity-free cross-product torque
+        self._gear_cos_pref = math.cos(0.08)
+        self._gear_sin_pref = math.sin(0.08)
 
         # Pre-allocated constant vectors to avoid per-step H2D allocations in 500 Hz physics loop
         self._axis_scale = torch.tensor([1.0, 0.65, 1.0], dtype=torch.float32, device=dev)
         self._drag_area = torch.tensor(
-            [self.cfg.body_side_area, self.cfg.body_side_area * 0.9, self.cfg.body_cda],
+            [cfg.body_side_area, cfg.body_side_area * 0.9, cfg.body_cda],
             dtype=torch.float32, device=dev,
         )
         self._rot_damp_coeff = torch.tensor([0.0028, 0.0032, 0.0022], dtype=torch.float32, device=dev)
-        self._gravity_w = torch.tensor([0.0, -self.cfg.gravity, 0.0], dtype=torch.float32, device=dev)
+        self._gravity_w = torch.tensor([0.0, -cfg.gravity, 0.0], dtype=torch.float32, device=dev)
         self._b_idx = torch.arange(self.num_envs, dtype=torch.long, device=dev)
         self._zero_b = torch.zeros((self.num_envs,), dtype=torch.float32, device=dev)
         self._zero_b3 = torch.zeros((self.num_envs, 3), dtype=torch.float32, device=dev)
@@ -357,7 +402,7 @@ class VectorizedDragonflySim:
     ) -> None:
         """Reset all or selected environments cleanly."""
         if env_ids is None:
-            env_ids = torch.arange(self.num_envs, device=self.device)
+            env_ids = self._b_idx
         n = env_ids.shape[0]
         if n == 0:
             return
@@ -395,7 +440,7 @@ class VectorizedDragonflySim:
         self.wind_gust[env_ids] = 0.0
         self.turb_sigma[env_ids] = 0.0
 
-        # Initialize filtered forward airspeed consistently with initial velocity & attitude
+        # Initialize filtered forward airspeed consistently with initial velocity & attitude (wind = 0)
         R0 = quat_to_rotmat(self.quat[env_ids])
         self.u_fwd_filt[env_ids] = (R0[:, :, 2] * self.vel[env_ids]).sum(dim=-1)
 
@@ -467,6 +512,7 @@ class VectorizedDragonflySim:
         turb_sigma: Optional[torch.Tensor] = None,
         wind_gust: Optional[torch.Tensor] = None,
         env_ids: Optional[torch.Tensor] = None,
+        snap_feath_filter: bool = False,
     ) -> None:
         idx = slice(None) if env_ids is None else env_ids
         if wind_base is not None:
@@ -475,6 +521,10 @@ class VectorizedDragonflySim:
             self.turb_sigma[idx] = turb_sigma.to(self.device)
         if wind_gust is not None:
             self.wind_gust[idx] = wind_gust.to(self.device)
+        if snap_feath_filter:
+            R = quat_to_rotmat(self.quat[idx])
+            v_air_w = self.wind_base[idx] + self.wind_turb[idx] + self.wind_gust[idx] - self.vel[idx]
+            self.u_fwd_filt[idx] = -(R[:, :, 2] * v_air_w).sum(dim=-1)
 
     def inject_servo_fault(
         self,
@@ -491,8 +541,7 @@ class VectorizedDragonflySim:
     def _update_wind_dryden(self) -> torch.Tensor:
         """Update 1st-order Dryden atmospheric turbulence filter and return total world wind."""
         v_speed = torch.clamp(torch.linalg.norm(self.vel, dim=-1, keepdim=True), min=2.0)
-        tau_t = 4.0 / v_speed
-        alpha = torch.exp(-self.dt / tau_t)
+        alpha = torch.exp((-self.dt * 0.25) * v_speed)
         noise = torch.randn_like(self.wind_turb)
         sigma = self.turb_sigma.unsqueeze(-1)
         self.wind_turb = (
@@ -502,7 +551,13 @@ class VectorizedDragonflySim:
         return self.wind_base + self.wind_turb + self.wind_gust
 
     @torch.no_grad()
-    def step(self, cmd: torch.Tensor, free_flight: bool = True) -> Dict[str, torch.Tensor]:
+    def step(
+        self,
+        cmd: torch.Tensor,
+        free_flight: bool = True,
+        compute_telemetry: bool = True,
+        update_battery: bool = True,
+    ) -> Dict[str, torch.Tensor]:
         """Advance physics by one substep dt.
 
         Args:
@@ -510,6 +565,10 @@ class VectorizedDragonflySim:
                  [f_cmd (Hz), dphi_cmd (deg), theta_FL..HR (rad), abd_pitch (rad), abd_yaw (rad)]
             free_flight: if False, keeps fuselage tethered in virtual wind-tunnel mode
                          (used for bench calibration / wind-tunnel inspection).
+            compute_telemetry: if False, skips heavy per-strip & structural bending diagnostics
+                               (keeps lightweight lift/thrust/power scalars updated for RL rewards).
+            update_battery: if False, skips 2S LiPo electrical & motor thermal integration
+                            (leave True whenever battery SoC/voltage/temperature is observed).
         """
         dt = self.dt
         cfg = self.cfg
@@ -537,8 +596,7 @@ class VectorizedDragonflySim:
         eff_theta_cmd = self.servo_health * delayed_6[:, 0:4] + (1.0 - self.servo_health) * self.servo_stuck_val
         eff_abd_cmd = delayed_6[:, 4:6]
 
-        k_motor = 1.0 - math.exp(-dt / max(ac.motor_tau, 1e-4))
-        self.f_act = self.f_act + (f_cmd - self.f_act) * k_motor
+        self.f_act = self.f_act + (f_cmd - self.f_act) * self._k_motor
 
         tau_servo = torch.clamp(ac.servo_tau * self.servo_tau_scale, min=0.005).unsqueeze(-1)
         k_servo = 1.0 - torch.exp(-dt / tau_servo)
@@ -546,27 +604,25 @@ class VectorizedDragonflySim:
         self.abd_act = self.abd_act + (eff_abd_cmd - self.abd_act) * k_servo
 
         # 3) Brushless crank phases + Electronic PLL phase tracking
-        omega_base = 2.0 * math.pi * self.f_act
-        phase_err = torch.atan2(
-            torch.sin(dphi_cmd_rad - (self.psi_h - self.psi_f)),
-            torch.cos(dphi_cmd_rad - (self.psi_h - self.psi_f)),
-        )
+        omega_base = self._two_pi * self.f_act
+        dphi_err = dphi_cmd_rad - (self.psi_h - self.psi_f)
+        phase_err = torch.atan2(torch.sin(dphi_err), torch.cos(dphi_err))
         active_mask = (self.f_act > 0.25).float()
         omega_f = omega_base
         omega_h = torch.clamp(
             omega_base + active_mask * ac.pll_gain * phase_err,
             min=0.0,
-            max=2.0 * math.pi * (cfg.freq_max + 2.5),
+            max=self._omega_h_max,
         )
 
-        self.psi_f = torch.remainder(self.psi_f + omega_f * dt, 2.0 * math.pi)
-        self.psi_h = torch.remainder(self.psi_h + omega_h * dt, 2.0 * math.pi)
+        self.psi_f = torch.remainder(self.psi_f + omega_f * dt, self._two_pi)
+        self.psi_h = torch.remainder(self.psi_h + omega_h * dt, self._two_pi)
         self.sim_time = self.sim_time + dt
 
-        dphi_actual_rad = torch.remainder(self.psi_h - self.psi_f, 2.0 * math.pi)
+        dphi_actual_rad = torch.remainder(self.psi_h - self.psi_f, self._two_pi)
         dphi_sym_deg = torch.where(
             dphi_actual_rad > math.pi,
-            (2.0 * math.pi - dphi_actual_rad) * RAD2DEG,
+            (self._two_pi - dphi_actual_rad) * RAD2DEG,
             dphi_actual_rad * RAD2DEG,
         )
 
@@ -574,15 +630,15 @@ class VectorizedDragonflySim:
         wind_w = self._update_wind_dryden()
         if self.enable_boundary_shear:
             h_ref = torch.clamp(self.pos[:, 1], 0.25, 12.0)
-            shear_fac = (h_ref / 2.0).pow(0.15).unsqueeze(-1)
+            shear_fac = (h_ref * 0.5).pow(0.15).unsqueeze(-1)
             wind_w = self.wind_base * shear_fac + self.wind_turb + self.wind_gust
 
         if self.enable_thermal:
             dx = self.pos[:, 0] - self.thermal_center[0]
             dz = self.pos[:, 2] - self.thermal_center[1]
             r2 = dx * dx + dz * dz
-            alt_env = torch.clamp(self.pos[:, 1] / 1.0, 0.0, 1.0) * torch.clamp((10.5 - self.pos[:, 1]) / 1.5, 0.0, 1.0)
-            thermal_w = self.thermal_strength * torch.exp(-r2 / (self.thermal_radius ** 2)) * alt_env
+            alt_env = torch.clamp(self.pos[:, 1], 0.0, 1.0) * torch.clamp((10.5 - self.pos[:, 1]) / 1.5, 0.0, 1.0)
+            thermal_w = self.thermal_strength * torch.exp(-r2 / (self.thermal_radius * self.thermal_radius)) * alt_env
             wind_w = wind_w + torch.stack([self._zero_b, thermal_w, self._zero_b], dim=-1)
             self.last_thermal_updraft = thermal_w
         else:
@@ -594,7 +650,7 @@ class VectorizedDragonflySim:
         v_air_world = wind_w - self.vel             # Air velocity relative to CG in world
         v_air_body = torch.bmm(Rt, v_air_world.unsqueeze(-1)).squeeze(-1)  # (B, 3)
 
-        # 5) 4-Wing Unsteady Blade-Element Aerodynamics (32 strips vectorized)
+        # 5) 4-Wing Unsteady Blade-Element Aerodynamics (vectorized over [B, 4, ns])
         psi_w = torch.stack([self.psi_f, self.psi_f, self.psi_h, self.psi_h], dim=-1).unsqueeze(-1)
         wdot_w = torch.stack([omega_f, omega_f, omega_h, omega_h], dim=-1).unsqueeze(-1)
 
@@ -604,7 +660,7 @@ class VectorizedDragonflySim:
         u_fwd_inst = -v_air_body[:, 2]
         self.u_fwd_filt = self.u_fwd_filt + (u_fwd_inst - self.u_fwd_filt) * self._feath_lpf_alpha
         u_fwd_pos = torch.clamp(self.u_fwd_filt, min=0.0)
-        cruise_w = 1.0 - torch.exp(-((u_fwd_pos / 2.5) ** 2))
+        cruise_w = 1.0 - torch.exp(-((u_fwd_pos * 0.4) ** 2))  # u_ref = 2.5 m/s
 
         amp_scale = torch.clamp(self.f_act / 2.2, 0.0, 1.0).view(b, 1, 1)
         amp_gain = (1.10 - 0.45 * cruise_w).view(b, 1)
@@ -620,65 +676,79 @@ class VectorizedDragonflySim:
 
         cos_b = torch.cos(beta)
         sin_b = torch.sin(beta)
-        cos_g = math.cos(cfg.stroke_plane_cant)
-        sin_g = math.sin(cfg.stroke_plane_cant)
+        cos_g = self._cos_g
+        sin_g = self._sin_g
 
         # Strip coordinates in body frame: (B, 4, ns)
         # Stroke-plane frame S -> Body frame B is Rot_X(-gamma):
-        #   y_B = y_S * cos_g + z_S * sin_g
+        #   y_B =  y_S * cos_g + z_S * sin_g
         #   z_B = -y_S * sin_g + z_S * cos_g
-        r = self.t_r.unsqueeze(0)
-        px = self.t_side * (cfg.root_x + r * cos_b)
-        py = self.t_ymount + r * sin_b * cos_g
-        pz = self.t_zmount - r * sin_b * sin_g + self.t_zqc.unsqueeze(0)
+        r = self._r_b
+        r_sin_b = r * sin_b
+        r_cos_b = r * cos_b
+        px = self.t_side * (cfg.root_x + r_cos_b)
+        py = self.t_ymount + r_sin_b * cos_g
+        pz = self.t_zmount - r_sin_b * sin_g + self._zqc_b
 
         # Strip flapping linear velocity in body frame
-        vx_fl = -self.t_side * r * sin_b * beta_dot
-        vy_fl = r * cos_b * cos_g * beta_dot
-        vz_fl = -r * cos_b * sin_g * beta_dot
+        r_cos_b_bdot = r_cos_b * beta_dot
+        vx_fl = -self.t_side * r_sin_b * beta_dot
+        vy_fl = r_cos_b_bdot * cos_g
+        vz_fl = -r_cos_b_bdot * sin_g
 
         # Local wing pitch angle (rigid wing-root pitch servo + Wang 2004 hover-to-cruise feathering)
         freq_ratio = torch.clamp(self.f_act / cfg.feather_freq_ref, 0.0, 1.15)
-        hover_act = torch.clamp(self.f_act / 8.0, 0.0, 1.0)
+        hover_act = torch.clamp(self.f_act * 0.125, 0.0, 1.0)
         pron_amp = (cfg.feather_amp_nom * freq_ratio * cruise_w).view(b, 1, 1)
         sup_amp = (
-            cfg.feather_amp_nom * freq_ratio + (86.0 * DEG2RAD) * (1.0 - cruise_w) * hover_act
+            cfg.feather_amp_nom * freq_ratio + self._hover_sup_extra * (1.0 - cruise_w) * hover_act
         ).view(b, 1, 1)
 
-        down_mask = torch.clamp(sin_psi, min=0.0)
-        up_mask = torch.clamp(-sin_psi, min=0.0)
-        down_deriv = torch.where(sin_psi >= 0.0, cos_psi, torch.zeros_like(cos_psi))
-        up_deriv = torch.where(sin_psi < 0.0, -cos_psi, torch.zeros_like(cos_psi))
+        # Berman & Wang (2007) C^inf reversal-concentrated pitch waveform:
+        #   eta(psi) = tanh(C_eta * sin(psi)) / tanh(C_eta),  C_eta in [0.5 (cruise), 2.0 (hover)]
+        #   h(psi)   = 0.5*(S - P) - 0.5*(P + S)*eta(psi)
+        # Concentrates wing flip near stroke reversals (psi = 0, pi where V_rel -> 0) and holds flat
+        # mid-stroke pitch; reduces identically to -P*eta(psi) in symmetric cruise (P == S), with
+        # exact analytical C^inf 1st and 2nd derivatives.
+        c_eta = (2.0 * (1.0 - cruise_w) + 0.5 * cruise_w).view(b, 1, 1)
+        inv_tanh_c = 1.0 / torch.tanh(c_eta)
+        t_eta = torch.tanh(c_eta * sin_psi)
+        sech2_eta = 1.0 - t_eta * t_eta
+        eta = t_eta * inv_tanh_c
+        scale_eta = c_eta * inv_tanh_c
+        eta_dpsi = scale_eta * sech2_eta * cos_psi
+        eta_ddpsi = -scale_eta * sech2_eta * (sin_psi + 2.0 * c_eta * t_eta * (cos_psi * cos_psi))
+
+        p_sum_half = 0.5 * (pron_amp + sup_amp)
+        p_diff_half = 0.5 * (sup_amp - pron_amp)
+        h_wave = p_diff_half - p_sum_half * eta
+        h_dpsi = -p_sum_half * eta_dpsi
+        h_ddpsi = -p_sum_half * eta_ddpsi
 
         theta_pitch_eff = self.theta_act * (0.22 + 0.78 * cruise_w).view(b, 1)
-        rigid_tw = 0.88 + 0.12 * self.t_s.unsqueeze(0)
-        theta_loc = (
-            theta_pitch_eff.unsqueeze(-1)
-            + self.t_builtin_tw.unsqueeze(0)
-            + (-pron_amp * down_mask + sup_amp * up_mask) * rigid_tw
-        )
+        rigid_tw = self._rigid_tw_b
+        theta_loc = theta_pitch_eff.unsqueeze(-1) + self._builtin_tw_b + h_wave * rigid_tw
         # Transform body-frame wing pitch angle into stroke-plane frame S via Rot_X(+gamma)
-        theta_loc_s = theta_loc - cfg.stroke_plane_cant
-        theta_dot = torch.clamp((-pron_amp * down_deriv + sup_amp * up_deriv) * rigid_tw * wdot_w, -45.0, 45.0)
-        theta_ddot = torch.clamp((0.35 * (pron_amp + sup_amp) * sin_psi) * rigid_tw * (wdot_w * wdot_w), -400.0, 400.0)
+        theta_loc_s = theta_loc - self._stroke_cant
+        theta_dot = torch.clamp(h_dpsi * rigid_tw * wdot_w, -45.0, 45.0)
+        theta_ddot = torch.clamp(h_ddpsi * rigid_tw * (wdot_w * wdot_w), -400.0, 400.0)
 
         # Body rotation velocity at strip: omega_b x r_strip
         wx = self.omega[:, 0].view(b, 1, 1)
         wy = self.omega[:, 1].view(b, 1, 1)
         wz = self.omega[:, 2].view(b, 1, 1)
-        cg_z = (self.cg_offset_z - cfg.abdomen_cg_shift * torch.sin(self.abd_act[:, 0])).view(b, 1, 1)
+        cg_z_1d = self.cg_offset_z - cfg.abdomen_cg_shift * torch.sin(self.abd_act[:, 0])
+        cg_z = cg_z_1d.view(b, 1, 1)
         rx, ry, rz = px, py, pz - cg_z
 
         vx_rot = wy * rz - wz * ry
         vy_rot = wz * rx - wx * rz
         vz_rot = wx * ry - wy * rx
 
-        # Sample delayed forewing downwash for hindwings via C^1 convection speed + fractional-delay linear interpolation
-        u_fwd = torch.clamp(u_fwd_inst, min=0.0)
+        # Sample delayed forewing downwash via C^1 convection speed + fractional-delay linear interpolation
         u_fwd_smooth = (u_fwd_pos * u_fwd_pos) / (u_fwd_pos + 0.35)
-        v_hover_ind = math.sqrt(cfg.weight / (2.0 * cfg.rho * 0.22))
-        u_conv = torch.clamp(u_fwd_smooth + 0.65 * v_hover_ind, min=1.2, max=16.0)
-        delay_f = torch.clamp((cfg.tandem_gap / u_conv) / dt, 1.0, float(self.wake_ring_len - 2))
+        u_conv = torch.clamp(u_fwd_smooth + 0.65 * self._v_hover_ind, min=1.2, max=16.0)
+        delay_f = torch.clamp((cfg.tandem_gap / u_conv) / dt, 1.0, self._wake_delay_max)
         i0 = torch.floor(delay_f).long()
         w_lin = (delay_f - i0.float()).view(b, 1, 1)
         slot0 = (self.wake_ptr - i0) % self.wake_ring_len
@@ -698,13 +768,12 @@ class VectorizedDragonflySim:
         vrel_z = v_air_body[:, 2].view(b, 1, 1) - vz_rot - vz_fl
 
         # Rotate relative velocity into stroke-plane frame S via Rot_X(+gamma)
-        vrel_x_s = vrel_x
         vrel_y_s = vrel_y * cos_g - vrel_z * sin_g
         vrel_z_s = vrel_y * sin_g + vrel_z * cos_g
 
         # Resolve into chordwise cross-section plane perpendicular to wing span in frame S
         u_in = -vrel_z_s
-        w_up = vrel_y_s * cos_b - self.t_side * vrel_x_s * sin_b
+        w_up = vrel_y_s * cos_b - self.t_side * vrel_x * sin_b
         v_rel_sq = u_in * u_in + w_up * w_up + 1e-6
         v_rel = torch.sqrt(v_rel_sq)
         phi_in = torch.atan2(w_up, u_in)
@@ -713,76 +782,62 @@ class VectorizedDragonflySim:
         alpha_eff = torch.atan2(torch.sin(alpha_raw), torch.cos(alpha_raw))
 
         # Berman & Wang / Sane & Dickinson translational + LEV nonlinear polar
-        a_zero = alpha_eff - ac.alpha_zero_lift
-        cl_att = 2.0 * math.pi * self.finite_slope * ac.cl_slope_factor * torch.sin(a_zero)
-        cd_att = ac.cd0 + (cl_att * cl_att) / (math.pi * self.aspect_ratio * 0.84)
+        cl_att = self._cl_att_slope * torch.sin(alpha_eff - ac.alpha_zero_lift)
+        cd_att = ac.cd0 + (cl_att * cl_att) * self._inv_pi_ar_e
 
+        sin_a = torch.sin(alpha_eff)
         cl_lev = ac.ct_lev * torch.sin(2.0 * alpha_eff)
-        cd_lev = ac.cd0 + ac.cd_max * (torch.sin(alpha_eff) ** 2)
+        cd_lev = ac.cd0 + ac.cd_max * (sin_a * sin_a)
 
         w_stall = torch.sigmoid((torch.abs(alpha_eff) - ac.stall_angle) / ac.stall_smoothness)
         cl = (1.0 - w_stall) * cl_att + w_stall * cl_lev
         cd = (1.0 - w_stall) * cd_att + w_stall * cd_lev
 
         # UVLM-calibrated tandem phase effects (Usherwood & Lehmann swirl recovery + in-phase boost)
-        swirl_env = torch.exp(-0.5 * ((dphi_sym_deg - ac.optimal_phase_deg) / max(ac.phase_bandwidth_deg, 10.0)) ** 2)
-        inphase_env = torch.exp(-0.5 * (dphi_sym_deg / 32.0) ** 2)
+        swirl_env = torch.exp(-0.5 * ((dphi_sym_deg - ac.optimal_phase_deg) * self._inv_phase_bw) ** 2)
+        inphase_env = torch.exp(-0.5 * (dphi_sym_deg * self._inv_32) ** 2)
         swirl_drag_mult = 1.0 - (ac.swirl_recovery_gain * swirl_env * active_mask).view(b, 1, 1) * self.t_is_hind
         inphase_lift_mult = 1.0 + (ac.inphase_lift_boost * inphase_env * active_mask).view(b, 1, 1)
 
         aero_mult = self.aero_scale.view(b, 1, 1)
-        q_loc = 0.5 * cfg.rho * v_rel_sq
-        d_area = self.t_darea.unsqueeze(0)
-        chord = self.t_chord.unsqueeze(0)
-        dr = self.t_dr.unsqueeze(0)
-        tip_loss = self.t_tiploss.unsqueeze(0)
-
-        dL_trans = q_loc * d_area * cl * tip_loss * inphase_lift_mult * aero_mult
-        dD_trans = q_loc * d_area * cd * swirl_drag_mult * aero_mult
+        q_aero = (self._half_rho * v_rel_sq) * aero_mult
+        dL_trans = q_aero * self._darea_tl_b * cl * inphase_lift_mult
+        dD_trans = q_aero * self._darea_b * cd * swirl_drag_mult
 
         # Cheeseman-Bennett mirror-vortex Ground Effect cushion when h < 1.5 * wingspan
         if self.enable_ground_effect and free_flight:
             h_agl = torch.clamp(self.pos[:, 1] - 0.12, min=0.04)
-            ge_ratio = 4.0 * h_agl / cfg.total_wingspan
+            ge_ratio = h_agl * self._ge_span_inv
             k_ge = 1.0 + 0.24 / (1.0 + ge_ratio * ge_ratio)
             dL_trans = dL_trans * k_ge.view(b, 1, 1)
             self.last_ground_effect_pct = (k_ge - 1.0) * 100.0
         else:
             self.last_ground_effect_pct.zero_()
 
-        # Rotational circulation lift (Sane & Dickinson 2002) using chordwise inflow sign (frame-invariant)
+        # Rotational circulation lift (Sane & Dickinson 2002) using frame-invariant chordwise inflow:
+        # u_chord = V_rel * cos(alpha) = V_rel * cos(theta_S + phi_in) = u_in*cos(theta_S) - w_up*sin(theta_S)
         cos_th, sin_th = torch.cos(theta_loc_s), torch.sin(theta_loc_s)
-        u_chord = u_in * cos_th + w_up * sin_th
+        u_chord = u_in * cos_th - w_up * sin_th
         u_sign = torch.tanh(u_chord / 0.6)
-        dF_rot = cfg.rho * ac.c_rot * (chord * chord) * v_rel * theta_dot * dr * u_sign * tip_loss * aero_mult
+        dF_rot = torch.clamp(self._rot_coeff_b * v_rel * theta_dot * u_sign * aero_mult, -1.5, 1.5)
 
         # Potential-flow added mass normal to chord (Berman & Wang 2007: m_22 = pi/4 * rho * c^2)
-        # In stroke-plane frame S, normal flapping acceleration perpendicular to span is exactly r * beta_ddot
-        # (centripetal term r * beta_dot^2 is purely spanwise and cancels identically).
-        a_strip_n = (r * beta_ddot) * cos_th + 0.25 * chord * theta_ddot
-        dF_am = -ac.added_mass_scale * (0.25 * math.pi * cfg.rho) * (chord * chord) * a_strip_n * dr
-        dF_am = torch.clamp(dF_am, -1.5, 1.5)
-        dF_rot = torch.clamp(dF_rot, -1.5, 1.5)
+        # In stroke-plane frame S, normal flapping acceleration perpendicular to span is r * beta_ddot;
+        # mid-chord lies 0.25*c aft of the quarter-chord pitch axis, so +theta_ddot accelerates mid-chord along -n.
+        a_strip_n = (r * beta_ddot) * cos_th - 0.25 * self._chord_b * theta_ddot
+        dF_am = torch.clamp(-self._am_coeff_b * a_strip_n, -1.5, 1.5)
 
         # Project translational + unsteady forces to wing-normal and +Z_S in stroke-plane frame S
         cos_phi, sin_phi = torch.cos(phi_in), torch.sin(phi_in)
-
-        dF_n = dL_trans * cos_phi + dD_trans * sin_phi + (dF_rot + dF_am) * cos_th
-        dF_z_s = dL_trans * sin_phi - dD_trans * cos_phi - (dF_rot + dF_am) * sin_th
+        dF_unsteady = dF_rot + dF_am
+        dF_n = dL_trans * cos_phi + dD_trans * sin_phi + dF_unsteady * cos_th
+        dF_z_s = dL_trans * sin_phi - dD_trans * cos_phi - dF_unsteady * sin_th
 
         # Convert from stroke-plane frame S to Body-Frame 3D force vector via Rot_X(-gamma)
         dF_x = -self.t_side * dF_n * sin_b
         dF_y_s = dF_n * cos_b
         dF_y = dF_y_s * cos_g + dF_z_s * sin_g
         dF_z = -dF_y_s * sin_g + dF_z_s * cos_g
-
-        # Structural wing-root bending & torsional hinge moments + aeroelastic tip bend angle
-        root_bend = (r * dF_n).sum(dim=-1)                       # (B, 4) [N*m]
-        root_twist = (0.12 * chord * dF_n).sum(dim=-1)           # (B, 4) [N*m]
-        self.last_root_bending_nm = root_bend
-        self.last_root_twist_nm = root_twist
-        self.last_wing_bend_deg = torch.clamp(root_bend / 0.032, -16.0, 16.0)
-        self.last_root_load_pct = torch.clamp(torch.abs(root_bend).amax(dim=-1) / 0.45 * 100.0, 0.0, 180.0)
 
         # 4-Wing Flapping Inertial Recoil on Thorax (Newton 3rd law: F_recoil = -sum(m_w * a_cg))
         # Full 3-axis recoil torque about dynamic CG: tau_recoil = sum(r_cg x F_recoil_i)
@@ -791,13 +846,15 @@ class VectorizedDragonflySim:
             bd_w = beta_dot.squeeze(-1)
             bdd_w = beta_ddot.squeeze(-1)
             cb_w, sb_w = torch.cos(b_w), torch.sin(b_w)
-            side_w = self.t_side.squeeze(-1)
+            bd2_w = bd_w * bd_w
+            side_w = self._side_w
             rcg = self.t_wing_rcg
             mw = self.t_wing_mass
 
-            ax_cg = -side_w * rcg * (sb_w * bdd_w + cb_w * bd_w * bd_w)
-            ay_cg = rcg * cos_g * (cb_w * bdd_w - sb_w * bd_w * bd_w)
-            az_cg = -rcg * sin_g * (cb_w * bdd_w - sb_w * bd_w * bd_w)
+            rcg_ang_term = rcg * (cb_w * bdd_w - sb_w * bd2_w)
+            ax_cg = -side_w * rcg * (sb_w * bdd_w + cb_w * bd2_w)
+            ay_cg = rcg_ang_term * cos_g
+            az_cg = -rcg_ang_term * sin_g
 
             fx_i = -mw * ax_cg
             fy_i = -mw * ay_cg
@@ -808,9 +865,10 @@ class VectorizedDragonflySim:
             fz_rec = torch.clamp(fz_i.sum(dim=-1), -1.8, 1.8)
             F_recoil_b = torch.stack([fx_rec, fy_rec, fz_rec], dim=-1)
 
+            rcg_sb = rcg * sb_w
             rx_cg = side_w * (cfg.root_x + rcg * cb_w)
-            ry_cg = self.t_ymount.squeeze(-1) + rcg * sb_w * cos_g
-            rz_cg = self.t_zmount.squeeze(-1) - rcg * sb_w * sin_g - cg_z.squeeze(-1)
+            ry_cg = self._ym_w + rcg_sb * cos_g
+            rz_cg = self._zm_w - rcg_sb * sin_g - cg_z_1d.unsqueeze(-1)
 
             tau_rec_x = torch.clamp((ry_cg * fz_i - rz_cg * fy_i).sum(dim=-1), -0.18, 0.18)
             tau_rec_y = torch.clamp((rz_cg * fx_i - rx_cg * fz_i).sum(dim=-1), -0.18, 0.18)
@@ -825,8 +883,7 @@ class VectorizedDragonflySim:
         # Record forewing induced downwash into wake ring buffer for hindwings
         fore_dFy = dF_y[:, 0:2, :]
         fore_vrel = torch.clamp(v_rel[:, 0:2, :], min=1.5)
-        fore_darea = d_area[:, 0:2, :]
-        w_ind_fore = torch.clamp(fore_dFy / (2.0 * cfg.rho * fore_darea * fore_vrel), -4.0, 4.0)
+        w_ind_fore = torch.clamp(fore_dFy / (self._fore_wake_denom_b * fore_vrel), -4.0, 4.0)
         self.wake_ring[:, self.wake_ptr, :, :] = w_ind_fore
         self.wake_ptr = (self.wake_ptr + 1) % self.wake_ring_len
 
@@ -836,28 +893,29 @@ class VectorizedDragonflySim:
         tau_z = rx * dF_y - ry * dF_x
 
         # Instantaneous aerodynamic mechanical power driven by wing flapping
-        dP_strip = torch.clamp(-(dF_x * vx_fl + dF_y * vy_fl + dF_z * vz_fl), min=0.0)
-        dP_strip = dP_strip + torch.abs(dF_rot * 0.25 * chord * theta_dot)
+        # By orthogonality of Rot_X(-gamma), dF_B . v_fl_B == dF_n * r * beta_dot identically.
+        dP_strip = torch.clamp(-(dF_n * r * beta_dot), min=0.0) + torch.abs(dF_rot * 0.25 * self._chord_b * theta_dot)
 
         F_wings_b = torch.stack([dF_x.sum(dim=(1, 2)), dF_y.sum(dim=(1, 2)), dF_z.sum(dim=(1, 2))], dim=-1)
         tau_wings_b = torch.stack([tau_x.sum(dim=(1, 2)), tau_y.sum(dim=(1, 2)), tau_z.sum(dim=(1, 2))], dim=-1)
 
         # 6) Fuselage parasitic drag + Articulated 7-segment abdomen tail aerodynamics
         v_air_mag = torch.sqrt(torch.sum(v_air_body * v_air_body, dim=-1, keepdim=True) + 1e-6)
-        F_body_drag = 0.5 * cfg.rho * v_air_mag * v_air_body * self._drag_area
+        F_body_drag = self._half_rho * v_air_mag * v_air_body * self._drag_area
 
         mean_dw = torch.clamp(w_ind_fore.mean(dim=(1, 2)), -2.0, 4.0)
-        v_slip = 1.35 * v_hover_ind * hover_act
-        v_tail_z = -v_air_body[:, 2] + v_slip
+        v_slip = (1.35 * self._v_hover_ind) * hover_act
+        v_tail_z = u_fwd_inst + v_slip
         v_tail_y = v_air_body[:, 1] - 0.35 * mean_dw - self.omega[:, 0] * cfg.abdomen_arm
         v_tail_x = v_air_body[:, 0] + self.omega[:, 1] * cfg.abdomen_arm
-        v_tail_eff = torch.sqrt(v_tail_z * v_tail_z + v_tail_y * v_tail_y + v_tail_x * v_tail_x + 0.6)
+        v_tail_eff_sq = v_tail_z * v_tail_z + v_tail_y * v_tail_y + v_tail_x * v_tail_x + 0.6
 
-        q_tail = 0.5 * cfg.rho * v_tail_eff * v_tail_eff * cfg.abdomen_area
-        alpha_tail_p = torch.clamp(torch.atan2(v_tail_y, torch.clamp(v_tail_z, min=0.5)) - self.abd_act[:, 0], -0.7, 0.7)
-        alpha_tail_y = torch.clamp(torch.atan2(v_tail_x, torch.clamp(v_tail_z, min=0.5)) - self.abd_act[:, 1], -0.7, 0.7)
-        F_tail_y = q_tail * 2.4 * alpha_tail_p
-        F_tail_x = q_tail * 2.8 * alpha_tail_y
+        q_tail = self._tail_q_coeff * v_tail_eff_sq
+        v_tail_z_safe = torch.clamp(v_tail_z, min=0.5)
+        alpha_tail_p = torch.clamp(torch.atan2(v_tail_y, v_tail_z_safe) - self.abd_act[:, 0], -0.7, 0.7)
+        alpha_tail_y = torch.clamp(torch.atan2(v_tail_x, v_tail_z_safe) - self.abd_act[:, 1], -0.7, 0.7)
+        F_tail_y = q_tail * (2.4 * alpha_tail_p)
+        F_tail_x = q_tail * (2.8 * alpha_tail_y)
         F_tail_b = torch.stack([F_tail_x, F_tail_y, self._zero_b], dim=-1)
 
         tau_tail_b = torch.stack(
@@ -876,24 +934,27 @@ class VectorizedDragonflySim:
         self.last_force_body = F_total_b
         self.last_torque_body = tau_total_b
 
-        # 7) 6-DoF Rigid-Body Integration + Branchless Spring-Damper Landing Gear Contact
+        # 7) 6-DoF Rigid-Body Integration + Branchless Singularity-Free Landing Gear Contact
         mass_eff = (cfg.mass * self.mass_scale).unsqueeze(-1)
         F_total_w = torch.bmm(R, F_total_b.unsqueeze(-1)).squeeze(-1)
 
-        on_ground = (self.pos[:, 1] <= 0.125) & free_flight
-        self.last_on_ground = on_ground
-
         if free_flight:
+            on_ground = self.pos[:, 1] <= 0.125
+            self.last_on_ground = on_ground
             on_g_f = on_ground.float()
+
             pen = torch.clamp(0.125 - self.pos[:, 1], min=0.0)
             fn_gear = torch.clamp(110.0 * pen - 11.0 * self.vel[:, 1], min=0.0) * on_g_f
             fx_gear = -torch.clamp(3.2 * self.vel[:, 0], -1.8, 1.8) * on_g_f
             fz_gear = -torch.clamp(3.2 * self.vel[:, 2], -1.8, 1.8) * on_g_f
             F_gear_w = torch.stack([fx_gear, fn_gear, fz_gear], dim=-1)
 
-            p_u, r_r, _ = quat_to_euler_yxz(self.quat)
-            tau_gx = (0.14 * (p_u - 0.08) - 0.015 * self.omega[:, 0]) * on_g_f
-            tau_gz = (-0.14 * r_r - 0.015 * self.omega[:, 2]) * on_g_f
+            # Singularity-free uprighting torque via body-frame world-up vector R[:, 1, :]:
+            # Exact small-angle match to pitch_err = sin(p_u - 0.08), roll_err = r_r * cos(0.08)
+            pitch_err = R[:, 1, 2] * self._gear_cos_pref - R[:, 1, 1] * self._gear_sin_pref
+            roll_err = R[:, 1, 0] * self._gear_cos_pref
+            tau_gx = (0.14 * pitch_err - 0.015 * self.omega[:, 0]) * on_g_f
+            tau_gz = (-0.14 * roll_err - 0.015 * self.omega[:, 2]) * on_g_f
             tau_gear_b = torch.stack([tau_gx, self._zero_b, tau_gz], dim=-1)
 
             F_gear_b = torch.bmm(Rt, F_gear_w.unsqueeze(-1)).squeeze(-1)
@@ -924,10 +985,11 @@ class VectorizedDragonflySim:
             dq = torch.cat([dq_w, dq_xyz], dim=-1)
             self.quat = quat_normalize(quat_mul(self.quat, dq))
         else:
+            self.last_on_ground.zero_()
             # Accelerometer reading in body frame (specific force = R^T (a_w - g_w))
             self.last_body_accel = F_total_b / mass_eff
 
-        # 8) Store telemetry & update 500 Hz onboard IMU anti-aliasing LPF (alias-free in-place copies)
+        # 8) Update 500 Hz onboard IMU anti-aliasing LPF (alias-free in-place copies)
         w_y0 = (
             self._lpf_b0 * self.omega
             + self._lpf_b1 * self._imu_w_x1
@@ -954,44 +1016,51 @@ class VectorizedDragonflySim:
         self._imu_a_y1.copy_(a_y0)
         self.imu_accel_filt.copy_(a_y0)
 
-        aoa_deg = alpha_eff * RAD2DEG
+        # Always update lightweight scalar telemetry used by controllers & RL rewards
+        aoa_abs_deg = torch.abs(alpha_eff) * RAD2DEG
         stall_aoa_thresh = (18.0 + 24.0 * hover_act).view(b, 1, 1)
-        stalled = (torch.abs(aoa_deg) > stall_aoa_thresh) & (u_fwd.view(b, 1, 1) > 2.4)
-
-        lift_fore_b = dF_y[:, 0:2, :].sum(dim=(1, 2))
-        lift_hind_b = dF_y[:, 2:4, :].sum(dim=(1, 2))
+        stalled = (aoa_abs_deg > stall_aoa_thresh) & (u_fwd_inst.view(b, 1, 1) > 2.4)
         self.last_lift_total = F_total_w[:, 1]
-        self.last_lift_fore = lift_fore_b
-        self.last_lift_hind = lift_hind_b
+        self.last_lift_fore = dF_y[:, 0:2, :].sum(dim=(1, 2))
+        self.last_lift_hind = dF_y[:, 2:4, :].sum(dim=(1, 2))
         self.last_thrust = F_wings_b[:, 2] + F_body_drag[:, 2]
         self.last_power = dP_strip.sum(dim=(1, 2))
-        self.last_max_aoa_deg = torch.abs(aoa_deg).amax(dim=(1, 2))
         self.last_stall_ratio = stalled.float().mean(dim=(1, 2))
         self.last_wake_dw = w_wake[:, 2:4, :].mean(dim=(1, 2))
-        self.last_strip_forces = torch.stack([dF_x, dF_y, dF_z], dim=-1)
-        self.last_strip_aoa_deg = aoa_deg
-        self.last_strip_stalled = stalled
+
+        if compute_telemetry:
+            # Structural wing-root bending & torsional hinge moments + aeroelastic tip bend angle
+            root_bend = (r * dF_n).sum(dim=-1)
+            self.last_root_bending_nm = root_bend
+            self.last_root_twist_nm = (0.12 * self._chord_b * dF_n).sum(dim=-1)
+            self.last_wing_bend_deg = torch.clamp(root_bend * (1.0 / 0.032), -16.0, 16.0)
+            self.last_root_load_pct = torch.clamp(torch.abs(root_bend).amax(dim=-1) * (100.0 / 0.45), 0.0, 180.0)
+
+            self.last_max_aoa_deg = aoa_abs_deg.amax(dim=(1, 2))
+            self.last_strip_forces = torch.stack([dF_x, dF_y, dF_z], dim=-1)
+            self.last_strip_aoa_deg = alpha_eff * RAD2DEG
+            self.last_strip_stalled = stalled
 
         # 9) 2S 7.4V 450mAh LiPo + Brushless ESC + Servo Electrical & Thermal Model
-        p_aero_now = self.last_power
-        p_servo = 0.65 + 2.4 * torch.abs(self.theta_act).mean(dim=-1)
-        p_elec = p_aero_now / 0.72 + p_servo + 1.40  # motor/ESC eta=72%, avionics=1.4W
-        v_oc = 6.60 + 1.75 * self.batt_soc
-        r_int = 0.085
-        disc = torch.clamp(v_oc * v_oc - 4.0 * r_int * p_elec, min=0.0)
-        curr_a = torch.clamp((v_oc - torch.sqrt(disc)) / (2.0 * r_int), 0.1, 14.0)
-        v_load = torch.clamp(v_oc - curr_a * r_int, 6.0, 8.40)
-        dmah = curr_a * 1000.0 * (dt / 3600.0)
-        self.batt_mah_used = torch.clamp(self.batt_mah_used + dmah, 0.0, self.batt_cap_mah)
-        self.batt_soc = torch.clamp(1.0 - self.batt_mah_used / self.batt_cap_mah, 0.0, 1.0)
-        self.batt_voltage_v = v_load
-        self.batt_current_a = curr_a
-        self.elec_power_w = p_elec
-        p_loss = p_elec * 0.28
-        t_eq = 26.0 + 3.2 * p_loss
-        self.motor_temp_c = self.motor_temp_c + (t_eq - self.motor_temp_c) * (dt / 35.0)
-        rem_mah = torch.clamp(self.batt_cap_mah - self.batt_mah_used, min=0.0)
-        self.endurance_min = torch.clamp((rem_mah / 1000.0) / torch.clamp(curr_a, min=0.15) * 60.0, 0.0, 45.0)
+        if update_battery:
+            p_aero_now = self.last_power
+            p_servo = 0.65 + 2.4 * torch.abs(self.theta_act).mean(dim=-1)
+            p_elec = p_aero_now * (1.0 / 0.72) + p_servo + 1.40  # motor/ESC eta=72%, avionics=1.4W
+            v_oc = 6.60 + 1.75 * self.batt_soc
+            r_int = 0.085
+            disc = torch.clamp(v_oc * v_oc - (4.0 * r_int) * p_elec, min=0.0)
+            curr_a = torch.clamp((v_oc - torch.sqrt(disc)) * (1.0 / (2.0 * r_int)), 0.1, 14.0)
+            v_load = torch.clamp(v_oc - curr_a * r_int, 6.0, 8.40)
+            dmah = curr_a * self._dmah_scale
+            self.batt_mah_used = torch.clamp(self.batt_mah_used + dmah, 0.0, self.batt_cap_mah)
+            self.batt_soc = torch.clamp(1.0 - self.batt_mah_used / self.batt_cap_mah, 0.0, 1.0)
+            self.batt_voltage_v = v_load
+            self.batt_current_a = curr_a
+            self.elec_power_w = p_elec
+            t_eq = 26.0 + (3.2 * 0.28) * p_elec
+            self.motor_temp_c = self.motor_temp_c + (t_eq - self.motor_temp_c) * self._motor_therm_alpha
+            rem_mah = torch.clamp(self.batt_cap_mah - self.batt_mah_used, min=0.0)
+            self.endurance_min = torch.clamp((rem_mah * 0.06) / torch.clamp(curr_a, min=0.15), 0.0, 45.0)
 
         return {
             "force_body": F_total_b,

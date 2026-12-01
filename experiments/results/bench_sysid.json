@@ -21,13 +21,13 @@
     "swirl_recovery_gain": 0.18
   },
   "loadcell_identified": {
-    "cl_slope_factor": 0.8859,
-    "ct_lev": 1.9321,
-    "wake_downwash_gain": 0.4817,
-    "swirl_recovery_gain": 0.1957,
+    "cl_slope_factor": 0.8847,
+    "ct_lev": 1.936,
+    "wake_downwash_gain": 0.4838,
+    "swirl_recovery_gain": 0.202,
     "lift_rmse_N": 0.02,
-    "power_rmse_W": 0.2271,
-    "r2_lift": 0.99913,
+    "power_rmse_W": 0.2338,
+    "r2_lift": 0.99898,
     "n_operating_points": 12
   },
   "recommended_dr_bounds": {

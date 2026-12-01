@@ -45,12 +45,13 @@ class AeroCalibration:
     stall_angle: float = 16.5 * DEG2RAD
     stall_smoothness: float = 3.5 * DEG2RAD
 
-    # Rotational circulation (Sane & Dickinson 2002: C_R = pi * (0.75 - x_hat_0))
-    c_rot: float = 1.57               # Rotational lift coefficient (x_hat_0 = 0.25 -> 0.5*pi)
+    # Rotational circulation (3D finite-wing & Theodorsen wake-lag effective coefficient:
+    # 2D inviscid pi*(0.75 - x_hat_0) = pi/2 scaled by |C(k)| ~ 0.55 and AR/(AR+2) ~ 0.76)
+    c_rot: float = 0.65
     c_rot_drag: float = 0.25          # Rotational damping factor
 
-    # Added mass scaling (1.0 = theoretical potential-flow flat plate pi/4 * rho * c^2)
-    added_mass_scale: float = 0.85
+    # 3D finite-wing effective added-mass scaling (tapered wing tip relief & viscous shedding)
+    added_mass_scale: float = 0.45
 
     # Forewing -> Hindwing tandem wake interaction (calibrated against UVLM!)
     wake_downwash_gain: float = 0.46  # Fraction of forewing induced downwash impinging on hindwing
