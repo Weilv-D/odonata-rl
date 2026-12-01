@@ -19,10 +19,45 @@ Implements:
 from __future__ import annotations
 
 import math
-from typing import Dict, Optional, Tuple
+import os
+from typing import Callable, Dict, Optional, Tuple
 import torch
 
 from .config import OdonataConfig, DEG2RAD, RAD2DEG
+
+
+def _has_triton() -> bool:
+    try:
+        import triton  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def compile_cuda_kernel(fn: Callable, force_mode: Optional[str] = None) -> Tuple[Optional[Callable], str]:
+    """Compile a pure-functional CUDA kernel with automatic Linux-Triton / Windows-CUDAGraphs selection.
+
+    Controlled by `UBET_COMPILE_MODE` env var (`auto` | `reduce-overhead` | `cudagraphs` | `off`).
+    Returns `(compiled_fn_or_None, mode_used)`.
+    """
+    mode = (force_mode or os.environ.get("UBET_COMPILE_MODE", "auto")).strip().lower()
+    if mode in ("off", "eager", "0", "false", "none"):
+        return None, "eager"
+    if mode == "auto":
+        mode = "reduce-overhead" if _has_triton() else "cudagraphs"
+    try:
+        if mode == "reduce-overhead":
+            return torch.compile(fn, mode="reduce-overhead"), "reduce-overhead"
+        if mode == "cudagraphs":
+            return torch.compile(fn, backend="cudagraphs"), "cudagraphs"
+        return torch.compile(fn, mode=mode), mode
+    except Exception:
+        if mode != "cudagraphs":
+            try:
+                return torch.compile(fn, backend="cudagraphs"), "cudagraphs"
+            except Exception:
+                return None, "eager"
+        return None, "eager"
 
 
 def quat_normalize(q: torch.Tensor) -> torch.Tensor:
@@ -121,11 +156,21 @@ class VectorizedDragonflySim:
         num_envs: int = 1,
         dt: float = 0.002,
         device: str | torch.device = "cpu",
+        use_compile: Optional[bool] = None,
     ) -> None:
         self.cfg = cfg
         self.num_envs = num_envs
         self.dt = dt
         self.device = torch.device(device)
+        self._use_compile = (
+            bool(use_compile)
+            if use_compile is not None
+            else (self.device.type == "cuda" and num_envs >= 256)
+        )
+        self._compile_mode_active: str = "eager"
+        self._compile_force_mode: Optional[str] = None
+        self._raw_kernels: Dict[Tuple[bool, bool, bool], Callable] = {}
+        self._compiled_kernels: Dict[Tuple[bool, bool, bool], Callable] = {}
 
         # Precompute blade-element geometry tensors for all 4 wings x n_strips
         # Wing ordering: 0=FL(fore,+1), 1=FR(fore,-1), 2=HL(hind,+1), 3=HR(hind,-1)
@@ -273,6 +318,9 @@ class VectorizedDragonflySim:
         self._b_idx = torch.arange(self.num_envs, dtype=torch.long, device=dev)
         self._zero_b = torch.zeros((self.num_envs,), dtype=torch.float32, device=dev)
         self._zero_b3 = torch.zeros((self.num_envs, 3), dtype=torch.float32, device=dev)
+        self._zero_fore_wake = torch.zeros((self.num_envs, 2, self.n_strips), dtype=torch.float32, device=dev)
+        self._wake_ptr_t = torch.zeros((), dtype=torch.long, device=dev)
+        self._noise_buf = torch.empty((self.num_envs, 3), dtype=torch.float32, device=dev)
 
         # 1st-order LPF coefficient for hover-to-cruise feathering airspeed (tau = 0.20 s)
         # Attenuates 12-16.5 Hz longitudinal recoil oscillations to prevent half-wave rectification bias
@@ -550,6 +598,579 @@ class VectorizedDragonflySim:
         )
         return self.wind_base + self.wind_turb + self.wind_gust
 
+    def _get_compiled_fast_kernel(
+        self,
+        enable_boundary_shear: bool,
+        enable_ground_effect: bool,
+        enable_inertial_recoil: bool,
+    ):
+        """Lazily build and compile a pure-functional CUDA Graph kernel for the fast free-flight substep."""
+        key = (enable_boundary_shear, enable_ground_effect, enable_inertial_recoil)
+        cached = self._compiled_kernels.get(key)
+        if cached is not None:
+            return cached
+
+        cfg = self.cfg
+        ac = cfg.aero
+        dt = self.dt
+        b = self.num_envs
+        wake_ring_len = self.wake_ring_len
+
+        freq_min = float(cfg.freq_min)
+        freq_max = float(cfg.freq_max)
+        dphi_min = float(cfg.dphi_min)
+        dphi_max = float(cfg.dphi_max)
+        root_x = float(cfg.root_x)
+        tandem_gap = float(cfg.tandem_gap)
+        abd_cg_shift = float(cfg.abdomen_cg_shift)
+        abd_arm = float(cfg.abdomen_arm)
+        mass_nom = float(cfg.mass)
+        feather_freq_ref = float(cfg.feather_freq_ref)
+        feather_amp_nom = float(cfg.feather_amp_nom)
+
+        servo_tau = float(ac.servo_tau)
+        pll_gain = float(ac.pll_gain)
+        wake_dw_gain = float(ac.wake_downwash_gain)
+        alpha_zl = float(ac.alpha_zero_lift)
+        cd0 = float(ac.cd0)
+        ct_lev = float(ac.ct_lev)
+        cd_max = float(ac.cd_max)
+        stall_angle = float(ac.stall_angle)
+        stall_smooth = float(ac.stall_smoothness)
+        opt_phase = float(ac.optimal_phase_deg)
+        swirl_gain = float(ac.swirl_recovery_gain)
+        inphase_boost = float(ac.inphase_lift_boost)
+
+        two_pi = self._two_pi
+        cos_g = self._cos_g
+        sin_g = self._sin_g
+        stroke_cant = self._stroke_cant
+        v_hover_ind = self._v_hover_ind
+        k_motor = self._k_motor
+        omega_h_max = self._omega_h_max
+        cl_att_slope = self._cl_att_slope
+        inv_pi_ar_e = self._inv_pi_ar_e
+        inv_phase_bw = self._inv_phase_bw
+        inv_32 = self._inv_32
+        half_rho = self._half_rho
+        tail_q_coeff = self._tail_q_coeff
+        ge_span_inv = self._ge_span_inv
+        hover_sup_extra = self._hover_sup_extra
+        gear_cos_pref = self._gear_cos_pref
+        gear_sin_pref = self._gear_sin_pref
+        feath_lpf_alpha = self._feath_lpf_alpha
+        wake_delay_max = self._wake_delay_max
+
+        lpf_b0 = self._lpf_b0
+        lpf_b1 = self._lpf_b1
+        lpf_b2 = self._lpf_b2
+        lpf_a1 = self._lpf_a1
+        lpf_a2 = self._lpf_a2
+
+        r_b = self._r_b
+        chord_b = self._chord_b
+        darea_b = self._darea_b
+        darea_tl_b = self._darea_tl_b
+        zqc_b = self._zqc_b
+        builtin_tw_b = self._builtin_tw_b
+        rigid_tw_b = self._rigid_tw_b
+        rot_coeff_b = self._rot_coeff_b
+        am_coeff_b = self._am_coeff_b
+        fore_wake_denom_b = self._fore_wake_denom_b
+        t_side = self.t_side
+        t_is_hind = self.t_is_hind
+        t_zmount = self.t_zmount
+        t_ymount = self.t_ymount
+        t_base_dih = self.t_base_dih
+        t_amp_nom = self.t_amp_nom
+        side_w = self._side_w
+        ym_w = self._ym_w
+        zm_w = self._zm_w
+        inertia_vec = self.inertia_vec
+        t_wing_mass = self.t_wing_mass
+        t_wing_rcg = self.t_wing_rcg
+        axis_scale = self._axis_scale
+        drag_area = self._drag_area
+        rot_damp_coeff = self._rot_damp_coeff
+        gravity_w = self._gravity_w
+        b_idx = self._b_idx
+        zero_b = self._zero_b
+        zero_b3 = self._zero_b3
+        zero_fore_wake = self._zero_fore_wake
+
+        def _step_kernel(
+            cmd: torch.Tensor,
+            delayed_6: torch.Tensor,
+            wake_ptr_t: torch.Tensor,
+            wake_ring: torch.Tensor,
+            f_act: torch.Tensor,
+            theta_act: torch.Tensor,
+            abd_act: torch.Tensor,
+            psi_f: torch.Tensor,
+            psi_h: torch.Tensor,
+            sim_time: torch.Tensor,
+            wind_base: torch.Tensor,
+            wind_turb: torch.Tensor,
+            wind_gust: torch.Tensor,
+            turb_sigma: torch.Tensor,
+            pos: torch.Tensor,
+            vel: torch.Tensor,
+            quat: torch.Tensor,
+            omega: torch.Tensor,
+            u_fwd_filt: torch.Tensor,
+            mass_scale: torch.Tensor,
+            aero_scale: torch.Tensor,
+            wake_scale: torch.Tensor,
+            cg_offset_z: torch.Tensor,
+            servo_tau_scale: torch.Tensor,
+            servo_health: torch.Tensor,
+            servo_stuck_val: torch.Tensor,
+            imu_w_x1: torch.Tensor,
+            imu_w_x2: torch.Tensor,
+            imu_w_y1: torch.Tensor,
+            imu_w_y2: torch.Tensor,
+            imu_a_x1: torch.Tensor,
+            imu_a_x2: torch.Tensor,
+            imu_a_y1: torch.Tensor,
+            imu_a_y2: torch.Tensor,
+            noise_turb: torch.Tensor,
+        ):
+            f_cmd = torch.clamp(cmd[:, 0], freq_min, freq_max)
+            dphi_cmd_rad = torch.clamp(cmd[:, 1], dphi_min, dphi_max) * DEG2RAD
+
+            eff_theta_cmd = servo_health * delayed_6[:, 0:4] + (1.0 - servo_health) * servo_stuck_val
+            eff_abd_cmd = delayed_6[:, 4:6]
+
+            f_act_n = f_act + (f_cmd - f_act) * k_motor
+            tau_servo = torch.clamp(servo_tau * servo_tau_scale, min=0.005).unsqueeze(-1)
+            k_servo = 1.0 - torch.exp(-dt / tau_servo)
+            theta_act_n = theta_act + (eff_theta_cmd - theta_act) * k_servo
+            abd_act_n = abd_act + (eff_abd_cmd - abd_act) * k_servo
+
+            omega_base = two_pi * f_act_n
+            dphi_err = dphi_cmd_rad - (psi_h - psi_f)
+            phase_err = torch.atan2(torch.sin(dphi_err), torch.cos(dphi_err))
+            active_mask = (f_act_n > 0.25).float()
+            omega_f = omega_base
+            omega_h = torch.clamp(omega_base + active_mask * pll_gain * phase_err, min=0.0, max=omega_h_max)
+
+            psi_f_n = torch.remainder(psi_f + omega_f * dt, two_pi)
+            psi_h_n = torch.remainder(psi_h + omega_h * dt, two_pi)
+            sim_time_n = sim_time + dt
+
+            dphi_actual_rad = torch.remainder(psi_h_n - psi_f_n, two_pi)
+            dphi_sym_deg = torch.where(
+                dphi_actual_rad > math.pi,
+                (two_pi - dphi_actual_rad) * RAD2DEG,
+                dphi_actual_rad * RAD2DEG,
+            )
+
+            v_speed = torch.clamp(torch.linalg.norm(vel, dim=-1, keepdim=True), min=2.0)
+            alpha_w = torch.exp((-dt * 0.25) * v_speed)
+            sigma = turb_sigma.unsqueeze(-1)
+            wind_turb_n = (
+                alpha_w * wind_turb
+                + torch.sqrt(torch.clamp(1.0 - alpha_w * alpha_w, min=0.0)) * sigma * axis_scale * noise_turb
+            )
+            if enable_boundary_shear:
+                h_ref = torch.clamp(pos[:, 1], 0.25, 12.0)
+                shear_fac = (h_ref * 0.5).pow(0.15).unsqueeze(-1)
+                wind_w = wind_base * shear_fac + wind_turb_n + wind_gust
+            else:
+                wind_w = wind_base + wind_turb_n + wind_gust
+
+            R = quat_to_rotmat(quat)
+            Rt = R.transpose(-1, -2)
+            v_air_world = wind_w - vel
+            v_air_body = torch.bmm(Rt, v_air_world.unsqueeze(-1)).squeeze(-1)
+
+            psi_w = torch.stack([psi_f_n, psi_f_n, psi_h_n, psi_h_n], dim=-1).unsqueeze(-1)
+            wdot_w = torch.stack([omega_f, omega_f, omega_h, omega_h], dim=-1).unsqueeze(-1)
+
+            u_fwd_inst = -v_air_body[:, 2]
+            u_fwd_filt_n = u_fwd_filt + (u_fwd_inst - u_fwd_filt) * feath_lpf_alpha
+            u_fwd_pos = torch.clamp(u_fwd_filt_n, min=0.0)
+            cruise_w = 1.0 - torch.exp(-((u_fwd_pos * 0.4) ** 2))
+
+            amp_scale = torch.clamp(f_act_n / 2.2, 0.0, 1.0).view(b, 1, 1)
+            amp_gain = (1.10 - 0.45 * cruise_w).view(b, 1)
+            amp_mod = torch.clamp(1.0 + amp_gain * theta_act_n, 0.48, 1.55).unsqueeze(-1)
+            amp_eff = t_amp_nom * amp_scale * amp_mod
+
+            cos_psi = torch.cos(psi_w)
+            sin_psi = torch.sin(psi_w)
+            beta = t_base_dih + amp_eff * cos_psi
+            beta_dot = -amp_eff * wdot_w * sin_psi
+            beta_ddot = -amp_eff * (wdot_w * wdot_w) * cos_psi
+
+            cos_b = torch.cos(beta)
+            sin_b = torch.sin(beta)
+            r_sin_b = r_b * sin_b
+            r_cos_b = r_b * cos_b
+            px = t_side * (root_x + r_cos_b)
+            py = t_ymount + r_sin_b * cos_g
+            pz = t_zmount - r_sin_b * sin_g + zqc_b
+
+            r_cos_b_bdot = r_cos_b * beta_dot
+            vx_fl = -t_side * r_sin_b * beta_dot
+            vy_fl = r_cos_b_bdot * cos_g
+            vz_fl = -r_cos_b_bdot * sin_g
+
+            freq_ratio = torch.clamp(f_act_n / feather_freq_ref, 0.0, 1.15)
+            hover_act = torch.clamp(f_act_n * 0.125, 0.0, 1.0)
+            pron_amp = (feather_amp_nom * freq_ratio * cruise_w).view(b, 1, 1)
+            sup_amp = (feather_amp_nom * freq_ratio + hover_sup_extra * (1.0 - cruise_w) * hover_act).view(b, 1, 1)
+
+            c_eta = (2.0 * (1.0 - cruise_w) + 0.5 * cruise_w).view(b, 1, 1)
+            inv_tanh_c = 1.0 / torch.tanh(c_eta)
+            t_eta = torch.tanh(c_eta * sin_psi)
+            sech2_eta = 1.0 - t_eta * t_eta
+            eta = t_eta * inv_tanh_c
+            scale_eta = c_eta * inv_tanh_c
+            eta_dpsi = scale_eta * sech2_eta * cos_psi
+            eta_ddpsi = -scale_eta * sech2_eta * (sin_psi + 2.0 * c_eta * t_eta * (cos_psi * cos_psi))
+
+            p_sum_half = 0.5 * (pron_amp + sup_amp)
+            p_diff_half = 0.5 * (sup_amp - pron_amp)
+            h_wave = p_diff_half - p_sum_half * eta
+            h_dpsi = -p_sum_half * eta_dpsi
+            h_ddpsi = -p_sum_half * eta_ddpsi
+
+            theta_pitch_eff = theta_act_n * (0.22 + 0.78 * cruise_w).view(b, 1)
+            theta_loc = theta_pitch_eff.unsqueeze(-1) + builtin_tw_b + h_wave * rigid_tw_b
+            theta_loc_s = theta_loc - stroke_cant
+            theta_dot = torch.clamp(h_dpsi * rigid_tw_b * wdot_w, -45.0, 45.0)
+            theta_ddot = torch.clamp(h_ddpsi * rigid_tw_b * (wdot_w * wdot_w), -400.0, 400.0)
+
+            wx = omega[:, 0].view(b, 1, 1)
+            wy = omega[:, 1].view(b, 1, 1)
+            wz = omega[:, 2].view(b, 1, 1)
+            cg_z_1d = cg_offset_z - abd_cg_shift * torch.sin(abd_act_n[:, 0])
+            cg_z = cg_z_1d.view(b, 1, 1)
+            rx, ry, rz = px, py, pz - cg_z
+
+            vx_rot = wy * rz - wz * ry
+            vy_rot = wz * rx - wx * rz
+            vz_rot = wx * ry - wy * rx
+
+            u_fwd_smooth = (u_fwd_pos * u_fwd_pos) / (u_fwd_pos + 0.35)
+            u_conv = torch.clamp(u_fwd_smooth + 0.65 * v_hover_ind, min=1.2, max=16.0)
+            delay_f = torch.clamp((tandem_gap / u_conv) / dt, 1.0, wake_delay_max)
+            i0 = torch.floor(delay_f).long()
+            w_lin = (delay_f - i0.float()).view(b, 1, 1)
+            slot0 = (wake_ptr_t - i0) % wake_ring_len
+            slot1 = (wake_ptr_t - (i0 + 1)) % wake_ring_len
+            delayed_fore_dw = (1.0 - w_lin) * wake_ring[b_idx, slot0] + w_lin * wake_ring[b_idx, slot1]
+
+            dw_gain = (wake_dw_gain * wake_scale).view(b, 1, 1)
+            hind_dw = torch.clamp(delayed_fore_dw * dw_gain, -3.5, 3.5)
+            w_wake = torch.cat([zero_fore_wake, hind_dw], dim=1)
+
+            vrel_x = v_air_body[:, 0].view(b, 1, 1) - vx_rot - vx_fl
+            vrel_y = v_air_body[:, 1].view(b, 1, 1) - vy_rot - vy_fl - w_wake
+            vrel_z = v_air_body[:, 2].view(b, 1, 1) - vz_rot - vz_fl
+
+            vrel_y_s = vrel_y * cos_g - vrel_z * sin_g
+            vrel_z_s = vrel_y * sin_g + vrel_z * cos_g
+
+            u_in = -vrel_z_s
+            w_up = vrel_y_s * cos_b - t_side * vrel_x * sin_b
+            v_rel_sq = u_in * u_in + w_up * w_up + 1e-6
+            v_rel = torch.sqrt(v_rel_sq)
+            phi_in = torch.atan2(w_up, u_in)
+
+            alpha_raw = theta_loc_s + phi_in
+            alpha_eff = torch.atan2(torch.sin(alpha_raw), torch.cos(alpha_raw))
+
+            cl_att = cl_att_slope * torch.sin(alpha_eff - alpha_zl)
+            cd_att = cd0 + (cl_att * cl_att) * inv_pi_ar_e
+            sin_a = torch.sin(alpha_eff)
+            cl_lev = ct_lev * torch.sin(2.0 * alpha_eff)
+            cd_lev = cd0 + cd_max * (sin_a * sin_a)
+
+            w_stall = torch.sigmoid((torch.abs(alpha_eff) - stall_angle) / stall_smooth)
+            cl = (1.0 - w_stall) * cl_att + w_stall * cl_lev
+            cd = (1.0 - w_stall) * cd_att + w_stall * cd_lev
+
+            swirl_env = torch.exp(-0.5 * ((dphi_sym_deg - opt_phase) * inv_phase_bw) ** 2)
+            inphase_env = torch.exp(-0.5 * (dphi_sym_deg * inv_32) ** 2)
+            swirl_drag_mult = 1.0 - (swirl_gain * swirl_env * active_mask).view(b, 1, 1) * t_is_hind
+            inphase_lift_mult = 1.0 + (inphase_boost * inphase_env * active_mask).view(b, 1, 1)
+
+            aero_mult = aero_scale.view(b, 1, 1)
+            q_aero = (half_rho * v_rel_sq) * aero_mult
+            dL_trans = q_aero * darea_tl_b * cl * inphase_lift_mult
+            dD_trans = q_aero * darea_b * cd * swirl_drag_mult
+
+            if enable_ground_effect:
+                h_agl = torch.clamp(pos[:, 1] - 0.12, min=0.04)
+                ge_ratio = h_agl * ge_span_inv
+                k_ge = 1.0 + 0.24 / (1.0 + ge_ratio * ge_ratio)
+                dL_trans = dL_trans * k_ge.view(b, 1, 1)
+                ge_pct = (k_ge - 1.0) * 100.0
+            else:
+                ge_pct = zero_b
+
+            cos_th, sin_th = torch.cos(theta_loc_s), torch.sin(theta_loc_s)
+            u_chord = u_in * cos_th - w_up * sin_th
+            u_sign = torch.tanh(u_chord / 0.6)
+            dF_rot = torch.clamp(rot_coeff_b * v_rel * theta_dot * u_sign * aero_mult, -1.5, 1.5)
+
+            a_strip_n = (r_b * beta_ddot) * cos_th - 0.25 * chord_b * theta_ddot
+            dF_am = torch.clamp(-am_coeff_b * a_strip_n, -1.5, 1.5)
+
+            cos_phi, sin_phi = torch.cos(phi_in), torch.sin(phi_in)
+            dF_unsteady = dF_rot + dF_am
+            dF_n = dL_trans * cos_phi + dD_trans * sin_phi + dF_unsteady * cos_th
+            dF_z_s = dL_trans * sin_phi - dD_trans * cos_phi - dF_unsteady * sin_th
+
+            dF_x = -t_side * dF_n * sin_b
+            dF_y_s = dF_n * cos_b
+            dF_y = dF_y_s * cos_g + dF_z_s * sin_g
+            dF_z = -dF_y_s * sin_g + dF_z_s * cos_g
+
+            if enable_inertial_recoil:
+                b_w = beta.squeeze(-1)
+                bd_w = beta_dot.squeeze(-1)
+                bdd_w = beta_ddot.squeeze(-1)
+                cb_w, sb_w = torch.cos(b_w), torch.sin(b_w)
+                bd2_w = bd_w * bd_w
+                rcg_ang_term = t_wing_rcg * (cb_w * bdd_w - sb_w * bd2_w)
+                ax_cg = -side_w * t_wing_rcg * (sb_w * bdd_w + cb_w * bd2_w)
+                ay_cg = rcg_ang_term * cos_g
+                az_cg = -rcg_ang_term * sin_g
+                fx_i = -t_wing_mass * ax_cg
+                fy_i = -t_wing_mass * ay_cg
+                fz_i = -t_wing_mass * az_cg
+                fx_rec = torch.clamp(fx_i.sum(dim=-1), -1.8, 1.8)
+                fy_rec = torch.clamp(fy_i.sum(dim=-1), -2.5, 2.5)
+                fz_rec = torch.clamp(fz_i.sum(dim=-1), -1.8, 1.8)
+                F_recoil_b = torch.stack([fx_rec, fy_rec, fz_rec], dim=-1)
+
+                rcg_sb = t_wing_rcg * sb_w
+                rx_cg = side_w * (root_x + t_wing_rcg * cb_w)
+                ry_cg = ym_w + rcg_sb * cos_g
+                rz_cg = zm_w - rcg_sb * sin_g - cg_z_1d.unsqueeze(-1)
+                tau_rec_x = torch.clamp((ry_cg * fz_i - rz_cg * fy_i).sum(dim=-1), -0.18, 0.18)
+                tau_rec_y = torch.clamp((rz_cg * fx_i - rx_cg * fz_i).sum(dim=-1), -0.18, 0.18)
+                tau_rec_z = torch.clamp((rx_cg * fy_i - ry_cg * fx_i).sum(dim=-1), -0.18, 0.18)
+                tau_recoil_b = torch.stack([tau_rec_x, tau_rec_y, tau_rec_z], dim=-1)
+            else:
+                F_recoil_b = zero_b3
+                tau_recoil_b = zero_b3
+                fy_rec = zero_b
+
+            fore_dFy = dF_y[:, 0:2, :]
+            fore_vrel = torch.clamp(v_rel[:, 0:2, :], min=1.5)
+            w_ind_fore = torch.clamp(fore_dFy / (fore_wake_denom_b * fore_vrel), -4.0, 4.0)
+
+            tau_x = ry * dF_z - rz * dF_y
+            tau_y = rz * dF_x - rx * dF_z
+            tau_z = rx * dF_y - ry * dF_x
+
+            dP_strip = torch.clamp(-(dF_n * r_b * beta_dot), min=0.0) + torch.abs(dF_rot * 0.25 * chord_b * theta_dot)
+
+            F_wings_b = torch.stack([dF_x.sum(dim=(1, 2)), dF_y.sum(dim=(1, 2)), dF_z.sum(dim=(1, 2))], dim=-1)
+            tau_wings_b = torch.stack([tau_x.sum(dim=(1, 2)), tau_y.sum(dim=(1, 2)), tau_z.sum(dim=(1, 2))], dim=-1)
+
+            v_air_mag = torch.sqrt(torch.sum(v_air_body * v_air_body, dim=-1, keepdim=True) + 1e-6)
+            F_body_drag = half_rho * v_air_mag * v_air_body * drag_area
+
+            mean_dw = torch.clamp(w_ind_fore.mean(dim=(1, 2)), -2.0, 4.0)
+            v_slip = (1.35 * v_hover_ind) * hover_act
+            v_tail_z = u_fwd_inst + v_slip
+            v_tail_y = v_air_body[:, 1] - 0.35 * mean_dw - omega[:, 0] * abd_arm
+            v_tail_x = v_air_body[:, 0] + omega[:, 1] * abd_arm
+            v_tail_eff_sq = v_tail_z * v_tail_z + v_tail_y * v_tail_y + v_tail_x * v_tail_x + 0.6
+
+            q_tail = tail_q_coeff * v_tail_eff_sq
+            v_tail_z_safe = torch.clamp(v_tail_z, min=0.5)
+            alpha_tail_p = torch.clamp(torch.atan2(v_tail_y, v_tail_z_safe) - abd_act_n[:, 0], -0.7, 0.7)
+            alpha_tail_y = torch.clamp(torch.atan2(v_tail_x, v_tail_z_safe) - abd_act_n[:, 1], -0.7, 0.7)
+            F_tail_y = q_tail * (2.4 * alpha_tail_p)
+            F_tail_x = q_tail * (2.8 * alpha_tail_y)
+            F_tail_b = torch.stack([F_tail_x, F_tail_y, zero_b], dim=-1)
+
+            tau_tail_b = torch.stack([abd_arm * F_tail_y, -abd_arm * F_tail_x, zero_b], dim=-1)
+            rot_damp = -rot_damp_coeff * omega
+
+            F_total_b = F_wings_b + F_body_drag + F_tail_b + F_recoil_b
+            tau_total_b = tau_wings_b + tau_tail_b + rot_damp + tau_recoil_b
+
+            mass_eff = (mass_nom * mass_scale).unsqueeze(-1)
+            F_total_w = torch.bmm(R, F_total_b.unsqueeze(-1)).squeeze(-1)
+
+            on_ground = pos[:, 1] <= 0.125
+            on_g_f = on_ground.float()
+            pen = torch.clamp(0.125 - pos[:, 1], min=0.0)
+            fn_gear = torch.clamp(110.0 * pen - 11.0 * vel[:, 1], min=0.0) * on_g_f
+            fx_gear = -torch.clamp(3.2 * vel[:, 0], -1.8, 1.8) * on_g_f
+            fz_gear = -torch.clamp(3.2 * vel[:, 2], -1.8, 1.8) * on_g_f
+            F_gear_w = torch.stack([fx_gear, fn_gear, fz_gear], dim=-1)
+
+            pitch_err = R[:, 1, 2] * gear_cos_pref - R[:, 1, 1] * gear_sin_pref
+            roll_err = R[:, 1, 0] * gear_cos_pref
+            tau_gx = (0.14 * pitch_err - 0.015 * omega[:, 0]) * on_g_f
+            tau_gz = (-0.14 * roll_err - 0.015 * omega[:, 2]) * on_g_f
+            tau_gear_b = torch.stack([tau_gx, zero_b, tau_gz], dim=-1)
+
+            F_gear_b = torch.bmm(Rt, F_gear_w.unsqueeze(-1)).squeeze(-1)
+            accel_w = (F_total_w + F_gear_w) / mass_eff + gravity_w
+            body_accel = (F_total_b + F_gear_b) / mass_eff
+
+            vel_n = vel + accel_w * dt
+            pos_n = pos + vel_n * dt
+            below_floor = pos_n[:, 1] < 0.10
+            pos_y_c = torch.clamp(pos_n[:, 1], min=0.10)
+            vel_y_c = torch.where(below_floor & (vel_n[:, 1] < 0.0), zero_b, vel_n[:, 1])
+            pos_n = torch.stack([pos_n[:, 0], pos_y_c, pos_n[:, 2]], dim=-1)
+            vel_n = torch.stack([vel_n[:, 0], vel_y_c, vel_n[:, 2]], dim=-1)
+
+            inertia_eff = inertia_vec.unsqueeze(0) * mass_scale.unsqueeze(-1)
+            Iw = inertia_eff * omega
+            gyro = torch.cross(omega, Iw, dim=-1)
+            omega_dot = (tau_total_b + tau_gear_b - gyro) / inertia_eff
+            omega_n = torch.clamp(omega + omega_dot * dt, -22.0, 22.0)
+
+            w_norm = torch.linalg.norm(omega_n, dim=-1, keepdim=True)
+            half_angle = 0.5 * w_norm * dt
+            dq_w = torch.cos(half_angle)
+            sinc_fac = torch.where(w_norm > 1e-6, torch.sin(half_angle) / torch.clamp(w_norm, min=1e-6), 0.5 * dt)
+            dq_xyz = omega_n * sinc_fac
+            dq = torch.cat([dq_w, dq_xyz], dim=-1)
+            quat_n = quat_normalize(quat_mul(quat, dq))
+
+            w_y0 = lpf_b0 * omega_n + lpf_b1 * imu_w_x1 + lpf_b2 * imu_w_x2 - lpf_a1 * imu_w_y1 - lpf_a2 * imu_w_y2
+            a_y0 = lpf_b0 * body_accel + lpf_b1 * imu_a_x1 + lpf_b2 * imu_a_x2 - lpf_a1 * imu_a_y1 - lpf_a2 * imu_a_y2
+
+            aoa_abs_deg = torch.abs(alpha_eff) * RAD2DEG
+            stall_aoa_thresh = (18.0 + 24.0 * hover_act).view(b, 1, 1)
+            stalled = (aoa_abs_deg > stall_aoa_thresh) & (u_fwd_inst.view(b, 1, 1) > 2.4)
+
+            last_lift_total = F_total_w[:, 1]
+            last_lift_fore = dF_y[:, 0:2, :].sum(dim=(1, 2))
+            last_lift_hind = dF_y[:, 2:4, :].sum(dim=(1, 2))
+            last_thrust = F_wings_b[:, 2] + F_body_drag[:, 2]
+            last_power = dP_strip.sum(dim=(1, 2))
+            last_stall_ratio = stalled.float().mean(dim=(1, 2))
+            last_wake_dw = hind_dw.mean(dim=(1, 2))
+
+            return (
+                f_act_n, theta_act_n, abd_act_n, psi_f_n, psi_h_n, sim_time_n,
+                wind_turb_n, u_fwd_filt_n, pos_n, vel_n, quat_n, omega_n,
+                w_ind_fore, w_y0, a_y0, body_accel, F_total_b, tau_total_b, F_total_w,
+                wind_w, dphi_sym_deg, last_lift_total, last_lift_fore, last_lift_hind,
+                last_thrust, last_power, last_stall_ratio, last_wake_dw, fy_rec, ge_pct, on_ground,
+            )
+
+        self._raw_kernels[key] = _step_kernel
+        compiled, active_mode = compile_cuda_kernel(_step_kernel, force_mode=self._compile_force_mode)
+        if compiled is None:
+            self._use_compile = False
+            self._compile_mode_active = "eager"
+            return None
+        self._compile_mode_active = active_mode
+        self._compiled_kernels[key] = compiled
+        return compiled
+
+    @torch.no_grad()
+    def _step_compiled_fast(self, cmd: torch.Tensor) -> Dict[str, torch.Tensor]:
+        """Execute fast free-flight substep via CUDA-Graph-compiled pure-functional kernel."""
+        cfg = self.cfg
+        theta_cmd = torch.clamp(cmd[:, 2:6], -cfg.pitch_servo_max, cfg.pitch_servo_max)
+        abd_cmd = torch.stack(
+            [
+                torch.clamp(cmd[:, 6], -cfg.abdomen_pitch_max, cfg.abdomen_pitch_max),
+                torch.clamp(cmd[:, 7], -cfg.abdomen_yaw_max, cfg.abdomen_yaw_max),
+            ],
+            dim=-1,
+        )
+        delayed_6 = self.cmd_delay_buf[:, self.delay_ptr, :].clone()
+        self.cmd_delay_buf[:, self.delay_ptr, 0:4] = theta_cmd
+        self.cmd_delay_buf[:, self.delay_ptr, 4:6] = abd_cmd
+        self.delay_ptr = (self.delay_ptr + 1) % self.delay_steps
+        self._wake_ptr_t.fill_(self.wake_ptr)
+        self._noise_buf.normal_()
+
+        kernel = self._get_compiled_fast_kernel(
+            self.enable_boundary_shear,
+            self.enable_ground_effect,
+            self.enable_inertial_recoil,
+        )
+        if kernel is None:
+            raise RuntimeError("Compiled kernel unavailable")
+        torch.compiler.cudagraph_mark_step_begin()
+        out = kernel(
+            cmd, delayed_6, self._wake_ptr_t, self.wake_ring,
+            self.f_act, self.theta_act, self.abd_act, self.psi_f, self.psi_h, self.sim_time,
+            self.wind_base, self.wind_turb, self.wind_gust, self.turb_sigma,
+            self.pos, self.vel, self.quat, self.omega, self.u_fwd_filt,
+            self.mass_scale, self.aero_scale, self.wake_scale, self.cg_offset_z,
+            self.servo_tau_scale, self.servo_health, self.servo_stuck_val,
+            self._imu_w_x1, self._imu_w_x2, self._imu_w_y1, self._imu_w_y2,
+            self._imu_a_x1, self._imu_a_x2, self._imu_a_y1, self._imu_a_y2,
+            self._noise_buf,
+        )
+        (
+            f_act_n, theta_act_n, abd_act_n, psi_f_n, psi_h_n, sim_time_n,
+            wind_turb_n, u_fwd_filt_n, pos_n, vel_n, quat_n, omega_n,
+            w_ind_fore, w_y0, a_y0, body_accel, F_total_b, tau_total_b, F_total_w,
+            wind_w, dphi_sym_deg, last_lift_total, last_lift_fore, last_lift_hind,
+            last_thrust, last_power, last_stall_ratio, last_wake_dw, fy_rec, ge_pct, on_ground,
+        ) = out
+
+        # Copy out of CUDA Graph static output pool into persistent state buffers (zero aliasing)
+        self.f_act.copy_(f_act_n)
+        self.theta_act.copy_(theta_act_n)
+        self.abd_act.copy_(abd_act_n)
+        self.psi_f.copy_(psi_f_n)
+        self.psi_h.copy_(psi_h_n)
+        self.sim_time.copy_(sim_time_n)
+        self.wind_turb.copy_(wind_turb_n)
+        self.u_fwd_filt.copy_(u_fwd_filt_n)
+        self.pos.copy_(pos_n)
+        self.vel.copy_(vel_n)
+        self.quat.copy_(quat_n)
+        self.omega.copy_(omega_n)
+        self.wake_ring[:, self.wake_ptr, :, :].copy_(w_ind_fore)
+        self.wake_ptr = (self.wake_ptr + 1) % self.wake_ring_len
+
+        self._imu_w_x2.copy_(self._imu_w_x1)
+        self._imu_w_x1.copy_(omega_n)
+        self._imu_w_y2.copy_(self._imu_w_y1)
+        self._imu_w_y1.copy_(w_y0)
+        self.imu_omega_filt.copy_(w_y0)
+
+        self._imu_a_x2.copy_(self._imu_a_x1)
+        self._imu_a_x1.copy_(body_accel)
+        self._imu_a_y2.copy_(self._imu_a_y1)
+        self._imu_a_y1.copy_(a_y0)
+        self.imu_accel_filt.copy_(a_y0)
+
+        self.last_body_accel.copy_(body_accel)
+        self.last_force_body.copy_(F_total_b)
+        self.last_torque_body.copy_(tau_total_b)
+        self.last_wind_world.copy_(wind_w)
+        self.last_lift_total.copy_(last_lift_total)
+        self.last_lift_fore.copy_(last_lift_fore)
+        self.last_lift_hind.copy_(last_lift_hind)
+        self.last_thrust.copy_(last_thrust)
+        self.last_power.copy_(last_power)
+        self.last_stall_ratio.copy_(last_stall_ratio)
+        self.last_wake_dw.copy_(last_wake_dw)
+        self.last_recoil_y.copy_(fy_rec)
+        self.last_ground_effect_pct.copy_(ge_pct)
+        self.last_on_ground.copy_(on_ground)
+        self.last_thermal_updraft.zero_()
+
+        return {
+            "force_body": self.last_force_body,
+            "torque_body": self.last_torque_body,
+            "force_world": F_total_w.clone(),
+            "wind_world": self.last_wind_world,
+            "dphi_actual_deg": dphi_sym_deg.clone(),
+        }
+
     @torch.no_grad()
     def step(
         self,
@@ -570,6 +1191,28 @@ class VectorizedDragonflySim:
             update_battery: if False, skips 2S LiPo electrical & motor thermal integration
                             (leave True whenever battery SoC/voltage/temperature is observed).
         """
+        if (
+            self._use_compile
+            and free_flight
+            and (not compute_telemetry)
+            and (not update_battery)
+            and (not self.enable_thermal)
+        ):
+            try:
+                return self._step_compiled_fast(cmd)
+            except Exception:
+                # Graceful downgrade: reduce-overhead (Triton) -> cudagraphs -> eager
+                if self._compile_mode_active == "reduce-overhead":
+                    self._compile_force_mode = "cudagraphs"
+                    self._compiled_kernels.clear()
+                    try:
+                        return self._step_compiled_fast(cmd)
+                    except Exception:
+                        pass
+                self._use_compile = False
+                self._compile_mode_active = "eager"
+                self._compiled_kernels.clear()
+
         dt = self.dt
         cfg = self.cfg
         ac = cfg.aero

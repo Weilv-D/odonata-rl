@@ -847,15 +847,15 @@ class OdonataResidualEnv:
         goal, u_total, u_base, res_clipped = self.begin_control_step(res_action)
 
         # Step 500 Hz physics substeps & accumulate cycle power/stall metrics
-        # Skip heavy per-strip/structural HBM telemetry on intermediate substeps (exact physics/reward equivalence)
+        # Skip heavy per-strip/structural HBM telemetry & LiPo SoC in RL loop (exact physics/reward equivalence;
+        # enables 10/10 substeps to execute on the compiled CUDA Graph fast path)
         power_acc = torch.zeros(self.num_envs, device=self.device)
         stall_acc = torch.zeros(self.num_envs, device=self.device)
-        last_sub = self.substeps - 1
-        for sub_i in range(self.substeps):
+        for _ in range(self.substeps):
             self.sim.step(
                 u_total,
                 free_flight=True,
-                compute_telemetry=(sub_i == last_sub),
+                compute_telemetry=False,
                 update_battery=False,
             )
             power_acc += self.sim.last_power

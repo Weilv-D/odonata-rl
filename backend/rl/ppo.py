@@ -317,6 +317,9 @@ class ResidualPPOTrainer:
         self.device = torch.device(
             ppo_cfg.device if (ppo_cfg.device == "cuda" and torch.cuda.is_available()) else "cpu"
         )
+        if self.device.type == "cuda":
+            torch.set_float32_matmul_precision("high")
+            torch.backends.cudnn.benchmark = True
 
         torch.manual_seed(ppo_cfg.seed)
         np.random.seed(ppo_cfg.seed)
@@ -411,7 +414,10 @@ class ResidualPPOTrainer:
             frac = (update - 1) / max(1, cfg.total_updates - 1)
             freeze_rms = (env_steps_prev >= cfg.rms_freeze_steps) if cfg.total_updates >= 50 else (frac >= 0.78)
 
-            pos_errs, powers, stalls, crashes = [], [], [], []
+            pos_err_acc = torch.zeros((), device=dev)
+            power_acc_u = torch.zeros((), device=dev)
+            stall_acc_u = torch.zeros((), device=dev)
+            crash_acc_u = torch.zeros((), device=dev)
 
             for step in range(t_steps):
                 obs_a_buf[step] = next_obs_a
@@ -446,10 +452,10 @@ class ResidualPPOTrainer:
                 rew_buf[step] = reward
                 next_done = done.float()
 
-                pos_errs.append(float(info["pos_err"].mean().item()))
-                powers.append(float(info["power_W"].mean().item()))
-                stalls.append(float(info["stall_ratio"].mean().item()))
-                crashes.append(float(info["crashed"].float().mean().item()))
+                pos_err_acc += info["pos_err"].mean()
+                power_acc_u += info["power_W"].mean()
+                stall_acc_u += info["stall_ratio"].mean()
+                crash_acc_u += info["crashed"].float().mean()
 
             # Compute GAE advantages & returns
             with torch.no_grad():
@@ -479,7 +485,12 @@ class ResidualPPOTrainer:
 
             batch_size = b_obs_a.shape[0]
             inds = torch.arange(batch_size, device=dev)
-            pg_losses, vf_losses, est_losses, ent_vals, kl_vals = [], [], [], [], []
+            pg_loss_acc = torch.zeros((), device=dev)
+            vf_loss_acc = torch.zeros((), device=dev)
+            est_loss_acc = torch.zeros((), device=dev)
+            ent_acc = torch.zeros((), device=dev)
+            kl_acc = torch.zeros((), device=dev)
+            n_mbs = 0
             use_est = cfg.est_coef > 0.0
 
             for _ in range(cfg.num_epochs):
@@ -492,8 +503,7 @@ class ResidualPPOTrainer:
                     log_ratio = torch.clamp(new_logp - b_logp[mb], -8.0, 8.0)
                     ratio = torch.exp(log_ratio)
                     with torch.no_grad():
-                        approx_kl = ((ratio - 1.0) - log_ratio).mean().item()
-                        kl_vals.append(float(approx_kl))
+                        kl_acc += ((ratio - 1.0) - log_ratio).mean()
 
                     mb_adv = b_adv[mb]
                     mb_adv = (mb_adv - mb_adv.mean()) / (mb_adv.std() + 1e-8)
@@ -520,7 +530,7 @@ class ResidualPPOTrainer:
                             w_est[:, 4:8] = 0.35 + 0.85 * (tgt[:, 4:8] < 0.95).float()
                         est_loss = (sq_err * w_est).mean()
                     else:
-                        est_loss = torch.tensor(0.0, device=dev)
+                        est_loss = torch.zeros((), device=dev)
 
                     mean_reg = torch.clamp(torch.abs(raw_mean) - 0.95, min=0.0).pow(2).mean()
 
@@ -531,18 +541,22 @@ class ResidualPPOTrainer:
                         + cfg.mean_reg_coef * mean_reg
                         - cfg.ent_coef * ent_loss
                     )
-                    self.optimizer.zero_grad()
+                    self.optimizer.zero_grad(set_to_none=True)
                     loss.backward()
                     nn.utils.clip_grad_norm_(self.policy.parameters(), cfg.max_grad_norm)
                     self.optimizer.step()
 
-                    pg_losses.append(float(pg_loss.item()))
-                    vf_losses.append(float(vf_loss.item()))
-                    est_losses.append(float(est_loss.item()))
-                    ent_vals.append(float(ent_loss.item()))
+                    with torch.no_grad():
+                        pg_loss_acc += pg_loss
+                        vf_loss_acc += vf_loss
+                        est_loss_acc += est_loss
+                        ent_acc += ent_loss
+                    n_mbs += 1
 
             # Adaptive KL learning-rate schedule (RSL-RL / IsaacGym standard)
-            mean_kl = float(np.mean(kl_vals)) if kl_vals else 0.0
+            inv_mb = 1.0 / max(1, n_mbs)
+            inv_ts = 1.0 / max(1, t_steps)
+            mean_kl = float((kl_acc * inv_mb).item())
             if cfg.desired_kl > 0.0:
                 if mean_kl > cfg.desired_kl * 2.0:
                     lr_now = max(cfg.lr_min, lr_now / 1.45)
@@ -564,16 +578,16 @@ class ResidualPPOTrainer:
                 "env_steps": total_env_steps,
                 "curriculum": round(curr, 3),
                 "mean_step_reward": round(mean_rew, 4),
-                "mean_pos_err_m": round(float(np.mean(pos_errs)), 4),
-                "mean_power_W": round(float(np.mean(powers)), 3),
-                "mean_stall_ratio": round(float(np.mean(stalls)), 4),
-                "crash_rate": round(float(np.mean(crashes)), 5),
-                "pg_loss": round(float(np.mean(pg_losses)), 5),
-                "vf_loss": round(float(np.mean(vf_losses)), 4),
-                "est_loss": round(float(np.mean(est_losses)), 5),
+                "mean_pos_err_m": round(float((pos_err_acc * inv_ts).item()), 4),
+                "mean_power_W": round(float((power_acc_u * inv_ts).item()), 3),
+                "mean_stall_ratio": round(float((stall_acc_u * inv_ts).item()), 4),
+                "crash_rate": round(float((crash_acc_u * inv_ts).item()), 5),
+                "pg_loss": round(float((pg_loss_acc * inv_mb).item()), 5),
+                "vf_loss": round(float((vf_loss_acc * inv_mb).item()), 4),
+                "est_loss": round(float((est_loss_acc * inv_mb).item()), 5),
                 "kl": round(mean_kl, 5),
                 "lr": round(lr_now, 6),
-                "entropy": round(float(np.mean(ent_vals)), 4),
+                "entropy": round(float((ent_acc * inv_mb).item()), 4),
                 "action_std_mean": round(std_mean, 4),
                 "action_std_min": round(std_min, 4),
                 "action_std_max": round(std_max, 4),
@@ -590,10 +604,33 @@ class ResidualPPOTrainer:
             )
             if do_eval:
                 t_ev = time.perf_counter()
+                # Run small-batch (96-env) periodic eval on CPU to avoid WDDM launch overhead and
+                # keep training CUDA Graph memory pools completely untouched.
+                if dev.type == "cuda":
+                    pol_eval = AsymmetricResidualActorCritic(
+                        actor_obs_dim=self.policy.actor_obs_dim,
+                        critic_obs_dim=self.policy.critic_obs_dim,
+                        action_dim=self.policy.action_dim,
+                        symmetric_critic=self.policy.symmetric_critic,
+                        no_history_actor=self.policy.no_history_actor,
+                        frame_dim=self.policy.frame_dim,
+                        history_len=self.policy.history_len,
+                        est_dim=self.policy.est_dim,
+                        encoder_type=self.policy.encoder_type,
+                        base_mode=self.policy.base_mode,
+                    ).to("cpu")
+                    pol_eval.load_state_dict({k: v.detach().cpu() for k, v in self.policy.state_dict().items()})
+                    pol_eval.eval()
+                    eval_dev = torch.device("cpu")
+                else:
+                    pol_eval = self.policy
+                    eval_dev = dev
                 ev = evaluate_policy_across_tasks(
-                    self.aero_cfg, self.policy, alpha_rl=1.0,
-                    num_episodes_per_task=24, device=dev, seed=cfg.seed + 99,
+                    self.aero_cfg, pol_eval, alpha_rl=1.0,
+                    num_episodes_per_task=24, device=eval_dev, seed=cfg.seed + 99,
                 )
+                if dev.type == "cuda":
+                    del pol_eval
                 eval_time_acc += time.perf_counter() - t_ev
                 eval_ret = float(np.mean([ev[tn]["return_mean"] for tn in TASK_NAMES.values()]))
                 eval_err = float(np.mean([ev[tn]["pos_err_m"] for tn in TASK_NAMES.values()]))
