@@ -47,6 +47,10 @@ export type LinkStatus = 'connecting' | 'online' | 'reconnecting';
 export type LeftDockTab = 'control' | 'environment';
 export type RightDockTab = 'telemetry' | 'airframe' | 'lab';
 export type WaypointClickMode = 'direct' | 'append';
+export type InstrumentSize = 'md' | 'lg';
+export type RCLayoutMode = 'split' | 'docked';
+export type RCStickSize = 'md' | 'lg';
+export type ToastTone = 'info' | 'ok' | 'warn' | 'danger';
 
 export interface WindTunnelSample {
   id: number;

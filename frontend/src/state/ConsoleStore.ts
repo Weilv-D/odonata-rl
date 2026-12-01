@@ -2,12 +2,16 @@ import type {
   CameraPreset,
   ExperimentsSummary,
   GhostSnapshot,
+  InstrumentSize,
   LeftDockTab,
   LinkStatus,
   PolicyDescriptor,
   PrimaryMode,
+  RCLayoutMode,
+  RCStickSize,
   RightDockTab,
   SimFrame,
+  ToastTone,
   VisualLayerState,
   WaypointClickMode,
   WindTunnelSample,
@@ -35,7 +39,14 @@ export type StoreEvent =
   | 'recorder'
   | 'ghost'
   | 'experiments'
-  | 'logs';
+  | 'logs'
+  | 'toast';
+
+export interface ToastMessage {
+  id: number;
+  text: string;
+  tone: ToastTone;
+}
 
 type Listener = (ev: StoreEvent) => void;
 
@@ -79,18 +90,26 @@ export class ConsoleStore {
   public ghost: GhostSnapshot | null = null;
   public liveMetrics: LiveMetrics = { n: 0, posErr: 0, powerW: 0, stallPct: 0 };
 
-  // UI workspace preferences (clean uncluttered defaults per flight-test station spec)
+  // UI workspace preferences
   public leftTab: LeftDockTab = 'control';
   public rightTab: RightDockTab = 'telemetry';
+  public leftCollapsed = false;
+  public rightCollapsed = false;
   public zenMode = false;
   public logDrawerOpen = false;
   public helpOpen = false;
   public showRcOverlay = true;
+  public rcLayout: RCLayoutMode = 'split';
+  public rcStickSize: RCStickSize = 'md';
+  public instrumentSize: InstrumentSize = 'md';
+  public cameraUserOrbiting = false;
   public sfxEnabled = false;
   public gamepadName: string | null = null;
   public waypointAltM = 2.2;
   public waypointClickMode: WaypointClickMode = 'direct';
   public cameraPreset: CameraPreset = 'chase';
+  public toast: ToastMessage | null = null;
+  private nextToastId = 1;
   public layers: VisualLayerState = {
     vectors: false,      // Clean view by default; user toggles refined 4-wing vectors on demand
     wind: true,          // Independent smooth optical wind streaks
@@ -98,7 +117,7 @@ export class ConsoleStore {
     cpMap: false,
     trails: true,
     refPath: true,
-    instruments: false,  // Collapsed by default to keep 3D viewport unobstructed
+    instruments: typeof window !== 'undefined' ? window.innerWidth >= 1240 : true,
     trailColor: 'speed',
   };
 
@@ -355,13 +374,24 @@ export class ConsoleStore {
     this.emit('ghost');
   }
 
+  public showToast(text: string, tone: ToastTone = 'info'): void {
+    this.toast = { id: this.nextToastId++, text, tone };
+    this.emit('toast');
+  }
+
   public setUi(patch: Partial<{
     leftTab: LeftDockTab;
     rightTab: RightDockTab;
+    leftCollapsed: boolean;
+    rightCollapsed: boolean;
     zenMode: boolean;
     logDrawerOpen: boolean;
     helpOpen: boolean;
     showRcOverlay: boolean;
+    rcLayout: RCLayoutMode;
+    rcStickSize: RCStickSize;
+    instrumentSize: InstrumentSize;
+    cameraUserOrbiting: boolean;
     sfxEnabled: boolean;
     gamepadName: string | null;
     waypointAltM: number;
@@ -369,6 +399,12 @@ export class ConsoleStore {
     cameraPreset: CameraPreset;
   }>): void {
     Object.assign(this, patch);
+    if ('zenMode' in patch) {
+      this.leftCollapsed = this.zenMode;
+      this.rightCollapsed = this.zenMode;
+    } else if ('leftCollapsed' in patch || 'rightCollapsed' in patch) {
+      this.zenMode = this.leftCollapsed && this.rightCollapsed;
+    }
     this.emit('ui');
   }
 

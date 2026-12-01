@@ -13,7 +13,27 @@ export interface RCInputPayload {
   source: 'keyboard' | 'virtual' | 'gamepad';
 }
 
-/** Unified 8-Channel RC Input Controller: Keyboard + Mode-2 Dual Virtual Sticks + Gamepad API. */
+export interface RCStickVisualRefs {
+  leftWell: HTMLElement;
+  leftKnob: HTMLElement;
+  leftVec?: SVGLineElement | null;
+  leftReadout?: HTMLElement | null;
+  leftThrFill?: HTMLElement | null;
+  rightWell: HTMLElement;
+  rightKnob: HTMLElement;
+  rightVec?: SVGLineElement | null;
+  rightReadout?: HTMLElement | null;
+  keyBadges?: NodeListOf<HTMLElement> | null;
+}
+
+/**
+ * Unified 8-Channel RC Input Controller:
+ * - Dynamic gimbal travel automatically computed from actual DOM well/knob geometry (zero hardcoded 30px!)
+ * - Independent left/right multi-touch drag state (never clobbers simultaneous dual-stick input)
+ * - Smooth exponential keyboard slew ramping for natural, non-twitchy W/A/S/D/Q/E/R/F flight feel
+ * - Live SVG deflection vector lines, axis readouts, throttle gauge, and active key highlighting
+ * - Gamepad API hot-plug support
+ */
 export class RCCockpit {
   public active = false;
   public flightMode: RCFlightSubMode = 'pos_hold';
@@ -26,15 +46,27 @@ export class RCCockpit {
   private vPitch = 0.0;
   private vRoll = 0.0;
 
+  // Smoothed keyboard stick state for fluid flight control
+  private kRollCur = 0.0;
+  private kPitchCur = 0.0;
+  private kYawCur = 0.0;
+  private kThrCur = 0.0;
+
   private keys = new Set<string>();
   private gamepadName: string | null = null;
   private gamepadActive = false;
-  private draggingStick = false;
+  private leftDragging = false;
+  private rightDragging = false;
   private onEmit: (payload: RCInputPayload) => void;
   private onGamepadStatus: (name: string | null) => void;
 
-  private leftKnob: HTMLElement | null = null;
-  private rightKnob: HTMLElement | null = null;
+  private refs: RCStickVisualRefs | null = null;
+  private lastRendered: { roll: number; pitch: number; throttle: number; yaw: number } = {
+    roll: 0,
+    pitch: 0,
+    throttle: 0.5,
+    yaw: 0,
+  };
   private tickTimer: number;
 
   private readonly onKeyDown: (e: KeyboardEvent) => void;
@@ -65,12 +97,19 @@ export class RCCockpit {
         e.preventDefault();
       }
       this.keys.add(e.code);
+      this.syncKeyHighlights();
     };
     this.onKeyUp = (e: KeyboardEvent) => {
       this.keys.delete(e.code);
+      this.syncKeyHighlights();
     };
     this.onBlur = () => {
       this.keys.clear();
+      this.kRollCur = 0;
+      this.kPitchCur = 0;
+      this.kYawCur = 0;
+      this.kThrCur = 0;
+      this.syncKeyHighlights();
     };
     this.onGpConn = (e: GamepadEvent) => {
       this.gamepadName = e.gamepad.id;
@@ -118,6 +157,12 @@ export class RCCockpit {
     this.emitImmediate();
   }
 
+  public centerThrottle(): void {
+    this.vThrottle = 0.5;
+    this.renderKnobs(this.vRoll, this.vPitch, this.vThrottle, this.vYaw);
+    this.emitImmediate();
+  }
+
   public setAlphaSwitch(alpha: number): void {
     this.alphaSwitch = alpha;
     this.emitImmediate();
@@ -131,6 +176,11 @@ export class RCCockpit {
   public setDphiDeg(deg: number): void {
     this.dphiDeg = deg;
     this.emitImmediate();
+  }
+
+  public refreshStickGeometry(): void {
+    const r = this.lastRendered;
+    this.renderKnobs(r.roll, r.pitch, r.throttle, r.yaw);
   }
 
   private emitImmediate(): void {
@@ -149,26 +199,27 @@ export class RCCockpit {
     });
   }
 
-  public bindVirtualSticks(
-    leftWell: HTMLElement,
-    leftKnob: HTMLElement,
-    rightWell: HTMLElement,
-    rightKnob: HTMLElement,
-  ): void {
-    this.leftKnob = leftKnob;
-    this.rightKnob = rightKnob;
-    this.setupStickDrag(leftWell, leftKnob, true);
-    this.setupStickDrag(rightWell, rightKnob, false);
+  public bindVirtualSticks(refs: RCStickVisualRefs): void {
+    this.refs = refs;
+    this.setupStickDrag(refs.leftWell, refs.leftKnob, true);
+    this.setupStickDrag(refs.rightWell, refs.rightKnob, false);
     this.renderKnobs(0, 0, 0.5, 0);
   }
 
+  private computeMaxTravelPx(well: HTMLElement, knob: HTMLElement): number {
+    const ww = well.clientWidth || well.getBoundingClientRect().width || 152;
+    const kw = knob.clientWidth || knob.getBoundingClientRect().width || 44;
+    return Math.max(22, (ww - kw) * 0.45);
+  }
+
   private setupStickDrag(well: HTMLElement, knob: HTMLElement, isLeft: boolean): void {
-    let dragging = false;
+    let pointerId: number | null = null;
+
     const update = (ev: PointerEvent) => {
       const r = well.getBoundingClientRect();
       const cx = r.left + r.width * 0.5;
       const cy = r.top + r.height * 0.5;
-      const maxR = Math.max(12, r.width * 0.36);
+      const maxR = this.computeMaxTravelPx(well, knob);
       let nx = (ev.clientX - cx) / maxR;
       let ny = -(ev.clientY - cy) / maxR;
       const mag = Math.hypot(nx, ny);
@@ -188,19 +239,30 @@ export class RCCockpit {
 
     well.addEventListener('pointerdown', (ev) => {
       if (!this.active) return;
-      dragging = true;
-      this.draggingStick = true;
+      ev.preventDefault();
+      ev.stopPropagation();
+      pointerId = ev.pointerId;
+      if (isLeft) this.leftDragging = true;
+      else this.rightDragging = true;
       this.gamepadActive = false;
+      well.classList.add('dragging');
       well.setPointerCapture(ev.pointerId);
       update(ev);
     });
+
     well.addEventListener('pointermove', (ev) => {
-      if (dragging) update(ev);
+      if (pointerId === ev.pointerId) {
+        ev.preventDefault();
+        update(ev);
+      }
     });
-    const end = () => {
-      if (!dragging) return;
-      dragging = false;
-      this.draggingStick = false;
+
+    const end = (ev: PointerEvent) => {
+      if (pointerId !== ev.pointerId) return;
+      pointerId = null;
+      if (isLeft) this.leftDragging = false;
+      else this.rightDragging = false;
+      well.classList.remove('dragging');
       if (isLeft) {
         this.vYaw = 0;
         if (this.flightMode === 'pos_hold') this.vThrottle = 0.5;
@@ -210,21 +272,71 @@ export class RCCockpit {
       }
       this.renderKnobs(this.vRoll, this.vPitch, this.vThrottle, this.vYaw);
     };
+
     well.addEventListener('pointerup', end);
     well.addEventListener('pointercancel', end);
+    well.addEventListener('dblclick', () => {
+      if (isLeft) this.centerThrottle();
+    });
     knob.style.touchAction = 'none';
   }
 
+  private syncKeyHighlights(): void {
+    const badges = this.refs?.keyBadges;
+    if (!badges) return;
+    badges.forEach((b) => {
+      const codes = (b.dataset.rcKey ?? '').split(',');
+      const pressed = this.active && codes.some((c) => this.keys.has(c));
+      b.classList.toggle('pressed', pressed);
+    });
+  }
+
   private renderKnobs(roll: number, pitch: number, throttle: number, yaw: number): void {
-    if (this.leftKnob) {
-      const lx = -yaw * 30;
-      const ly = -(throttle * 2 - 1) * 30;
-      this.leftKnob.style.transform = `translate(${lx.toFixed(1)}px, ${ly.toFixed(1)}px)`;
+    this.lastRendered = { roll, pitch, throttle, yaw };
+    if (!this.refs) return;
+
+    const { leftWell, leftKnob, leftVec, leftReadout, leftThrFill, rightWell, rightKnob, rightVec, rightReadout } = this.refs;
+
+    // Left stick: Yaw (-X) & Throttle (+Y)
+    const maxL = this.computeMaxTravelPx(leftWell, leftKnob);
+    const lx = -yaw * maxL;
+    const ly = -(throttle * 2 - 1) * maxL;
+    leftKnob.style.transform = `translate(${lx.toFixed(1)}px, ${ly.toFixed(1)}px)`;
+    const leftActive = this.leftDragging || Math.abs(yaw) > 0.03 || Math.abs(throttle - 0.5) > 0.03;
+    leftKnob.classList.toggle('active', leftActive);
+    if (leftVec) {
+      const nx = 50 + (-yaw) * 38;
+      const ny = 50 - (throttle * 2 - 1) * 38;
+      leftVec.setAttribute('x2', nx.toFixed(1));
+      leftVec.setAttribute('y2', ny.toFixed(1));
+      leftVec.style.opacity = leftActive ? '0.9' : '0.18';
     }
-    if (this.rightKnob) {
-      const rx = roll * 30;
-      const ry = -pitch * 30;
-      this.rightKnob.style.transform = `translate(${rx.toFixed(1)}px, ${ry.toFixed(1)}px)`;
+    if (leftThrFill) {
+      leftThrFill.style.height = `${Math.round(throttle * 100)}%`;
+    }
+    if (leftReadout) {
+      const yTxt = yaw >= 0 ? `+${yaw.toFixed(2)}` : yaw.toFixed(2);
+      leftReadout.textContent = `油门 ${Math.round(throttle * 100)}% · 偏航 ${yTxt}`;
+    }
+
+    // Right stick: Roll (+X) & Pitch (+Y)
+    const maxR = this.computeMaxTravelPx(rightWell, rightKnob);
+    const rx = roll * maxR;
+    const ry = -pitch * maxR;
+    rightKnob.style.transform = `translate(${rx.toFixed(1)}px, ${ry.toFixed(1)}px)`;
+    const rightActive = this.rightDragging || Math.abs(roll) > 0.03 || Math.abs(pitch) > 0.03;
+    rightKnob.classList.toggle('active', rightActive);
+    if (rightVec) {
+      const nx = 50 + roll * 38;
+      const ny = 50 - pitch * 38;
+      rightVec.setAttribute('x2', nx.toFixed(1));
+      rightVec.setAttribute('y2', ny.toFixed(1));
+      rightVec.style.opacity = rightActive ? '0.9' : '0.18';
+    }
+    if (rightReadout) {
+      const pTxt = pitch >= 0 ? `+${pitch.toFixed(2)}` : pitch.toFixed(2);
+      const rTxt = roll >= 0 ? `+${roll.toFixed(2)}` : roll.toFixed(2);
+      rightReadout.textContent = `俯仰 ${pTxt} · 滚转 ${rTxt}`;
     }
   }
 
@@ -242,7 +354,7 @@ export class RCCockpit {
       const ry = -(gp.axes[3] ?? 0);
       const moved = Math.abs(lx) > 0.06 || Math.abs(ly) > 0.06 || Math.abs(rx) > 0.06 || Math.abs(ry) > 0.06;
       if (moved) this.gamepadActive = true;
-      if (this.gamepadActive && !this.draggingStick) {
+      if (this.gamepadActive && !this.leftDragging && !this.rightDragging) {
         return {
           roll: rx,
           pitch: ry,
@@ -265,28 +377,48 @@ export class RCCockpit {
     let source: 'keyboard' | 'virtual' | 'gamepad' = 'virtual';
 
     let kbUsed = false;
-    let kPitch = 0;
-    let kRoll = 0;
-    let kYaw = 0;
-    let kThr = 0;
-    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) { kPitch += 1; kbUsed = true; }
-    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) { kPitch -= 1; kbUsed = true; }
-    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) { kRoll += 1; kbUsed = true; }
-    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) { kRoll -= 1; kbUsed = true; }
-    if (this.keys.has('KeyQ')) { kYaw += 1; kbUsed = true; }
-    if (this.keys.has('KeyE')) { kYaw -= 1; kbUsed = true; }
-    if (this.keys.has('KeyR') || this.keys.has('ShiftLeft')) { kThr += 1; kbUsed = true; }
-    if (this.keys.has('KeyF') || this.keys.has('ControlLeft')) { kThr -= 1; kbUsed = true; }
+    let tPitch = 0;
+    let tRoll = 0;
+    let tYaw = 0;
+    let tThr = 0;
+    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) { tPitch += 1; kbUsed = true; }
+    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) { tPitch -= 1; kbUsed = true; }
+    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) { tRoll += 1; kbUsed = true; }
+    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) { tRoll -= 1; kbUsed = true; }
+    if (this.keys.has('KeyQ')) { tYaw += 1; kbUsed = true; }
+    if (this.keys.has('KeyE')) { tYaw -= 1; kbUsed = true; }
+    if (this.keys.has('KeyR') || this.keys.has('ShiftLeft')) { tThr += 1; kbUsed = true; }
+    if (this.keys.has('KeyF') || this.keys.has('ControlLeft')) { tThr -= 1; kbUsed = true; }
 
-    if (kbUsed) {
+    // Smooth slew for keyboard axes (snappy yet non-jerky)
+    const ramp = (cur: number, target: number) => {
+      const alpha = target === 0 ? 0.48 : 0.36;
+      const next = cur + (target - cur) * alpha;
+      return Math.abs(next) < 0.012 && target === 0 ? 0 : next;
+    };
+    this.kRollCur = ramp(this.kRollCur, tRoll * 0.85);
+    this.kPitchCur = ramp(this.kPitchCur, tPitch * 0.85);
+    this.kYawCur = ramp(this.kYawCur, tYaw * 0.85);
+    this.kThrCur = ramp(this.kThrCur, tThr * 0.42);
+
+    const kbActiveNow =
+      kbUsed
+      || Math.abs(this.kRollCur) > 0.01
+      || Math.abs(this.kPitchCur) > 0.01
+      || Math.abs(this.kYawCur) > 0.01
+      || Math.abs(this.kThrCur) > 0.01;
+
+    if (kbActiveNow && !this.leftDragging && !this.rightDragging) {
       this.gamepadActive = false;
-      roll = kRoll * 0.85;
-      pitch = kPitch * 0.85;
-      yaw = kYaw * 0.85;
+      roll = this.kRollCur;
+      pitch = this.kPitchCur;
+      yaw = this.kYawCur;
       if (this.flightMode === 'pos_hold') {
-        throttle = 0.5 + kThr * 0.42;
+        throttle = Math.max(0, Math.min(1, 0.5 + this.kThrCur));
       } else {
-        this.vThrottle = Math.max(0, Math.min(1, this.vThrottle + kThr * 0.025));
+        if (tThr !== 0) {
+          this.vThrottle = Math.max(0, Math.min(1, this.vThrottle + tThr * 0.022));
+        }
         throttle = this.vThrottle;
       }
       source = 'keyboard';

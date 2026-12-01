@@ -13,6 +13,16 @@ import { ViewportHud } from './ui/ViewportHud';
 
 const CAM_KEYS: CameraPreset[] = ['chase', 'fpv', 'iso', 'front', 'side', 'top', 'wake'];
 
+const CAM_ZH: Record<CameraPreset, string> = {
+  chase: '尾随视角',
+  fpv: 'FPV 第一人称',
+  iso: '等轴视角',
+  front: '前视视角',
+  side: '侧视视角',
+  top: '顶视视角',
+  wake: '尾迹视角',
+};
+
 function mountShell(root: HTMLElement): void {
   root.innerHTML = `
     <div class="app-shell">
@@ -38,13 +48,17 @@ function mountShell(root: HTMLElement): void {
         <div class="kbd-grid">
           <kbd>Space</kbd><span>运行 / 暂停仿真（RC 遥控模式禁用以防误触）</span>
           <kbd>.</kbd><span>暂停态下单步推进 (500 Hz 物理切片)</span>
-          <kbd>L</kbd><span>展开 / 收起底部系统日志抽屉</span>
-          <kbd>W A S D</kbd><span>RC 遥控：前后俯仰 / 左右滚转</span>
+          <kbd>W A S D</kbd><span>RC 遥控：前后俯仰 / 左右滚转（支持平滑斜坡）</span>
           <kbd>Q / E</kbd><span>RC 遥控：左偏航 / 右偏航</span>
           <kbd>R / F</kbd><span>RC 遥控：上升(加油门) / 下降(减油门)</span>
-          <kbd>Shift + 点击地面</kbd><span>在 3D 场地直接指派或追加目标航点</span>
+          <kbd>单击地面 / 雷达</kbd><span>航点模式直接指派目标；自主模式按住 Shift + 点击</span>
           <kbd>1 - 7</kbd><span>切换镜头视角（尾随 / FPV / 等轴 / 前 / 侧 / 顶 / 尾迹）</span>
-          <kbd>H</kbd><span>切换专注全屏视图（收起左右侧栏）</span>
+          <kbd>双击 3D 画布</kbd><span>快速复位当前镜头跟随姿态</span>
+          <kbd>I</kbd><span>展开 / 收起右上角航空仪表盘与雷达</span>
+          <kbd>[ / ]</kbd><span>分别折叠或展开左侧控制栏 / 右侧遥测栏</span>
+          <kbd>H</kbd><span>切换专注全屏视图（同时收起左右侧栏）</span>
+          <kbd>L</kbd><span>展开 / 收起底部系统日志抽屉</span>
+          <kbd>双击任意滑块</kbd><span>一键恢复该参数的标称默认值</span>
           <kbd>?</kbd><span>打开 / 关闭本帮助窗口</span>
         </div>
       </div>
@@ -75,24 +89,34 @@ function bootstrap(): void {
   scene3d.showCpMap = store.layers.cpMap;
   scene3d.showTrails = store.layers.trails;
   scene3d.showRefPath = store.layers.refPath;
+  scene3d.onOrbitStateChange = (orbiting) => {
+    store.setUi({ cameraUserOrbiting: orbiting });
+  };
 
   const rcCockpit = new RCCockpit(
     (payload) => client.send(payload as unknown as Record<string, unknown>),
     (gpName) => {
       store.setUi({ gamepadName: gpName });
-      if (gpName) store.addLog('ok', 'SYS', `检测到外接手柄: ${gpName.slice(0, 28)}`);
+      if (gpName) {
+        store.addLog('ok', 'SYS', `检测到外接手柄: ${gpName.slice(0, 28)}`);
+        store.showToast(`已连接手柄: ${gpName.slice(0, 24)}`, 'ok');
+      }
     },
   );
 
   const switchPrimaryMode = (pm: PrimaryMode) => {
     if (pm === 'autonomous') {
       client.setParams({ primary_mode: 'auto', free_flight: true });
+      store.showToast('切换至自主飞行模式', 'info');
     } else if (pm === 'rc') {
       client.setParams({ primary_mode: 'rc', free_flight: true });
+      store.showToast('切换至 RC 遥控模式 (WASD/QE/RF 或拖拽双摇杆)', 'info');
     } else if (pm === 'waypoint') {
       client.setParams({ primary_mode: 'waypoint', free_flight: true });
+      store.showToast('切换至航点任务模式 (单击地面或雷达设点)', 'info');
     } else {
       client.setParams({ primary_mode: 'wind_tunnel', free_flight: false });
+      store.showToast('切换至风洞测力台架模式', 'info');
     }
     store.setUi({ leftTab: 'control' });
     sound.click(true);
@@ -102,12 +126,14 @@ function bootstrap(): void {
     const cur = store.activeFrame?.running ?? true;
     client.setRunning(!cur);
     store.addLog('info', 'SYS', cur ? '仿真已暂停' : '仿真恢复运行');
+    store.showToast(cur ? '仿真已暂停' : '仿真继续运行', 'info');
     sound.click(true);
   };
 
   const selectCamera = (cam: CameraPreset) => {
-    store.setUi({ cameraPreset: cam });
+    store.setUi({ cameraPreset: cam, cameraUserOrbiting: false });
     scene3d.setCameraPreset(cam);
+    store.showToast(`镜头: ${CAM_ZH[cam]}`, 'info');
     sound.click();
   };
 
@@ -129,9 +155,12 @@ function bootstrap(): void {
       const next = !store.sfxEnabled;
       sound.setEnabled(next);
       store.setUi({ sfxEnabled: next });
+      store.showToast(next ? '仿生音效已开启' : '仿生音效已静音', 'info');
     },
     onToggleZen: () => {
-      store.setUi({ zenMode: !store.zenMode });
+      const next = !store.zenMode;
+      store.setUi({ zenMode: next });
+      store.showToast(next ? '进入专注全屏视图 (按 H 退出)' : '已恢复双侧工具栏', 'info');
       sound.click();
     },
     onToggleHelp: () => {
@@ -156,13 +185,17 @@ function bootstrap(): void {
       if (saved && store.ghost) {
         scene3d.setGhostTrail(store.ghost.points);
         vpHud.overlay.setGhostPoints(store.ghost.points);
+        store.showToast(`已锁定基线 [${store.ghost.label}]`, 'ok');
         sound.click(true);
+      } else {
+        store.showToast('飞行轨迹点不足，请运行数秒后再锁定基线', 'warn');
       }
     },
     onClearGhost: () => {
       store.clearGhost();
       scene3d.setGhostTrail(null);
       vpHud.overlay.setGhostPoints(null);
+      store.showToast('已清除幽灵对照基线', 'info');
       sound.click();
     },
     onReplayExit: () => {
@@ -175,6 +208,12 @@ function bootstrap(): void {
 
   const vpHud = new ViewportHud(viewportEl, store, sound, rcCockpit, {
     onSelectCamera: selectCamera,
+    onRecenterCamera: () => {
+      scene3d.setCameraPreset(store.cameraPreset);
+      store.setUi({ cameraUserOrbiting: false });
+      store.showToast('已恢复镜头自动尾随', 'info');
+      sound.click();
+    },
     onToggleLayer: (key) => {
       const next = !store.layers[key];
       store.setLayers({ [key]: next });
@@ -220,8 +259,13 @@ function bootstrap(): void {
       store.addLog('info', 'SYS', '切回持续无限飞行模式');
     },
     onOpenReplay: () => {
-      store.setUi({ rightTab: 'lab' });
+      store.setUi({ rightTab: 'lab', rightCollapsed: false });
       store.setReplayMode(true, Math.max(0, store.recordedFrames.length - 1));
+    },
+    onSetRcAlpha: (v) => {
+      client.setAlphaRl(v);
+      rcCockpit.setAlphaSwitch(v < 0.25 ? 0 : (v < 0.75 ? 0.5 : 1));
+      store.resetLiveMetrics();
     },
   });
 
@@ -230,7 +274,9 @@ function bootstrap(): void {
     const append = forceAppend || store.waypointClickMode === 'append';
     sound.click(true);
     client.setWaypoint(pos, append);
-    store.addLog('info', 'CTRL', `${append ? '追加巡航点' : '单点直飞'} (${pos[0].toFixed(1)}, ${pos[1].toFixed(1)}, ${pos[2].toFixed(1)}) m`);
+    const label = append ? '追加巡航点' : '直飞航点';
+    store.addLog('info', 'CTRL', `${label} (${pos[0].toFixed(1)}, ${pos[1].toFixed(1)}, ${pos[2].toFixed(1)}) m`);
+    store.showToast(`${label}: (${pos[0].toFixed(1)}, ${pos[1].toFixed(1)}, ${pos[2].toFixed(1)}) m`, 'ok');
   };
   scene3d.onGroundWaypointClick = (pos) => handleWaypointPick(pos, false);
   vpHud.overlay.onRadarWaypointClick = handleWaypointPick;
@@ -250,10 +296,27 @@ function bootstrap(): void {
     }
   }, 25);
 
+  const syncWorkspaceLayout = () => {
+    workspaceEl.classList.toggle('zen', store.zenMode);
+    workspaceEl.classList.toggle('left-collapsed', store.leftCollapsed);
+    workspaceEl.classList.toggle('right-collapsed', store.rightCollapsed);
+    // Keep canvas & scopes crisp after grid transition
+    window.setTimeout(() => {
+      scene3d.resize();
+      rightDock.resizeScopes();
+      vpHud.overlay.resize();
+      rcCockpit.refreshStickGeometry();
+    }, 200);
+  };
+
   // Single deterministic store subscription
   store.subscribe((ev) => {
     if (ev === 'link') {
       topBar.sync();
+      return;
+    }
+    if (ev === 'toast') {
+      vpHud.syncToast();
       return;
     }
     if (ev === 'logs') {
@@ -275,7 +338,7 @@ function bootstrap(): void {
       return;
     }
     if (ev === 'ui') {
-      workspaceEl.classList.toggle('zen', store.zenMode);
+      syncWorkspaceLayout();
       helpModalEl.hidden = !store.helpOpen;
       topBar.sync();
       leftDock.sync();
@@ -287,8 +350,13 @@ function bootstrap(): void {
     if (ev === 'frame') {
       const f = store.activeFrame;
       if (!f) return;
-      rcCockpit.active = f.control_mode === 'rc' && !store.isReplaying;
+      const isRc = f.control_mode === 'rc';
+      const isWp = f.control_mode === 'waypoint';
+      rcCockpit.active = isRc && !store.isReplaying;
       rcCockpit.syncSwitchesFromTelemetry(f.rc);
+      scene3d.directWaypointClick = isWp;
+      scene3d.blockGroundClick = isRc || f.control_mode === 'manual';
+      viewportEl.classList.toggle('wp-pick-cursor', isWp);
 
       scene3d.updateFromFrame(f, store.isReplaying);
       sound.updateWingbeat(f.f_act_hz, f.running && !store.isReplaying);
@@ -331,6 +399,17 @@ function bootstrap(): void {
     } else if (e.key.toLowerCase() === 'h') {
       store.setUi({ zenMode: !store.zenMode });
       sound.click();
+    } else if (e.key.toLowerCase() === 'i') {
+      const next = !store.layers.instruments;
+      store.setLayers({ instruments: next });
+      store.showToast(next ? '已展开航空仪表盘' : '已收起航空仪表盘', 'info');
+      sound.click();
+    } else if (e.key === '[') {
+      store.setUi({ leftCollapsed: !store.leftCollapsed });
+      sound.click();
+    } else if (e.key === ']') {
+      store.setUi({ rightCollapsed: !store.rightCollapsed });
+      sound.click();
     } else if (e.key === '?' || e.key === '/') {
       store.setUi({ helpOpen: !store.helpOpen });
     } else if (e.key >= '1' && e.key <= '7') {
@@ -342,6 +421,7 @@ function bootstrap(): void {
     scene3d.resize();
     rightDock.resizeScopes();
     vpHud.overlay.resize();
+    rcCockpit.refreshStickGeometry();
     const f = store.activeFrame;
     if (f) vpHud.overlay.draw(f, scene3d.getLiveTrailPoints());
   });
@@ -350,6 +430,8 @@ function bootstrap(): void {
     window.clearInterval(replayTimer);
     client.dispose();
     rcCockpit.dispose();
+    vpHud.dispose();
+    rightDock.dispose();
     scene3d.dispose();
   });
 

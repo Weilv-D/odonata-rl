@@ -2125,8 +2125,11 @@ export class DragonflyScene {
   public showRefPath = true;
   public trailColorMode: TrailColorMode = 'speed';
   public cameraMode: CameraPreset = 'chase';
+  public directWaypointClick = false;
+  public blockGroundClick = false;
   public getWaypointAltM: () => number = () => 2.2;
   public onGroundWaypointClick?: (pos: [number, number, number]) => void;
+  public onOrbitStateChange?: (userOrbiting: boolean) => void;
 
   // Input & Lifecycle
   private resizeObserver: ResizeObserver | null = null;
@@ -2162,6 +2165,7 @@ export class DragonflyScene {
   private readonly handleControlsStart: () => void;
   private readonly handlePointerDown: (ev: PointerEvent) => void;
   private readonly handlePointerUp: (ev: PointerEvent) => void;
+  private readonly handleDblClick: () => void;
 
   constructor(canvas: HTMLCanvasElement, container: HTMLElement) {
     this.canvas = canvas;
@@ -2195,23 +2199,35 @@ export class DragonflyScene {
     this.controls.target.set(0, 2.0, 0);
 
     this.handleControlsStart = () => {
-      this.userOrbiting = true;
+      if (!this.userOrbiting) {
+        this.userOrbiting = true;
+        this.onOrbitStateChange?.(true);
+      }
       this.transitionActive = false;
     };
     this.controls.addEventListener('start', this.handleControlsStart);
 
-    // Shift+Click on 3D floor to place waypoint (safely ignores Shift+Drag pan)
+    // Direct click in Waypoint mode OR Shift+Click in Auto mode (disabled in RC mode to avoid Shift-climb conflict)
     this.handlePointerDown = (ev: PointerEvent) => {
-      this.shiftDownPos = ev.shiftKey ? { x: ev.clientX, y: ev.clientY } : null;
+      if (ev.button !== 0 || this.blockGroundClick) {
+        this.shiftDownPos = null;
+        return;
+      }
+      const armed = this.directWaypointClick || ev.shiftKey;
+      this.shiftDownPos = armed ? { x: ev.clientX, y: ev.clientY } : null;
     };
     this.handlePointerUp = (ev: PointerEvent) => {
-      if (!ev.shiftKey || !this.shiftDownPos || !this.onGroundWaypointClick) {
+      if (ev.button !== 0 || this.blockGroundClick || !this.shiftDownPos || !this.onGroundWaypointClick) {
+        this.shiftDownPos = null;
+        return;
+      }
+      if (!this.directWaypointClick && !ev.shiftKey) {
         this.shiftDownPos = null;
         return;
       }
       const distPx = Math.hypot(ev.clientX - this.shiftDownPos.x, ev.clientY - this.shiftDownPos.y);
       this.shiftDownPos = null;
-      if (distPx > 6) return;
+      if (distPx > 5) return;
 
       const rect = this.canvas.getBoundingClientRect();
       this.mouseNdc.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
@@ -2230,8 +2246,14 @@ export class DragonflyScene {
         this.onGroundWaypointClick([wx, alt, wz]);
       }
     };
+    this.handleDblClick = () => {
+      if (!this.directWaypointClick && this.cameraMode !== 'fpv') {
+        this.setCameraPreset(this.cameraMode);
+      }
+    };
     canvas.addEventListener('pointerdown', this.handlePointerDown);
     canvas.addEventListener('pointerup', this.handlePointerUp);
+    canvas.addEventListener('dblclick', this.handleDblClick);
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => this.resize());
@@ -2589,7 +2611,10 @@ export class DragonflyScene {
   public setCameraPreset(preset: CameraPreset): void {
     const leavingFpv = this.cameraMode === 'fpv' && preset !== 'fpv';
     this.cameraMode = preset;
-    this.userOrbiting = false;
+    if (this.userOrbiting) {
+      this.userOrbiting = false;
+      this.onOrbitStateChange?.(false);
+    }
 
     if (preset === 'fpv') {
       this.transitionActive = false;
@@ -2696,6 +2721,7 @@ export class DragonflyScene {
 
     this.canvas.removeEventListener('pointerdown', this.handlePointerDown);
     this.canvas.removeEventListener('pointerup', this.handlePointerUp);
+    this.canvas.removeEventListener('dblclick', this.handleDblClick);
     this.controls.removeEventListener('start', this.handleControlsStart);
     this.controls.dispose();
 

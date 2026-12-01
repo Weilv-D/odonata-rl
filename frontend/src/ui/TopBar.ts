@@ -70,8 +70,8 @@ export class TopBar {
       </nav>
 
       <div class="tb-actions">
-        <button class="tb-btn primary active" id="tb-run" title="运行 / 暂停 (Space)">运行</button>
-        <button class="tb-btn" id="tb-step" title="暂停态单步推进 (.)">单步</button>
+        <button class="tb-btn primary active" id="tb-run" title="运行 / 暂停 (Space)">⏸ 运行中</button>
+        <button class="tb-btn" id="tb-step" title="暂停态单步推进 (.)">⏭ 单步</button>
         <select class="tb-select" id="tb-scale" title="仿真时间倍率">
           <option value="0.1">0.1×</option>
           <option value="0.25">0.25×</option>
@@ -161,7 +161,11 @@ export class TopBar {
       this.phasePill.textContent = f.run_mode === 'timed' && f.control_mode !== 'manual' ? `评测 · ${pTxt}` : pTxt;
 
       this.btnRun.classList.toggle('active', f.running);
-      this.btnRun.textContent = f.running ? '运行中' : '已暂停';
+      this.btnRun.textContent = f.running ? '⏸ 运行中' : '▶ 已暂停';
+      const stepBtn = this.el.querySelector<HTMLButtonElement>('#tb-step');
+      if (stepBtn) {
+        stepBtn.classList.toggle('subtle', f.running);
+      }
       const scaleStr = String(f.time_scale);
       if (this.selScale.value !== scaleStr) {
         // Match closest option cleanly

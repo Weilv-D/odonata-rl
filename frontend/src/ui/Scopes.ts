@@ -1,6 +1,6 @@
 import type { SimFrame, UVLMSweepPoint } from '../types';
 
-/** Precision flat-surface telemetry oscilloscopes (Force, Residual, RC PWM, UVLM Curve). */
+/** Precision flat-surface telemetry oscilloscopes with ResizeObserver & crisp readable typography. */
 export class ScopesRenderer {
   private forceCanvas: HTMLCanvasElement;
   private resCanvas: HTMLCanvasElement;
@@ -13,6 +13,11 @@ export class ScopesRenderer {
   private histRecoil: number[] = [];
   private readonly maxLen = 140;
 
+  private lastFrame: SimFrame | null = null;
+  private lastUvlm: UVLMSweepPoint[] | null = null;
+  private lastReplaySlice: SimFrame[] | null = null;
+  private resizeObserver: ResizeObserver | null = null;
+
   constructor(
     forceCanvas: HTMLCanvasElement,
     resCanvas: HTMLCanvasElement,
@@ -24,6 +29,23 @@ export class ScopesRenderer {
     this.rcCanvas = rcCanvas;
     this.uvlmCanvas = uvlmCanvas;
     this.resize();
+
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(() => {
+        this.resize();
+        if (this.lastFrame) {
+          this.redrawCurrent(this.lastFrame, this.lastUvlm, this.lastReplaySlice);
+        }
+      });
+      for (const cv of [this.forceCanvas, this.resCanvas, this.rcCanvas, this.uvlmCanvas]) {
+        if (cv.parentElement) this.resizeObserver.observe(cv.parentElement);
+      }
+    }
+  }
+
+  public dispose(): void {
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
   }
 
   public resize(): void {
@@ -31,8 +53,12 @@ export class ScopesRenderer {
     for (const cv of [this.forceCanvas, this.resCanvas, this.rcCanvas, this.uvlmCanvas]) {
       const r = cv.getBoundingClientRect();
       if (r.width > 0 && r.height > 0) {
-        cv.width = Math.round(r.width * dpr);
-        cv.height = Math.round(r.height * dpr);
+        const nw = Math.round(r.width * dpr);
+        const nh = Math.round(r.height * dpr);
+        if (cv.width !== nw || cv.height !== nh) {
+          cv.width = nw;
+          cv.height = nh;
+        }
       }
     }
   }
@@ -49,6 +75,10 @@ export class ScopesRenderer {
     uvlmCruise: UVLMSweepPoint[] | null,
     replaySlice: SimFrame[] | null = null,
   ): void {
+    this.lastFrame = frame;
+    this.lastUvlm = uvlmCruise;
+    this.lastReplaySlice = replaySlice;
+
     if (replaySlice !== null) {
       const slice = replaySlice.slice(-this.maxLen);
       this.drawForceScope(
@@ -81,6 +111,9 @@ export class ScopesRenderer {
     uvlmCruise: UVLMSweepPoint[] | null,
     replaySlice: SimFrame[] | null = null,
   ): void {
+    this.lastFrame = frame;
+    this.lastUvlm = uvlmCruise;
+    this.lastReplaySlice = replaySlice;
     if (replaySlice !== null) {
       this.pushAndDraw(frame, uvlmCruise, replaySlice);
       return;
@@ -106,21 +139,21 @@ export class ScopesRenderer {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     ctx.clearRect(0, 0, w, h);
 
-    const padL = 28 * dpr;
-    const padR = 8 * dpr;
-    const padT = 8 * dpr;
-    const padB = 18 * dpr;
+    const padL = 32 * dpr;
+    const padR = 10 * dpr;
+    const padT = 10 * dpr;
+    const padB = 22 * dpr;
     const pw = w - padL - padR;
     const ph = h - padT - padB;
     const yMin = -1.2;
     const yMax = 5.0;
     const mapY = (v: number) => padT + ph * (1 - Math.max(0, Math.min(1, (v - yMin) / (yMax - yMin))));
 
-    // Minimal horizontal reference gridlines
-    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
-    ctx.lineWidth = 1;
-    ctx.font = `500 ${8.5 * dpr}px "JetBrains Mono", monospace`;
-    ctx.fillStyle = '#6c7788';
+    // Horizontal reference gridlines
+    ctx.strokeStyle = 'rgba(255,255,255,0.07)';
+    ctx.lineWidth = 1 * dpr;
+    ctx.font = `500 ${9.5 * dpr}px "JetBrains Mono", monospace`;
+    ctx.fillStyle = '#8b99ab';
     ctx.textAlign = 'right';
     for (const v of [0, 2, 4]) {
       const yy = mapY(v);
@@ -128,15 +161,15 @@ export class ScopesRenderer {
       ctx.moveTo(padL, yy);
       ctx.lineTo(w - padR, yy);
       ctx.stroke();
-      ctx.fillText(`${v}N`, padL - 5 * dpr, yy + 3 * dpr);
+      ctx.fillText(`${v}N`, padL - 5 * dpr, yy + 3.2 * dpr);
     }
 
     // Weight reference line (1.96 N)
     const wy = mapY(weightN);
     ctx.save();
     ctx.setLineDash([4 * dpr, 3 * dpr]);
-    ctx.strokeStyle = 'rgba(245, 166, 35, 0.55)';
-    ctx.lineWidth = 1.1 * dpr;
+    ctx.strokeStyle = 'rgba(245, 166, 35, 0.58)';
+    ctx.lineWidth = 1.2 * dpr;
     ctx.beginPath();
     ctx.moveTo(padL, wy);
     ctx.lineTo(w - padR, wy);
@@ -156,17 +189,17 @@ export class ScopesRenderer {
       }
       ctx.stroke();
     };
-    drawSeries(sRecoil, 'rgba(167, 139, 250, 0.72)', 1.0);
-    drawSeries(sFore, 'rgba(56, 189, 248, 0.85)', 1.2);
-    drawSeries(sHind, 'rgba(52, 211, 153, 0.85)', 1.2);
-    drawSeries(sTotal, '#f5a623', 1.9);
+    drawSeries(sRecoil, 'rgba(167, 139, 250, 0.78)', 1.15);
+    drawSeries(sFore, 'rgba(56, 189, 248, 0.88)', 1.35);
+    drawSeries(sHind, 'rgba(52, 211, 153, 0.88)', 1.35);
+    drawSeries(sTotal, '#f5a623', 2.1);
 
-    ctx.font = `500 ${8 * dpr}px "JetBrains Mono", monospace`;
+    ctx.font = `600 ${9.2 * dpr}px "JetBrains Mono", monospace`;
     ctx.textAlign = 'left';
-    ctx.fillStyle = '#f5a623'; ctx.fillText('总升力', padL + pw * 0.01, h - 5 * dpr);
-    ctx.fillStyle = '#38bdf8'; ctx.fillText('前翼', padL + pw * 0.30, h - 5 * dpr);
-    ctx.fillStyle = '#34d399'; ctx.fillText('后翼', padL + pw * 0.54, h - 5 * dpr);
-    ctx.fillStyle = '#a78bfa'; ctx.fillText('反冲', padL + pw * 0.77, h - 5 * dpr);
+    ctx.fillStyle = '#f5a623'; ctx.fillText('●总升力', padL + pw * 0.00, h - 6 * dpr);
+    ctx.fillStyle = '#38bdf8'; ctx.fillText('●前翼', padL + pw * 0.30, h - 6 * dpr);
+    ctx.fillStyle = '#34d399'; ctx.fillText('●后翼', padL + pw * 0.54, h - 6 * dpr);
+    ctx.fillStyle = '#a78bfa'; ctx.fillText('●反冲', padL + pw * 0.77, h - 6 * dpr);
   }
 
   private drawResidualScope(resAction: number[], alphaRl: number): void {
@@ -181,32 +214,32 @@ export class ScopesRenderer {
     const labels = ['Δf', 'ΔΦ', 'θFL', 'θFR', 'θHL', 'θHR', 'AbP', 'AbY'];
     const padL = 8 * dpr;
     const padR = 8 * dpr;
-    const padT = 8 * dpr;
-    const padB = 18 * dpr;
+    const padT = 12 * dpr;
+    const padB = 20 * dpr;
     const pw = w - padL - padR;
     const ph = h - padT - padB;
     const midY = padT + ph * 0.5;
 
-    ctx.strokeStyle = 'rgba(255,255,255,0.10)';
-    ctx.lineWidth = 1;
+    ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+    ctx.lineWidth = 1 * dpr;
     ctx.beginPath();
     ctx.moveTo(padL, midY);
     ctx.lineTo(w - padR, midY);
     ctx.stroke();
 
     const step = pw / 8;
-    const barW = Math.max(6 * dpr, step * 0.5);
+    const barW = Math.max(8 * dpr, step * 0.54);
     for (let i = 0; i < 8; i++) {
       const val = (resAction[i] ?? 0) * alphaRl;
       const cx = padL + i * step + step * 0.5;
       const bh = Math.max(-1, Math.min(1, val)) * (ph * 0.44);
       ctx.fillStyle = val >= 0 ? '#34d399' : '#f5a623';
-      ctx.fillRect(cx - barW * 0.5, bh >= 0 ? midY - bh : midY, barW, Math.abs(bh));
+      ctx.fillRect(cx - barW * 0.5, bh >= 0 ? midY - bh : midY, barW, Math.max(1.2 * dpr, Math.abs(bh)));
 
-      ctx.fillStyle = '#7e8a9c';
-      ctx.font = `500 ${8 * dpr}px "JetBrains Mono", monospace`;
+      ctx.fillStyle = '#9aa8ba';
+      ctx.font = `600 ${9.0 * dpr}px "JetBrains Mono", monospace`;
       ctx.textAlign = 'center';
-      ctx.fillText(labels[i], cx, h - 4 * dpr);
+      ctx.fillText(labels[i], cx, h - 5 * dpr);
     }
   }
 
@@ -220,10 +253,10 @@ export class ScopesRenderer {
     ctx.clearRect(0, 0, w, h);
 
     const names = ['CH1 ROL', 'CH2 PIT', 'CH3 THR', 'CH4 YAW', 'CH5 MOD', 'CH6 αRL', 'CH7 ΔΦ ', 'CH8 ARM'];
-    const padL = 46 * dpr;
-    const padR = 36 * dpr;
-    const padT = 4 * dpr;
-    const padB = 4 * dpr;
+    const padL = 56 * dpr;
+    const padR = 42 * dpr;
+    const padT = 5 * dpr;
+    const padB = 5 * dpr;
     const rowH = (h - padT - padB) / 8;
     const barW = w - padL - padR;
 
@@ -232,23 +265,23 @@ export class ScopesRenderer {
       const norm = Math.max(0, Math.min(1, (val - 1000) / 1000));
       const y = padT + i * rowH;
 
-      ctx.fillStyle = failsafe ? '#f87171' : '#8b97a8';
-      ctx.font = `500 ${7.8 * dpr}px "JetBrains Mono", monospace`;
+      ctx.fillStyle = failsafe ? '#f87171' : '#9aa8ba';
+      ctx.font = `600 ${9.0 * dpr}px "JetBrains Mono", monospace`;
       ctx.textAlign = 'left';
-      ctx.fillText(names[i], 3 * dpr, y + rowH * 0.72);
+      ctx.fillText(names[i], 4 * dpr, y + rowH * 0.72);
 
-      ctx.fillStyle = 'rgba(255,255,255,0.06)';
-      ctx.fillRect(padL, y + 3 * dpr, barW, rowH - 6 * dpr);
+      ctx.fillStyle = 'rgba(255,255,255,0.07)';
+      ctx.fillRect(padL, y + 3.5 * dpr, barW, rowH - 7 * dpr);
 
-      ctx.fillStyle = 'rgba(255,255,255,0.20)';
-      ctx.fillRect(padL + barW * 0.5, y + 2 * dpr, 1, rowH - 4 * dpr);
+      ctx.fillStyle = 'rgba(255,255,255,0.24)';
+      ctx.fillRect(padL + barW * 0.5, y + 2 * dpr, 1 * dpr, rowH - 4 * dpr);
 
       ctx.fillStyle = failsafe ? '#ef4444' : (i < 4 ? '#38bdf8' : '#34d399');
-      ctx.fillRect(padL, y + 3 * dpr, barW * norm, rowH - 6 * dpr);
+      ctx.fillRect(padL, y + 3.5 * dpr, barW * norm, rowH - 7 * dpr);
 
-      ctx.fillStyle = '#d3dbe6';
+      ctx.fillStyle = '#e2e8f0';
       ctx.textAlign = 'right';
-      ctx.fillText(`${val}`, w - 3 * dpr, y + rowH * 0.72);
+      ctx.fillText(`${val}`, w - 4 * dpr, y + rowH * 0.72);
     }
   }
 
@@ -263,14 +296,14 @@ export class ScopesRenderer {
 
     const padL = 24 * dpr;
     const padR = 10 * dpr;
-    const padT = 8 * dpr;
-    const padB = 18 * dpr;
+    const padT = 10 * dpr;
+    const padB = 22 * dpr;
     const pw = w - padL - padR;
     const ph = h - padT - padB;
 
     if (!cruise || cruise.length === 0) {
-      ctx.fillStyle = '#6c7788';
-      ctx.font = `500 ${9 * dpr}px "JetBrains Mono", monospace`;
+      ctx.fillStyle = '#8b99ab';
+      ctx.font = `500 ${10 * dpr}px "JetBrains Mono", monospace`;
       ctx.textAlign = 'center';
       ctx.fillText('等待 UVLM 标定曲线...', w * 0.5, h * 0.5);
       return;
@@ -283,8 +316,8 @@ export class ScopesRenderer {
     const lMax = Math.max(...lVals) + 0.15;
     const rMax = Math.max(...rVals, 1.0);
 
-    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
-    ctx.lineWidth = 1;
+    ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+    ctx.lineWidth = 1 * dpr;
     for (const deg of [0, 90, 180]) {
       const xx = mapX(deg);
       ctx.beginPath();
@@ -293,8 +326,8 @@ export class ScopesRenderer {
       ctx.stroke();
     }
 
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.78)';
-    ctx.lineWidth = 1.4 * dpr;
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.82)';
+    ctx.lineWidth = 1.6 * dpr;
     ctx.beginPath();
     cruise.forEach((p, i) => {
       const x = mapX(p.dphi_deg);
@@ -305,7 +338,7 @@ export class ScopesRenderer {
     ctx.stroke();
 
     ctx.strokeStyle = '#34d399';
-    ctx.lineWidth = 1.9 * dpr;
+    ctx.lineWidth = 2.1 * dpr;
     ctx.beginPath();
     cruise.forEach((p, i) => {
       const x = mapX(p.dphi_deg);
@@ -317,15 +350,15 @@ export class ScopesRenderer {
 
     const curX = mapX(Math.max(0, Math.min(180, currentDPhi)));
     ctx.strokeStyle = '#f5a623';
-    ctx.lineWidth = 1.4 * dpr;
+    ctx.lineWidth = 1.6 * dpr;
     ctx.beginPath();
     ctx.moveTo(curX, padT);
     ctx.lineTo(curX, h - padB);
     ctx.stroke();
 
-    ctx.font = `500 ${7.8 * dpr}px "JetBrains Mono", monospace`;
-    ctx.fillStyle = '#34d399'; ctx.textAlign = 'left'; ctx.fillText('升力 L(ΔΦ)', padL + 2 * dpr, h - 4 * dpr);
-    ctx.fillStyle = '#38bdf8'; ctx.fillText('脉动 RMS', padL + 66 * dpr, h - 4 * dpr);
-    ctx.fillStyle = '#f5a623'; ctx.textAlign = 'right'; ctx.fillText(`当前 ${Math.round(currentDPhi)}°`, w - padR, h - 4 * dpr);
+    ctx.font = `600 ${9.0 * dpr}px "JetBrains Mono", monospace`;
+    ctx.fillStyle = '#34d399'; ctx.textAlign = 'left'; ctx.fillText('升力 L(ΔΦ)', padL + 2 * dpr, h - 6 * dpr);
+    ctx.fillStyle = '#38bdf8'; ctx.fillText('脉动 RMS', padL + 78 * dpr, h - 6 * dpr);
+    ctx.fillStyle = '#f5a623'; ctx.textAlign = 'right'; ctx.fillText(`当前 ${Math.round(currentDPhi)}°`, w - padR, h - 6 * dpr);
   }
 }

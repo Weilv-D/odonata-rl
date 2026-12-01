@@ -12,7 +12,7 @@ import type {
   WaypointClickMode,
 } from '../types';
 import type { RCCockpit } from './RCCockpit';
-import { downloadBlob, escHtml, fmtSigned, markDragAwareRange, syncRangeValue } from './dom';
+import { downloadBlob, escHtml, fmtSigned, isRangeDragging, markDragAwareRange, syncRangeValue } from './dom';
 
 export interface LeftDockCallbacks {
   onClearTrails: () => void;
@@ -215,6 +215,10 @@ export class LeftDock {
                 <div class="kv-item"><span>CH6 档位</span><strong id="ld-rc-aeff">1.00</strong></div>
               </div>
               <button class="action-btn full" id="ld-toggle-sticks" style="margin-top:8px">隐藏虚拟双摇杆</button>
+              <div class="btn-row-2" style="margin-top:6px">
+                <button class="action-btn" id="ld-rc-layout" title="切换左右贴角分体 / 底部居中联体">布局: 左右分体</button>
+                <button class="action-btn" id="ld-rc-size" title="切换遥控摇杆尺寸 (152px / 188px)">摇杆: 标准</button>
+              </div>
             </section>
 
             <section class="panel-sec">
@@ -273,9 +277,9 @@ export class LeftDock {
                 <span class="sec-meta" id="ld-wp-count">4 航点</span>
               </div>
               <div class="wp-add-row">
-                <input class="num-inp" type="number" id="wp-in-x" value="2.0" step="0.5" min="-18" max="18" title="X (m)" />
-                <input class="num-inp" type="number" id="wp-in-y" value="2.2" step="0.2" min="0.6" max="8" title="Y 高度 (m)" />
-                <input class="num-inp" type="number" id="wp-in-z" value="3.0" step="0.5" min="-18" max="18" title="Z (m)" />
+                <label class="axis-inp" title="X 轴坐标 (m)"><span>X</span><input class="num-inp" type="number" id="wp-in-x" value="2.0" step="0.5" min="-18" max="18" /></label>
+                <label class="axis-inp" title="Y 飞行高度 (m)"><span>Y</span><input class="num-inp" type="number" id="wp-in-y" value="2.2" step="0.2" min="0.6" max="8" /></label>
+                <label class="axis-inp" title="Z 轴坐标 (m)"><span>Z</span><input class="num-inp" type="number" id="wp-in-z" value="3.0" step="0.5" min="-18" max="18" /></label>
                 <button class="action-btn accent" id="ld-wp-add">添加</button>
               </div>
               <div class="wp-list" id="ld-wp-list" style="margin-top:7px"></div>
@@ -284,7 +288,7 @@ export class LeftDock {
                 <button class="action-btn" id="ld-wp-default">默认航线</button>
                 <button class="action-btn" id="ld-wp-clear">清空</button>
               </div>
-              <p class="hint-text">点击队列中任意航点可立即直飞；按住 <b>Shift + 点击 3D 地面</b> 快捷选点。</p>
+              <p class="hint-text">航点模式下<b>直接单击 3D 地面</b>或右侧雷达即可设点；点击队列中任意航点可立即直飞。</p>
             </section>
           </div>
 
@@ -474,8 +478,10 @@ export class LeftDock {
     const polSel = this.q<HTMLSelectElement>('#ld-policy-sel');
     polSel.addEventListener('change', () => {
       const pid = polSel.value;
+      const optTxt = polSel.selectedOptions[0]?.textContent ?? pid;
       this.client.selectPolicy(pid);
       this.store.addLog('info', 'CTRL', `切换飞控策略权重: ${pid}`);
+      this.store.showToast(`策略已切换: ${optTxt}`, 'ok');
       this.sound.click(true);
     });
 
@@ -581,17 +587,31 @@ export class LeftDock {
         }
         this.client.sendFlightAction(act);
         this.store.addLog('info', 'CTRL', `执行飞行动作: ${btn.textContent}`);
+        this.store.showToast(`指令已下发: ${btn.textContent}`, 'info');
         this.sound.click(true);
       });
     });
     this.q('#ld-clear-trail').addEventListener('click', () => {
       this.cb.onClearTrails();
+      this.store.showToast('已清除飞行轨迹与统计', 'info');
       this.sound.click();
     });
 
     // RC Controls
     this.q('#ld-toggle-sticks').addEventListener('click', () => {
       this.store.setUi({ showRcOverlay: !this.store.showRcOverlay });
+      this.sound.click();
+    });
+    this.q('#ld-rc-layout').addEventListener('click', () => {
+      const next = this.store.rcLayout === 'split' ? 'docked' : 'split';
+      this.store.setUi({ rcLayout: next });
+      this.store.showToast(next === 'split' ? '遥控摇杆：左右分体悬浮' : '遥控摇杆：底部居中联体', 'info');
+      this.sound.click();
+    });
+    this.q('#ld-rc-size').addEventListener('click', () => {
+      const next = this.store.rcStickSize === 'md' ? 'lg' : 'md';
+      this.store.setUi({ rcStickSize: next });
+      this.store.showToast(next === 'lg' ? '遥控摇杆：加大尺寸 (188px)' : '遥控摇杆：标准尺寸 (152px)', 'info');
       this.sound.click();
     });
     this.el.querySelectorAll<HTMLButtonElement>('#ld-rc-submode .seg-opt').forEach((btn) => {
@@ -700,12 +720,26 @@ export class LeftDock {
     for (const [sel, key] of wtMap) {
       const inp = this.q<HTMLInputElement>(sel);
       inp.addEventListener('input', () => {
-        this.client.setManual({ [key]: Number(inp.value) });
+        const v = Number(inp.value);
+        if (key === 'freq') this.q('#wt-v-freq').textContent = `${v.toFixed(2)} Hz`;
+        else if (key === 'dphi_deg') this.q('#wt-v-dphi').textContent = `${Math.round(v)}°`;
+        else if (key === 'airspeed') this.q('#wt-v-air').textContent = `${v.toFixed(1)} m/s`;
+        else if (key === 'body_pitch_deg' || key === 'body_roll_deg') {
+          this.q('#wt-v-att').textContent = `${fmtSigned(Number(this.q<HTMLInputElement>('#wt-pitch').value), 0)}° / ${fmtSigned(Number(this.q<HTMLInputElement>('#wt-roll').value), 0)}°`;
+        } else if (key === 'theta_FL_deg' || key === 'theta_FR_deg') {
+          this.q('#wt-v-fore').textContent = `${fmtSigned(Number(this.q<HTMLInputElement>('#wt-fl').value), 0)}° / ${fmtSigned(Number(this.q<HTMLInputElement>('#wt-fr').value), 0)}°`;
+        } else if (key === 'theta_HL_deg' || key === 'theta_HR_deg') {
+          this.q('#wt-v-hind').textContent = `${fmtSigned(Number(this.q<HTMLInputElement>('#wt-hl').value), 0)}° / ${fmtSigned(Number(this.q<HTMLInputElement>('#wt-hr').value), 0)}°`;
+        } else if (key === 'abd_pitch_deg' || key === 'abd_yaw_deg') {
+          this.q('#wt-v-abd').textContent = `${fmtSigned(Number(this.q<HTMLInputElement>('#wt-abdp').value), 0)}° / ${fmtSigned(Number(this.q<HTMLInputElement>('#wt-abdy').value), 0)}°`;
+        }
+        this.client.setManual({ [key]: v });
       });
     }
 
     this.q('#wt-rec-pt').addEventListener('click', () => {
-      this.store.recordWindTunnelSample();
+      const s = this.store.recordWindTunnelSample();
+      if (s) this.store.showToast(`已记录测点 #${s.id} (L/W = ${s.lwRatio.toFixed(2)})`, 'ok');
       this.sound.click(true);
     });
     this.q('#wt-clr-pts').addEventListener('click', () => {
@@ -752,11 +786,13 @@ export class LeftDock {
       const a = Number(this.q<HTMLInputElement>('#env-gust-ang').value);
       this.client.triggerGust(m, a, 1.5);
       this.store.addLog('warn', 'ENV', `注入 1-cos 阵风冲击 (${m.toFixed(1)} m/s, 方向 ${Math.round(a)}°)`);
+      this.store.showToast(`注入阵风冲击 ${m.toFixed(1)} m/s (${Math.round(a)}°)`, 'warn');
       this.sound.click(true);
     });
     this.q('#env-wind-rst').addEventListener('click', () => {
       this.client.resetWind();
       this.store.addLog('info', 'ENV', '恢复当前任务默认风场配置');
+      this.store.showToast('已恢复默认风场配置', 'info');
       this.sound.click();
     });
 
@@ -764,11 +800,13 @@ export class LeftDock {
     this.q('#env-stall').addEventListener('click', () => {
       this.client.triggerStall();
       this.store.addLog('warn', 'ENV', '注入大攻角 (+38°) 失速扰动');
+      this.store.showToast('已注入 +38° 大攻角失速扰动', 'warn');
       this.sound.click(true);
     });
     this.q('#env-stall-rec').addEventListener('click', () => {
       this.client.recoverStall();
       this.store.addLog('ok', 'ENV', '执行失速改出复位');
+      this.store.showToast('失速改出复位完成', 'ok');
       this.sound.click(true);
     });
 
@@ -911,8 +949,11 @@ export class LeftDock {
     const effBadge = this.q('#ld-alpha-eff-badge');
     effBadge.textContent = `生效 α=${f.alpha_rl.toFixed(2)}`;
     effBadge.classList.toggle('accent-text', f.alpha_rl > 0.01);
-    syncRangeValue(this.q<HTMLInputElement>('#ld-alpha-sl'), alphaSet);
-    this.q('#ld-alpha-val').textContent = alphaSet.toFixed(2);
+    const alphaSl = this.q<HTMLInputElement>('#ld-alpha-sl');
+    syncRangeValue(alphaSl, alphaSet);
+    if (!isRangeDragging(alphaSl)) {
+      this.q('#ld-alpha-val').textContent = alphaSet.toFixed(2);
+    }
     this.el.querySelectorAll<HTMLButtonElement>('#ld-alpha-seg .seg-opt').forEach((b) => {
       const target = Number(b.dataset.a);
       const match = target === 0
@@ -921,8 +962,21 @@ export class LeftDock {
       b.classList.toggle('active', match);
     });
 
-    // --- Global Lifecycle Phase Sync ---
-    this.q('#ld-phase-meta').textContent = f.flight_phase ?? 'FLYING';
+    // --- Global Lifecycle Phase Sync (contextually highlights primary action) ---
+    const phase = f.flight_phase ?? 'FLYING';
+    this.q('#ld-phase-meta').textContent = phase;
+    this.el.querySelectorAll<HTMLButtonElement>('[data-fact]').forEach((b) => {
+      const act = b.dataset.fact;
+      const isPrimary =
+        ((phase === 'IDLE' || phase === 'CRASHED') && (act === 'takeoff' || act === 'reset_air'))
+        || (phase === 'FLYING' && (act === 'land' || act === 'rth'));
+      const isActivePhase =
+        (phase === 'TAKEOFF' && act === 'takeoff')
+        || (phase === 'LANDING' && act === 'land')
+        || (phase === 'RTH' && act === 'rth');
+      b.classList.toggle('accent', isPrimary || isActivePhase);
+      b.classList.toggle('active', isActivePhase);
+    });
 
     // --- Autonomous Run Mode, Clock & Tasks ---
     const isTimed = f.run_mode === 'timed';
@@ -953,12 +1007,15 @@ export class LeftDock {
     });
     this.q('#ld-free-env').hidden = f.task_id !== 4;
     if (sess?.free_env) {
-      syncRangeValue(this.q<HTMLInputElement>('#fe-spd'), sess.free_env.target_speed);
-      syncRangeValue(this.q<HTMLInputElement>('#fe-alt'), sess.free_env.target_alt);
-      syncRangeValue(this.q<HTMLInputElement>('#fe-yaw'), sess.free_env.target_yaw_deg);
-      this.q('#fe-v-spd').textContent = `${sess.free_env.target_speed.toFixed(1)} m/s`;
-      this.q('#fe-v-alt').textContent = `${sess.free_env.target_alt.toFixed(1)} m`;
-      this.q('#fe-v-yaw').textContent = `${Math.round(sess.free_env.target_yaw_deg)}°`;
+      const feSpd = this.q<HTMLInputElement>('#fe-spd');
+      const feAlt = this.q<HTMLInputElement>('#fe-alt');
+      const feYaw = this.q<HTMLInputElement>('#fe-yaw');
+      syncRangeValue(feSpd, sess.free_env.target_speed);
+      syncRangeValue(feAlt, sess.free_env.target_alt);
+      syncRangeValue(feYaw, sess.free_env.target_yaw_deg);
+      if (!isRangeDragging(feSpd)) this.q('#fe-v-spd').textContent = `${sess.free_env.target_speed.toFixed(1)} m/s`;
+      if (!isRangeDragging(feAlt)) this.q('#fe-v-alt').textContent = `${sess.free_env.target_alt.toFixed(1)} m`;
+      if (!isRangeDragging(feYaw)) this.q('#fe-v-yaw').textContent = `${Math.round(sess.free_env.target_yaw_deg)}°`;
       this.q<HTMLInputElement>('#fe-glide').checked = Boolean(sess.free_env.glide);
     }
 
@@ -970,6 +1027,8 @@ export class LeftDock {
     this.q('#ld-rc-rssi').textContent = `${f.rc.rssi_pct}%`;
     this.q('#ld-rc-aeff').textContent = f.rc.alpha_switch.toFixed(2);
     this.q('#ld-toggle-sticks').textContent = this.store.showRcOverlay ? '隐藏虚拟双摇杆' : '显示虚拟双摇杆';
+    this.q('#ld-rc-layout').textContent = this.store.rcLayout === 'split' ? '布局: 左右分体' : '布局: 底部居中';
+    this.q('#ld-rc-size').textContent = this.store.rcStickSize === 'lg' ? '摇杆: 加大' : '摇杆: 标准';
 
     this.el.querySelectorAll<HTMLButtonElement>('#ld-rc-submode .seg-opt').forEach((b) => {
       b.classList.toggle('active', b.dataset.rcm === f.rc.submode);
@@ -977,8 +1036,11 @@ export class LeftDock {
     this.el.querySelectorAll<HTMLButtonElement>('#ld-rc-arm .seg-opt').forEach((b) => {
       b.classList.toggle('active', b.dataset.arm === f.rc.arm_state);
     });
-    syncRangeValue(this.q<HTMLInputElement>('#ld-rc-dphi'), Math.round(f.rc.dphi_knob_deg));
-    this.q('#ld-rc-dphi-val').textContent = `${Math.round(f.rc.dphi_knob_deg)}°`;
+    const rcDphiSl = this.q<HTMLInputElement>('#ld-rc-dphi');
+    syncRangeValue(rcDphiSl, Math.round(f.rc.dphi_knob_deg));
+    if (!isRangeDragging(rcDphiSl)) {
+      this.q('#ld-rc-dphi-val').textContent = `${Math.round(f.rc.dphi_knob_deg)}°`;
+    }
     const fsBtn = this.q<HTMLButtonElement>('#ld-fs-toggle');
     fsBtn.textContent = f.rc.failsafe ? '恢复 RC 链路' : '模拟 RC 链路失控';
     fsBtn.classList.toggle('active', f.rc.failsafe);
@@ -1019,28 +1081,48 @@ export class LeftDock {
       }
     }
 
-    // --- Wind tunnel sync ---
+    // --- Wind tunnel sync (drag-aware so labels never flicker!) ---
     if (sess?.manual) {
       const mCmd = sess.manual;
-      syncRangeValue(this.q<HTMLInputElement>('#wt-freq'), mCmd.freq);
-      syncRangeValue(this.q<HTMLInputElement>('#wt-dphi'), mCmd.dphi_deg);
-      syncRangeValue(this.q<HTMLInputElement>('#wt-air'), mCmd.airspeed);
-      syncRangeValue(this.q<HTMLInputElement>('#wt-pitch'), mCmd.body_pitch_deg);
-      syncRangeValue(this.q<HTMLInputElement>('#wt-roll'), mCmd.body_roll_deg);
-      syncRangeValue(this.q<HTMLInputElement>('#wt-fl'), mCmd.theta_FL_deg);
-      syncRangeValue(this.q<HTMLInputElement>('#wt-fr'), mCmd.theta_FR_deg);
-      syncRangeValue(this.q<HTMLInputElement>('#wt-hl'), mCmd.theta_HL_deg);
-      syncRangeValue(this.q<HTMLInputElement>('#wt-hr'), mCmd.theta_HR_deg);
-      syncRangeValue(this.q<HTMLInputElement>('#wt-abdp'), mCmd.abd_pitch_deg);
-      syncRangeValue(this.q<HTMLInputElement>('#wt-abdy'), mCmd.abd_yaw_deg);
+      const slFreq = this.q<HTMLInputElement>('#wt-freq');
+      const slDphi = this.q<HTMLInputElement>('#wt-dphi');
+      const slAir = this.q<HTMLInputElement>('#wt-air');
+      const slPitch = this.q<HTMLInputElement>('#wt-pitch');
+      const slRoll = this.q<HTMLInputElement>('#wt-roll');
+      const slFl = this.q<HTMLInputElement>('#wt-fl');
+      const slFr = this.q<HTMLInputElement>('#wt-fr');
+      const slHl = this.q<HTMLInputElement>('#wt-hl');
+      const slHr = this.q<HTMLInputElement>('#wt-hr');
+      const slAbdp = this.q<HTMLInputElement>('#wt-abdp');
+      const slAbdy = this.q<HTMLInputElement>('#wt-abdy');
 
-      this.q('#wt-v-freq').textContent = `${mCmd.freq.toFixed(2)} Hz`;
-      this.q('#wt-v-dphi').textContent = `${Math.round(mCmd.dphi_deg)}°`;
-      this.q('#wt-v-air').textContent = `${mCmd.airspeed.toFixed(1)} m/s`;
-      this.q('#wt-v-att').textContent = `${fmtSigned(mCmd.body_pitch_deg, 0)}° / ${fmtSigned(mCmd.body_roll_deg, 0)}°`;
-      this.q('#wt-v-fore').textContent = `${fmtSigned(mCmd.theta_FL_deg, 0)}° / ${fmtSigned(mCmd.theta_FR_deg, 0)}°`;
-      this.q('#wt-v-hind').textContent = `${fmtSigned(mCmd.theta_HL_deg, 0)}° / ${fmtSigned(mCmd.theta_HR_deg, 0)}°`;
-      this.q('#wt-v-abd').textContent = `${fmtSigned(mCmd.abd_pitch_deg, 0)}° / ${fmtSigned(mCmd.abd_yaw_deg, 0)}°`;
+      syncRangeValue(slFreq, mCmd.freq);
+      syncRangeValue(slDphi, mCmd.dphi_deg);
+      syncRangeValue(slAir, mCmd.airspeed);
+      syncRangeValue(slPitch, mCmd.body_pitch_deg);
+      syncRangeValue(slRoll, mCmd.body_roll_deg);
+      syncRangeValue(slFl, mCmd.theta_FL_deg);
+      syncRangeValue(slFr, mCmd.theta_FR_deg);
+      syncRangeValue(slHl, mCmd.theta_HL_deg);
+      syncRangeValue(slHr, mCmd.theta_HR_deg);
+      syncRangeValue(slAbdp, mCmd.abd_pitch_deg);
+      syncRangeValue(slAbdy, mCmd.abd_yaw_deg);
+
+      if (!isRangeDragging(slFreq)) this.q('#wt-v-freq').textContent = `${mCmd.freq.toFixed(2)} Hz`;
+      if (!isRangeDragging(slDphi)) this.q('#wt-v-dphi').textContent = `${Math.round(mCmd.dphi_deg)}°`;
+      if (!isRangeDragging(slAir)) this.q('#wt-v-air').textContent = `${mCmd.airspeed.toFixed(1)} m/s`;
+      if (!isRangeDragging(slPitch) && !isRangeDragging(slRoll)) {
+        this.q('#wt-v-att').textContent = `${fmtSigned(mCmd.body_pitch_deg, 0)}° / ${fmtSigned(mCmd.body_roll_deg, 0)}°`;
+      }
+      if (!isRangeDragging(slFl) && !isRangeDragging(slFr)) {
+        this.q('#wt-v-fore').textContent = `${fmtSigned(mCmd.theta_FL_deg, 0)}° / ${fmtSigned(mCmd.theta_FR_deg, 0)}°`;
+      }
+      if (!isRangeDragging(slHl) && !isRangeDragging(slHr)) {
+        this.q('#wt-v-hind').textContent = `${fmtSigned(mCmd.theta_HL_deg, 0)}° / ${fmtSigned(mCmd.theta_HR_deg, 0)}°`;
+      }
+      if (!isRangeDragging(slAbdp) && !isRangeDragging(slAbdy)) {
+        this.q('#wt-v-abd').textContent = `${fmtSigned(mCmd.abd_pitch_deg, 0)}° / ${fmtSigned(mCmd.abd_yaw_deg, 0)}°`;
+      }
     }
     this.q<HTMLInputElement>('#ld-wt-tether').checked = !f.free_flight;
     this.q('#ld-wt-rig-tag').textContent = f.free_flight ? '自由释放' : '系留天平';
@@ -1051,29 +1133,40 @@ export class LeftDock {
     this.q('#wt-bal-f').textContent = `${bf[0].toFixed(2)} / ${bf[1].toFixed(2)} / ${bf[2].toFixed(2)} N`;
     this.q('#wt-bal-m').textContent = `${bm[0].toFixed(3)} / ${bm[1].toFixed(3)} / ${bm[2].toFixed(3)}`;
 
-    // --- Environment, Plant Scale & Faults sync ---
+    // --- Environment, Plant Scale & Faults sync (drag-aware!) ---
     if (sess) {
       this.q('#env-wind-mode').textContent = sess.wind_user_override ? '手动覆盖' : '任务默认';
       this.q('#env-wind-mode').classList.toggle('accent-text', sess.wind_user_override);
-      syncRangeValue(this.q<HTMLInputElement>('#env-turb'), sess.turb_sigma);
-      syncRangeValue(this.q<HTMLInputElement>('#env-wx'), sess.wind_base[0]);
-      syncRangeValue(this.q<HTMLInputElement>('#env-wz'), sess.wind_base[2]);
-      this.q('#env-v-turb').textContent = `${sess.turb_sigma.toFixed(2)} m/s`;
-      this.q('#env-v-wbase').textContent = `${fmtSigned(sess.wind_base[0], 1)} / ${fmtSigned(sess.wind_base[2], 1)} m/s`;
+      const slTurb = this.q<HTMLInputElement>('#env-turb');
+      const slWx = this.q<HTMLInputElement>('#env-wx');
+      const slWz = this.q<HTMLInputElement>('#env-wz');
+      syncRangeValue(slTurb, sess.turb_sigma);
+      syncRangeValue(slWx, sess.wind_base[0]);
+      syncRangeValue(slWz, sess.wind_base[2]);
+      if (!isRangeDragging(slTurb)) this.q('#env-v-turb').textContent = `${sess.turb_sigma.toFixed(2)} m/s`;
+      if (!isRangeDragging(slWx) && !isRangeDragging(slWz)) {
+        this.q('#env-v-wbase').textContent = `${fmtSigned(sess.wind_base[0], 1)} / ${fmtSigned(sess.wind_base[2], 1)} m/s`;
+      }
 
       const km = sess.mass_scale ?? 1.0;
       const ka = sess.aero_scale ?? 1.0;
-      syncRangeValue(this.q<HTMLInputElement>('#env-mass'), km);
-      syncRangeValue(this.q<HTMLInputElement>('#env-aero'), ka);
-      this.q('#env-v-mass').textContent = `${km.toFixed(2)}×`;
-      this.q('#env-v-aero').textContent = `${ka.toFixed(2)}×`;
+      const slMass = this.q<HTMLInputElement>('#env-mass');
+      const slAero = this.q<HTMLInputElement>('#env-aero');
+      syncRangeValue(slMass, km);
+      syncRangeValue(slAero, ka);
+      if (!isRangeDragging(slMass)) this.q('#env-v-mass').textContent = `${km.toFixed(2)}×`;
+      if (!isRangeDragging(slAero)) this.q('#env-v-aero').textContent = `${ka.toFixed(2)}×`;
       this.q('#env-tw-true').textContent = (ka / Math.max(0.5, km)).toFixed(2);
 
       this.selectedFaultWing = sess.fault_wing;
       if (sess.fault_wing >= 0) {
-        syncRangeValue(this.q<HTMLInputElement>('#env-fhealth'), Math.round(sess.fault_health * 100));
-        syncRangeValue(this.q<HTMLInputElement>('#env-fstuck'), Math.round(sess.fault_stuck_deg));
-        this.q('#env-v-fparams').textContent = `${Math.round(sess.fault_health * 100)}% · ${fmtSigned(sess.fault_stuck_deg, 0)}°`;
+        const slFh = this.q<HTMLInputElement>('#env-fhealth');
+        const slFs = this.q<HTMLInputElement>('#env-fstuck');
+        syncRangeValue(slFh, Math.round(sess.fault_health * 100));
+        syncRangeValue(slFs, Math.round(sess.fault_stuck_deg));
+        if (!isRangeDragging(slFh) && !isRangeDragging(slFs)) {
+          this.q('#env-v-fparams').textContent = `${Math.round(sess.fault_health * 100)}% · ${fmtSigned(sess.fault_stuck_deg, 0)}°`;
+        }
       }
     }
 

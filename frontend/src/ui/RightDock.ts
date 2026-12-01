@@ -271,18 +271,21 @@ export class RightDock {
     this.q('#rd-batt-rst').addEventListener('click', () => {
       this.client.resetBattery();
       this.store.addLog('ok', 'SYS', '2S 450mAh LiPo 电池已更换至 100% SoC');
+      this.store.showToast('已更换满电 2S LiPo 电池 (100%)', 'ok');
       this.sound.click(true);
     });
     const infChk = this.q<HTMLInputElement>('#rd-batt-inf');
     infChk.addEventListener('change', () => {
       this.client.setInfiniteBattery(infChk.checked);
       this.store.addLog('info', 'SYS', infChk.checked ? '已切换至无限电量台架模式' : '已恢复 2S LiPo 真实耗电与低电迫降保护');
+      this.store.showToast(infChk.checked ? '已开启无限电量模式' : '已恢复真实电池耗电', 'info');
       this.sound.click();
     });
 
     // Recorder & Auto-play Replay
     this.q('#lab-rec-toggle').addEventListener('click', () => {
       this.store.toggleRecording();
+      this.store.showToast(this.store.isRecording ? '开始录制飞行遥测帧' : `录制已停止 (${this.store.recordedFrames.length} 帧)`, this.store.isRecording ? 'warn' : 'ok');
       this.sound.click(true);
     });
     this.q('#lab-replay-play').addEventListener('click', () => {
@@ -330,6 +333,10 @@ export class RightDock {
 
     this.q('#lab-ghost-save').addEventListener('click', () => this.cb.onSaveGhost());
     this.q('#lab-ghost-clear').addEventListener('click', () => this.cb.onClearGhost());
+  }
+
+  public dispose(): void {
+    this.scopes.dispose();
   }
 
   public resizeScopes(): void {
