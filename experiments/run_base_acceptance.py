@@ -7,8 +7,9 @@ Settings, evaluation seed 999, 200 episodes per task:
   4. GPU throughput: simulator alone and the full PPO training loop at 4096 environments
 
 Gates:
-  nominal Hover+Gust mean 3D position error <= 0.15 m
-  nominal AgileTraj  mean 3D position error <= 1.0 m
+  nominal Hover+Gust    mean 3D position error <= 0.12 m
+  nominal Envelope+dPhi mean 3D position error <= 0.25 m
+  nominal AgileTraj     mean 3D position error <= 0.80 m
   benchmark survival >= 98 % on Hover+Gust, Envelope+dPhi, AgileTraj (Stall+Fault: report only)
 
 Writes experiments/results/base_acceptance.json.

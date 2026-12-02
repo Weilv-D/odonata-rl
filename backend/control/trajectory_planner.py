@@ -452,7 +452,7 @@ class SmoothSplineTrajectory:
             u_grid = np.mod(u_grid, self._u_total)
         self._p_grid, dp_g, ddp_g = self._eval_spline_batch(u_grid)
 
-        # Unit 3D tangent, anisotropic vertical slope, and horizontal + 3D curvature
+        # Unit 3D tangent, anisotropic vertical slope, and decoupled horizontal vs vertical curvature
         dp_norm = np.maximum(np.linalg.norm(dp_g, axis=1, keepdims=True), 1e-6)
         self._tan_grid = dp_g / dp_norm
 
@@ -461,7 +461,17 @@ class SmoothSplineTrajectory:
         dp_h_norm = np.maximum(np.hypot(dp_g[:, 0], dp_g[:, 2]), 1e-6)
         cross_h = np.abs(dp_g[:, 0] * ddp_g[:, 2] - dp_g[:, 2] * ddp_g[:, 0])
         kappa_xz = cross_h / np.maximum(dp_h_norm ** 3, 1e-6)
-        kappa = np.maximum(kappa_3d, kappa_xz)
+        # Exact arc-length tangent derivative dt_hat/ds for decoupled horizontal/vertical centripetal acceleration
+        if self.closed:
+            dt_hat_ds_init = (np.roll(self._tan_grid, -1, axis=0) - np.roll(self._tan_grid, 1, axis=0)) / (2.0 * self._ds)
+        else:
+            dt_hat_ds_init = np.zeros_like(self._tan_grid)
+            dt_hat_ds_init[1:-1] = (self._tan_grid[2:] - self._tan_grid[:-2]) / (2.0 * self._ds)
+            dt_hat_ds_init[0] = (self._tan_grid[1] - self._tan_grid[0]) / self._ds
+            dt_hat_ds_init[-1] = (self._tan_grid[-1] - self._tan_grid[-2]) / self._ds
+        kappa_h = np.maximum(kappa_xz, np.hypot(dt_hat_ds_init[:, 0], dt_hat_ds_init[:, 2]))
+        kappa_y_signed = dt_hat_ds_init[:, 1]
+        kappa = np.maximum(kappa_3d, kappa_h)
         self._kappa_xz = kappa_xz
         self._kappa_grid = kappa
 
@@ -472,8 +482,16 @@ class SmoothSplineTrajectory:
             lim.v_climb_max / np.maximum(t_y, 1e-4),
             np.where(t_y < -1e-4, lim.v_descent_max / np.maximum(-t_y, 1e-4), self.v_max),
         )
-        # Curvature speed cap from horizontal friction-circle radius a_horiz_max + vertical curvature limit
-        v_curv = np.sqrt(lim.a_horiz_max / np.maximum(kappa, 1e-4))
+        a_climb_lim = max(0.3, float(lim.a_climb_max))
+        a_desc_lim = max(0.3, float(lim.a_descent_max))
+        # Decoupled horizontal friction-circle curvature cap + anisotropic vertical centripetal cap
+        v_curv_h = np.sqrt(lim.a_horiz_max / np.maximum(kappa_h, 1e-4))
+        v_curv_y = np.where(
+            kappa_y_signed > 1e-4,
+            np.sqrt(a_climb_lim / np.maximum(kappa_y_signed, 1e-4)),
+            np.where(kappa_y_signed < -1e-4, np.sqrt(a_desc_lim / np.maximum(-kappa_y_signed, 1e-4)), self.v_max),
+        )
+        v_curv = np.minimum(v_curv_h, v_curv_y)
         v_cap = np.minimum(self.v_max, np.minimum(v_curv, v_vert))
         if self.closed:
             # Keep only a safe numerical floor (0.20 m/s) so sharp corners strictly obey the lateral friction circle
@@ -484,32 +502,44 @@ class SmoothSplineTrajectory:
         v_prof = v_cap.copy()
         n_nodes = len(v_prof)
         a_horiz_sq = lim.a_horiz_max * lim.a_horiz_max
-        a_climb_lim = max(0.3, float(lim.a_climb_max))
-        a_desc_lim = max(0.3, float(lim.a_descent_max))
 
         if self.closed:
-            # 2 periodic forward passes (coupled friction-circle + vertical acceleration)
+            # 2 periodic forward passes (coupled horizontal friction-circle + vertical centripetal/tangential budget)
             for _ in range(2):
                 for k in range(n_nodes):
                     kn = (k + 1) % n_nodes
-                    a_lat = (v_prof[k] * v_prof[k]) * float(kappa_xz[k])
+                    v2 = v_prof[k] * v_prof[k]
+                    a_lat = v2 * float(kappa_h[k])
                     a_tan_avail = math.sqrt(max(0.0, a_horiz_sq - a_lat * a_lat))
+                    a_y_cent = v2 * float(kappa_y_signed[k])
                     ty_k = float(t_y[k])
-                    a_vert_cap = (a_climb_lim / ty_k) if ty_k > 1e-3 else ((a_desc_lim / (-ty_k)) if ty_k < -1e-3 else lim.a_acc_max)
+                    if ty_k > 1e-3:
+                        a_vert_cap = max(0.0, a_climb_lim - a_y_cent) / ty_k
+                    elif ty_k < -1e-3:
+                        a_vert_cap = max(0.0, a_desc_lim + a_y_cent) / (-ty_k)
+                    else:
+                        a_vert_cap = lim.a_acc_max
                     a_acc_eff = min(lim.a_acc_max, a_tan_avail, a_vert_cap)
-                    v_next_max = math.sqrt(v_prof[k] * v_prof[k] + 2.0 * a_acc_eff * self._ds)
+                    v_next_max = math.sqrt(v2 + 2.0 * a_acc_eff * self._ds)
                     if v_next_max < v_prof[kn]:
                         v_prof[kn] = v_next_max
-            # 2 periodic backward passes (coupled friction-circle + vertical braking)
+            # 2 periodic backward passes (coupled horizontal friction-circle + vertical braking budget)
             for _ in range(2):
                 for k in range(n_nodes - 1, -1, -1):
                     kp = (k - 1) % n_nodes
-                    a_lat = (v_prof[k] * v_prof[k]) * float(kappa_xz[k])
+                    v2 = v_prof[k] * v_prof[k]
+                    a_lat = v2 * float(kappa_h[k])
                     a_tan_avail = math.sqrt(max(0.0, a_horiz_sq - a_lat * a_lat))
+                    a_y_cent = v2 * float(kappa_y_signed[k])
                     ty_k = float(t_y[k])
-                    a_vert_cap = (a_desc_lim / ty_k) if ty_k > 1e-3 else ((a_climb_lim / (-ty_k)) if ty_k < -1e-3 else lim.a_dec_max)
+                    if ty_k > 1e-3:
+                        a_vert_cap = max(0.0, a_desc_lim + a_y_cent) / ty_k
+                    elif ty_k < -1e-3:
+                        a_vert_cap = max(0.0, a_climb_lim - a_y_cent) / (-ty_k)
+                    else:
+                        a_vert_cap = lim.a_dec_max
                     a_dec_eff = min(lim.a_dec_max, a_tan_avail, a_vert_cap)
-                    v_prev_max = math.sqrt(v_prof[k] * v_prof[k] + 2.0 * a_dec_eff * self._ds)
+                    v_prev_max = math.sqrt(v2 + 2.0 * a_dec_eff * self._ds)
                     if v_prev_max < v_prof[kp]:
                         v_prof[kp] = v_prev_max
 
@@ -538,20 +568,38 @@ class SmoothSplineTrajectory:
             v_prof[0] = min(v_prof[0], max(0.0, float(v_start)))
             v_prof[-1] = min(v_prof[-1], max(0.0, float(v_end)))
 
-            # Forward pass (friction-circle acceleration)
+            # Forward pass (coupled horizontal friction-circle + vertical centripetal/tangential budget)
             for k in range(n_nodes - 1):
-                a_lat = (v_prof[k] * v_prof[k]) * float(kappa_xz[k])
+                v2 = v_prof[k] * v_prof[k]
+                a_lat = v2 * float(kappa_h[k])
                 a_tan_avail = math.sqrt(max(0.0, a_horiz_sq - a_lat * a_lat))
-                a_acc_eff = min(lim.a_acc_max, max(0.25, a_tan_avail))
-                v_next_max = math.sqrt(v_prof[k] * v_prof[k] + 2.0 * a_acc_eff * self._ds)
+                a_y_cent = v2 * float(kappa_y_signed[k])
+                ty_k = float(t_y[k])
+                if ty_k > 1e-3:
+                    a_vert_cap = max(0.0, a_climb_lim - a_y_cent) / ty_k
+                elif ty_k < -1e-3:
+                    a_vert_cap = max(0.0, a_desc_lim + a_y_cent) / (-ty_k)
+                else:
+                    a_vert_cap = lim.a_acc_max
+                a_acc_eff = min(lim.a_acc_max, a_tan_avail, a_vert_cap)
+                v_next_max = math.sqrt(v2 + 2.0 * a_acc_eff * self._ds)
                 if v_next_max < v_prof[k + 1]:
                     v_prof[k + 1] = v_next_max
-            # Backward pass (friction-circle conservative braking)
+            # Backward pass (coupled horizontal friction-circle + vertical braking budget)
             for k in range(n_nodes - 1, 0, -1):
-                a_lat = (v_prof[k] * v_prof[k]) * float(kappa_xz[k])
+                v2 = v_prof[k] * v_prof[k]
+                a_lat = v2 * float(kappa_h[k])
                 a_tan_avail = math.sqrt(max(0.0, a_horiz_sq - a_lat * a_lat))
-                a_dec_eff = min(lim.a_dec_max, max(0.25, a_tan_avail))
-                v_prev_max = math.sqrt(v_prof[k] * v_prof[k] + 2.0 * a_dec_eff * self._ds)
+                a_y_cent = v2 * float(kappa_y_signed[k])
+                ty_k = float(t_y[k])
+                if ty_k > 1e-3:
+                    a_vert_cap = max(0.0, a_desc_lim + a_y_cent) / ty_k
+                elif ty_k < -1e-3:
+                    a_vert_cap = max(0.0, a_climb_lim - a_y_cent) / (-ty_k)
+                else:
+                    a_vert_cap = lim.a_dec_max
+                a_dec_eff = min(lim.a_dec_max, a_tan_avail, a_vert_cap)
+                v_prev_max = math.sqrt(v2 + 2.0 * a_dec_eff * self._ds)
                 if v_prev_max < v_prof[k - 1]:
                     v_prof[k - 1] = v_prev_max
 

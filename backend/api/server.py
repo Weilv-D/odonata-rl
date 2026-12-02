@@ -26,6 +26,7 @@ import ctypes
 import json
 import logging
 import math
+import os
 from pathlib import Path
 import random
 import re
@@ -50,34 +51,53 @@ _WIN_TIMER_LOCK = threading.Lock()
 _WIN_TIMER_REFS = 0
 
 
-@contextlib.contextmanager
-def _high_res_timer_scope() -> Iterator[None]:
-    """Request 1 ms OS timer resolution on Windows during active 100 Hz WS streaming (no-op on POSIX)."""
-    global _WIN_TIMER_REFS
-    acquired = False
-    if sys.platform == "win32":
+class _WinHighResTimer:
+    """Ref-counted Windows 1 ms OS timer guard acquired ONLY while streaming is active."""
+
+    def __init__(self) -> None:
+        self._held = False
+
+    def acquire(self) -> None:
+        global _WIN_TIMER_REFS
+        if self._held or sys.platform != "win32":
+            return
         with _WIN_TIMER_LOCK:
             if _WIN_TIMER_REFS == 0:
                 try:
-                    ctypes.windll.winmm.timeBeginPeriod(1)
-                    acquired = True
+                    # TIMERR_NOERROR == 0; do NOT increment refcount if winmm rejected the call
+                    if int(ctypes.windll.winmm.timeBeginPeriod(1)) == 0:
+                        _WIN_TIMER_REFS = 1
+                        self._held = True
                 except Exception:
-                    acquired = False
+                    self._held = False
             else:
-                acquired = True
-            if acquired:
                 _WIN_TIMER_REFS += 1
-    try:
-        yield
-    finally:
-        if acquired and sys.platform == "win32":
-            with _WIN_TIMER_LOCK:
-                _WIN_TIMER_REFS = max(0, _WIN_TIMER_REFS - 1)
+                self._held = True
+
+    def release(self) -> None:
+        global _WIN_TIMER_REFS
+        if not self._held or sys.platform != "win32":
+            return
+        self._held = False
+        with _WIN_TIMER_LOCK:
+            if _WIN_TIMER_REFS > 0:
+                _WIN_TIMER_REFS -= 1
                 if _WIN_TIMER_REFS == 0:
                     try:
                         ctypes.windll.winmm.timeEndPeriod(1)
                     except Exception:
                         pass
+
+
+@contextlib.contextmanager
+def _high_res_timer_scope() -> Iterator[None]:
+    """Context-manager wrapper around _WinHighResTimer (no-op on POSIX)."""
+    guard = _WinHighResTimer()
+    guard.acquire()
+    try:
+        yield
+    finally:
+        guard.release()
 
 
 def _configure_realtime_torch_threads() -> None:
@@ -129,15 +149,44 @@ CONSOLE_TASK_NAMES: Dict[int, str] = {
     4: "FreeEnvelope",
 }
 
-_LOCAL_ORIGIN_REGEX = r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$"
+_LOCAL_ORIGIN_REGEX = r"(?i)^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$"
 _LOCAL_ORIGIN_RE = re.compile(_LOCAL_ORIGIN_REGEX)
 MAX_WS_SESSIONS = 4
 _WS_LOCK = threading.Lock()
 _ACTIVE_WS_COUNT = 0
 
+
+def _parse_extra_allowed_origins() -> List[str]:
+    raw = os.environ.get("ODONATA_ALLOWED_ORIGINS", "").strip()
+    if not raw:
+        return []
+    return [item.strip().rstrip("/") for item in raw.split(",") if item.strip()]
+
+
+def _is_origin_allowed(origin: str) -> bool:
+    if not origin:
+        return True
+    if _LOCAL_ORIGIN_RE.match(origin):
+        return True
+    norm = origin.strip().rstrip("/").lower()
+    for allowed in _parse_extra_allowed_origins():
+        if allowed == "*" or allowed.lower() == norm:
+            return True
+    extra_re = os.environ.get("ODONATA_ALLOWED_ORIGIN_REGEX", "").strip()
+    if extra_re:
+        try:
+            if re.match(extra_re, origin, re.IGNORECASE):
+                return True
+        except re.error:
+            pass
+    return False
+
+
+_EXTRA_CORS_ORIGINS = _parse_extra_allowed_origins()
 app = FastAPI(title="ODONATA-M200 Dragonfly Aero, RC & Residual RL Digital Twin", version="2.0.0")
 app.add_middleware(
     CORSMiddleware,
+    allow_origins=_EXTRA_CORS_ORIGINS,
     allow_origin_regex=_LOCAL_ORIGIN_REGEX,
     allow_credentials=False,
     allow_methods=["*"],
@@ -627,31 +676,152 @@ class LiveDigitalTwinSession:
             stall_sum += float(sim.last_stall_ratio[0].item())
         return pwr_sum, stall_sum
 
+    def is_fast_tick_eligible(self) -> bool:
+        """True iff a single tick runs purely in Rust (safe for direct event-loop execution without blocking)."""
+        if self._fast_sim is None:
+            return False
+        if self.policy is not None and self._fast_actor is None:
+            eff_a, _ = self._effective_alpha_and_reason()
+            if eff_a > 1e-6:
+                return False
+        return True
+
+    def _sanitize_all_nan_state(self) -> None:
+        """Atomically purge all NaN/Inf from Rust + Python physics, telemetry, rings, strips & control buffers."""
+        if self._fast_sim is not None:
+            self._fast_sim.sanitize_nan_state()
+        else:
+            self.env.sim.sanitize_nan_state()
+        self.last_cmd.zero_()
+        self.last_base_cmd.zero_()
+        self.last_res_action.zero_()
+        self.env.last_base_cmd.zero_()
+        self.env.prev_res_action.zero_()
+        self._last_est_priv = None
+        self._sched_gust.zero_()
+        self._power_acc = 0.0
+        self._stall_acc = 0.0
+        self.env.obs_history.zero_()
+        self.obs_a = self.env.obs_history.reshape(1, self.env.actor_obs_dim)
+        self._reset_base_ctrl()
+        self._sensed_fresh = False
+        if not math.isfinite(self._bench_err_sum):
+            self._bench_err_sum = 0.0
+        if not math.isfinite(self._bench_err_max):
+            self._bench_err_max = 0.0
+        if not math.isfinite(self._bench_pwr_sum):
+            self._bench_pwr_sum = 0.0
+        if not math.isfinite(self._bench_stall_sum):
+            self._bench_stall_sum = 0.0
+
     # ------------------------------------------------------------------ Policy management
-    def _refresh_policy_catalog(self, auto_select: bool = False, force_refresh: bool = False) -> None:
-        self.available_policies = discover_policies(
+    def prepare_policy_catalog(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
+        """Disk-scan & validate policy catalog WITHOUT holding session lock."""
+        return discover_policies(
             self.env.frame_dim, self.env.action_dim, force_refresh=force_refresh
         )
-        if auto_select:
-            # Prefer canonical if compatible, else first compatible trained policy, else classical
-            chosen = next((p for p in self.available_policies if p["id"] == "canonical" and p["compatible"]), None)
-            if chosen is None:
-                chosen = next((p for p in self.available_policies if p["id"] != "classical" and p["compatible"]), None)
-            if chosen is not None:
-                self._select_policy_by_id(str(chosen["id"]))
-            else:
-                incompat = [p for p in self.available_policies if p["id"] != "classical" and not p["compatible"]]
-                self.policy = None
-                self.policy_loaded = False
-                self.policy_id = "classical"
-                self.policy_label = "仅经典底座 (α=0)"
-                self.policy_status_msg = (
-                    incompat[0]["reason"] if incompat else "未检测到兼容 RL 权重，当前由经典底座全权控制"
-                )
 
-    def _select_policy_by_id(self, pid: str) -> bool:
-        self.available_policies = discover_policies(self.env.frame_dim, self.env.action_dim)
-        entry = next((p for p in self.available_policies if p["id"] == pid), None)
+    def apply_policy_catalog(self, catalog: List[Dict[str, Any]]) -> None:
+        """Fast atomic swap of available_policies (safe under short session lock)."""
+        self.available_policies = catalog
+        self._state_dirty = True
+
+    def prepare_policy_load(self, pid: str, force_refresh: bool = False) -> Dict[str, Any]:
+        """Load & build policy objects off-lock (disk I/O + torch.load + Rust GRU actor build)."""
+        catalog = discover_policies(
+            self.env.frame_dim, self.env.action_dim, force_refresh=force_refresh
+        )
+        resolved_pid = pid
+        if pid == "__auto__":
+            chosen = next((p for p in catalog if p["id"] == "canonical" and p["compatible"]), None)
+            if chosen is None:
+                chosen = next((p for p in catalog if p["id"] != "classical" and p["compatible"]), None)
+            resolved_pid = str(chosen["id"]) if chosen is not None else "classical"
+            return {
+                "pid": resolved_pid,
+                "auto": True,
+                "catalog": catalog,
+                "entry": chosen,
+                "policy": None if chosen is None else None,
+                "fast_actor": None,
+                "error": "",
+            } if chosen is None else self._load_prepared_entry(resolved_pid, chosen, catalog, auto=True)
+
+        entry = next((p for p in catalog if p["id"] == resolved_pid), None)
+        if entry is None or resolved_pid == "classical":
+            return {
+                "pid": "classical",
+                "auto": False,
+                "catalog": catalog,
+                "entry": entry,
+                "policy": None,
+                "fast_actor": None,
+                "error": "",
+            }
+        if not entry["compatible"] or not entry["path"]:
+            return {
+                "pid": resolved_pid,
+                "auto": False,
+                "catalog": catalog,
+                "entry": entry,
+                "policy": None,
+                "fast_actor": None,
+                "error": str(entry.get("reason", "权重不兼容")),
+                "incompatible": True,
+            }
+        return self._load_prepared_entry(resolved_pid, entry, catalog, auto=False)
+
+    def _load_prepared_entry(
+        self,
+        pid: str,
+        entry: Dict[str, Any],
+        catalog: List[Dict[str, Any]],
+        auto: bool = False,
+    ) -> Dict[str, Any]:
+        try:
+            pol = load_policy_checkpoint(Path(entry["path"]), device=self.device)
+            fast_actor = build_rust_gru_actor(pol)
+            return {
+                "pid": pid,
+                "auto": auto,
+                "catalog": catalog,
+                "entry": entry,
+                "policy": pol,
+                "fast_actor": fast_actor,
+                "error": "",
+            }
+        except Exception as exc:
+            logger.warning("Failed to load policy %s: %s", pid, exc)
+            return {
+                "pid": pid,
+                "auto": auto,
+                "catalog": catalog,
+                "entry": entry,
+                "policy": None,
+                "fast_actor": None,
+                "error": f"加载失败: {exc}",
+            }
+
+    def apply_prepared_policy(self, bundle: Dict[str, Any]) -> bool:
+        """Microsecond atomic swap of prepared policy bundle (must be called under session lock)."""
+        self.available_policies = bundle["catalog"]
+        pid = str(bundle["pid"])
+        entry = bundle.get("entry")
+        is_auto = bool(bundle.get("auto", False))
+        self._state_dirty = True
+
+        if is_auto and entry is None:
+            incompat = [p for p in self.available_policies if p["id"] != "classical" and not p["compatible"]]
+            self.policy = None
+            self._fast_actor = None
+            self.policy_loaded = False
+            self.policy_id = "classical"
+            self.policy_label = "仅经典底座 (α=0)"
+            self.policy_status_msg = (
+                incompat[0]["reason"] if incompat else "未检测到兼容 RL 权重，当前由经典底座全权控制"
+            )
+            return False
+
         if entry is None or pid == "classical":
             self.policy = None
             self._fast_actor = None
@@ -671,48 +841,61 @@ class LiveDigitalTwinSession:
             if self.control_mode == "residual_rl":
                 self.control_mode = "classical"
             return True
-        if not entry["compatible"] or not entry["path"]:
-            self.policy_status_msg = str(entry.get("reason", "权重不兼容"))
+
+        if bundle.get("incompatible"):
+            self.policy_status_msg = str(bundle.get("error", "权重不兼容"))
             return False
-        try:
-            pol = load_policy_checkpoint(Path(entry["path"]), device=self.device)
-            new_base_mode = str(entry.get("base_mode", "residual"))
-            self.env.base_mode = "pure_rl" if new_base_mode == "pure_rl" else "residual"
-            self.env.prev_res_action.zero_()
-            self._reset_base_ctrl()
-            if pol.history_len != self.env.history_len:
-                # Rebuild history tensor shape seamlessly when hot-swapping H=1 / H=8 / H=20 policies
-                self.env.history_len = pol.history_len
-                self.env.actor_obs_dim = self.env.frame_dim * pol.history_len
-                self.env.obs_history = torch.zeros((1, pol.history_len, self.env.frame_dim), device=self.device)
-                self._sync_obs_history_snapshot(self._custom_goal)
-            self.policy = pol
-            self._fast_actor = build_rust_gru_actor(pol)
-            self.policy_loaded = True
-            self.policy_id = pid
-            self.policy_label = str(entry["label"])
-            self.policy_status_msg = ""
-            was_classical = self._user_selected_classical
-            self._user_selected_classical = False
-            self._last_est_priv = None
-            if was_classical or self.alpha_rl <= 1e-6:
-                self.alpha_rl = 1.0
-                self.env.alpha_rl = 1.0
-                if hasattr(self, "rc"):
-                    self._set_rc_alpha_pwm(1.0)
-            if self.control_mode == "classical" and self.alpha_rl > 1e-6:
-                self.control_mode = "residual_rl"
-            return True
-        except Exception as exc:
-            logger.warning("Failed to load policy %s: %s", pid, exc)
+
+        pol = bundle.get("policy")
+        if pol is None:
             self.policy = None
             self._fast_actor = None
             self.policy_loaded = False
             self.policy_id = "classical"
             self.policy_label = "仅经典底座 (α=0)"
-            self.policy_status_msg = f"加载失败: {exc}"
+            self.policy_status_msg = str(bundle.get("error", "加载失败"))
             self._last_est_priv = None
             return False
+
+        new_base_mode = str(entry.get("base_mode", "residual"))
+        self.env.base_mode = "pure_rl" if new_base_mode == "pure_rl" else "residual"
+        self.env.prev_res_action.zero_()
+        self._reset_base_ctrl()
+        if pol.history_len != self.env.history_len:
+            # Rebuild history tensor shape seamlessly when hot-swapping H=1 / H=8 / H=20 policies
+            self.env.history_len = pol.history_len
+            self.env.actor_obs_dim = self.env.frame_dim * pol.history_len
+            self.env.obs_history = torch.zeros((1, pol.history_len, self.env.frame_dim), device=self.device)
+            self._sync_obs_history_snapshot(self._custom_goal)
+        self.policy = pol
+        self._fast_actor = bundle.get("fast_actor")
+        self.policy_loaded = True
+        self.policy_id = pid
+        self.policy_label = str(entry["label"])
+        self.policy_status_msg = ""
+        was_classical = self._user_selected_classical
+        self._user_selected_classical = False
+        self._last_est_priv = None
+        if was_classical or self.alpha_rl <= 1e-6:
+            self.alpha_rl = 1.0
+            self.env.alpha_rl = 1.0
+            if hasattr(self, "rc"):
+                self._set_rc_alpha_pwm(1.0)
+        if self.control_mode == "classical" and self.alpha_rl > 1e-6:
+            self.control_mode = "residual_rl"
+        return True
+
+    def _refresh_policy_catalog(self, auto_select: bool = False, force_refresh: bool = False) -> None:
+        if auto_select:
+            bundle = self.prepare_policy_load("__auto__", force_refresh=force_refresh)
+            self.apply_prepared_policy(bundle)
+        else:
+            catalog = self.prepare_policy_catalog(force_refresh=force_refresh)
+            self.apply_policy_catalog(catalog)
+
+    def _select_policy_by_id(self, pid: str) -> bool:
+        bundle = self.prepare_policy_load(pid)
+        return self.apply_prepared_policy(bundle)
 
     @property
     def primary_mode(self) -> str:
@@ -1172,16 +1355,30 @@ class LiveDigitalTwinSession:
         sim = self.env.sim
         self._state_dirty = True
         if action == "takeoff":
-            if self.control_mode == "manual":
+            was_manual = (self.control_mode == "manual")
+            # Guard against yanking an already airborne FLYING craft down to 2.0 m
+            if (
+                not was_manual
+                and not self.emergency_killed
+                and self.flight_phase == "FLYING"
+            ):
+                return
+            if was_manual:
                 self.control_mode = "residual_rl" if (self.policy_loaded and self.alpha_rl > 1e-6) else "classical"
                 self.free_flight = True
+                self.env.task_id[0] = 0 if self.task_id == 4 else self.task_id
+                if self.task_id != 3:
+                    self._clear_t3_auto_fault_if_needed()
                 self._reset_base_ctrl()
                 self._restore_user_wind()
+                self._sync_obs_history_snapshot()
             if self.flight_phase == "CRASHED":
                 self.reset(task_id=self.task_id if self.control_mode not in ("rc", "waypoint") else None, ground_start=True, reset_battery=False)
             if self.control_mode == "rc" and self.rc.arm_state == "kill":
                 self._set_rc_arm_pwm("armed")
+                self._rc_prev_arm = "armed"
             self.emergency_killed = False
+            self._low_batt_landing = False
             self._takeoff_target_y = max(1.8, float(self.free_env["target_alt"]) if self.task_id == 4 else 2.0)
             self._land_anchor = [float(sim.pos[0, 0]), self._takeoff_target_y, float(sim.pos[0, 2])]
             _, _, y_now = quat_to_euler_yxz(sim.quat)
@@ -1221,8 +1418,9 @@ class LiveDigitalTwinSession:
             self.running = True
         elif action == "emergency_kill":
             self.emergency_killed = True
-            if self.control_mode == "rc":
-                self._set_rc_arm_pwm("kill")
+            # Always mirror KILL onto CH8 & _rc_prev_arm so subsequent RC re-arm latches current pose cleanly
+            self._set_rc_arm_pwm("kill")
+            self._rc_prev_arm = "kill"
             self._rth_planner.clear()
             sim.f_act[0] = 0.0
             self._patch_fast_sim()
@@ -1243,10 +1441,11 @@ class LiveDigitalTwinSession:
                 self._ctrl_sub_idx = 0
 
     # ------------------------------------------------------------------ Message handler
-    def handle_message(self, msg: Dict[str, Any]) -> None:
+    def handle_message(self, msg: Dict[str, Any], *, defer_policy_io: bool = False) -> Optional[str]:
         mtype = msg.get("type", "")
         sim = self.env.sim
         self._state_dirty = True
+        deferred_pid: Optional[str] = None
 
         if mtype == "set_params":
             if "running" in msg:
@@ -1263,11 +1462,15 @@ class LiveDigitalTwinSession:
                     self.stream_hz = new_hz
                     self._substep_accum = 0.0
             if "slow_mo" in msg:
-                self.time_scale = 0.25 if bool(msg["slow_mo"]) else 1.0
-                self._substep_accum = 0.0
+                new_ts = 0.25 if bool(msg["slow_mo"]) else 1.0
+                if abs(new_ts - self.time_scale) > 1e-9:
+                    self.time_scale = new_ts
+                    self._substep_accum = 0.0
             if "time_scale" in msg:
-                self.time_scale = _safe_float(msg["time_scale"], self.time_scale, 0.05, 2.0)
-                self._substep_accum = 0.0
+                new_ts = _safe_float(msg["time_scale"], self.time_scale, 0.05, 2.0)
+                if abs(new_ts - self.time_scale) > 1e-9:
+                    self.time_scale = new_ts
+                    self._substep_accum = 0.0
             if "infinite_battery" in msg:
                 self.infinite_battery = bool(msg["infinite_battery"])
                 if self.infinite_battery:
@@ -1343,12 +1546,14 @@ class LiveDigitalTwinSession:
                     if new_mode == "rc":
                         self._latch_rc_hold()
                         self.rc.heartbeat()
+                        if self.emergency_killed:
+                            self._set_rc_arm_pwm("kill")
                         self._rc_prev_submode = self.rc.flight_submode
                         self._rc_prev_arm = self.rc.arm_state
                         self._rc_prev_failsafe = self.rc.is_failsafe
-                        # Keep RC CH6 alpha switch synchronized without letting stale 30Hz ticks clobber alpha_rl
+                        # Initialize CH6 baseline to current alpha_rl so an explicit first switch takes effect immediately
                         self._set_rc_alpha_pwm(self.alpha_rl)
-                        self._rc_last_virt_alpha = None
+                        self._rc_last_virt_alpha = self.alpha_rl
                     elif new_mode == "waypoint":
                         self._replan_waypoint_trajectory()
                     if (
@@ -1356,7 +1561,10 @@ class LiveDigitalTwinSession:
                         and not self.policy_loaded
                         and not self._user_selected_classical
                     ):
-                        self._refresh_policy_catalog(auto_select=True)
+                        if defer_policy_io:
+                            deferred_pid = "__auto__"
+                        else:
+                            self._refresh_policy_catalog(auto_select=True)
 
             if "free_flight" in msg:
                 new_ff = bool(msg["free_flight"])
@@ -1467,6 +1675,7 @@ class LiveDigitalTwinSession:
                 if self.control_mode != "manual":
                     self.control_mode = "manual"
                     self.free_flight = False
+                    self._clear_t3_auto_fault_if_needed()
                     self._ref_path_dirty = True
                     self._ctrl_sub_idx = 0
                     self._custom_goal = None
@@ -1499,15 +1708,31 @@ class LiveDigitalTwinSession:
                     self.alpha_rl = self.rc.alpha_rl_switch
                     self._rc_last_virt_alpha = self.alpha_rl
             else:
+                src = str(msg.get("source", "virtual"))
+                # Protect active hardware SBUS/CRSF/HIL link from 30 Hz virtual cockpit background ticks
+                hw_link_alive = (
+                    self.rc.source in ("sbus", "crsf", "hil")
+                    and (time.monotonic() - self.rc.last_rx_time) < self.rc.failsafe_timeout_s
+                )
+                if hw_link_alive and src in ("virtual", "keyboard", "gamepad") and not bool(msg.get("force_virtual", False)):
+                    return deferred_pid
+
+                alpha_explicit = bool(msg.get("alpha_switch_explicit", False))
                 if "alpha_switch" in msg:
                     incoming_a = _safe_float(msg["alpha_switch"], self.alpha_rl, 0.0, 1.0)
-                    # Record baseline without clobbering global alpha_rl; apply only on active switch changes in RC mode
-                    if self._rc_last_virt_alpha is None:
-                        self._rc_last_virt_alpha = incoming_a
-                    elif abs(incoming_a - self._rc_last_virt_alpha) > 1e-4:
+                    if alpha_explicit:
                         self._rc_last_virt_alpha = incoming_a
                         if in_rc:
                             self.alpha_rl = incoming_a
+                            self.env.alpha_rl = incoming_a
+                    else:
+                        if self._rc_last_virt_alpha is None:
+                            self._rc_last_virt_alpha = self.alpha_rl
+                        if abs(incoming_a - self._rc_last_virt_alpha) > 1e-4:
+                            self._rc_last_virt_alpha = incoming_a
+                            if in_rc:
+                                self.alpha_rl = incoming_a
+                                self.env.alpha_rl = incoming_a
                 self.rc.update_from_normalized(
                     roll=_safe_float(msg.get("roll", 0.0), 0.0, -1.0, 1.0),
                     pitch=_safe_float(msg.get("pitch", 0.0), 0.0, -1.0, 1.0),
@@ -1517,13 +1742,32 @@ class LiveDigitalTwinSession:
                     alpha_switch=self.alpha_rl,
                     dphi_deg=_safe_float(msg.get("dphi_deg", self.rc.dphi_knob_deg), self.rc.dphi_knob_deg, 0.0, 180.0),
                     arm_state=msg.get("arm_state", self.rc.arm_state),
-                    source=str(msg.get("source", "virtual")),
+                    source=src,
                 )
             if in_rc and (self.rc.arm_state != prev_arm or self.rc.flight_submode != prev_sub):
                 # Trigger immediate control recompute on next tick (0-latency CH8 KILL / submode switch)
                 self._ctrl_sub_idx = 0
-            if in_rc and self.emergency_killed and self.rc.arm_state == "armed" and prev_arm == "kill":
+            if in_rc and prev_arm == "rth" and self.rc.arm_state == "armed":
+                if self.flight_phase in ("RTH", "LANDING") and not self._low_batt_landing:
+                    self._rth_planner.clear()
+                    self.flight_phase = "FLYING"
+                    self._latch_rc_hold()
+            if in_rc and self.emergency_killed and self.rc.arm_state in ("armed", "rth") and prev_arm == "kill":
                 self.emergency_killed = False
+                if self.rc.arm_state == "armed":
+                    if self.flight_phase == "IDLE":
+                        if self.rc.flight_submode == "pos_hold":
+                            self._handle_flight_action("takeoff")
+                        else:
+                            self.flight_phase = "FLYING"
+                            self.running = True
+                    else:
+                        # Airborne re-arm: latch current pose so aircraft does not lunge to pre-kill hold point
+                        self._latch_rc_hold()
+                        self.flight_phase = "FLYING"
+                elif self.rc.arm_state == "rth" and self.flight_phase != "IDLE":
+                    self._replan_rth_trajectory()
+                    self.flight_phase = "FLYING"
 
         elif mtype == "rc_heartbeat":
             self.rc.heartbeat()
@@ -1531,6 +1775,7 @@ class LiveDigitalTwinSession:
         elif mtype == "trigger_failsafe":
             active = bool(msg.get("active", True))
             self.rc.failsafe_forced = active
+            self._ctrl_sub_idx = 0
             if not active:
                 self.rc.heartbeat()
 
@@ -1563,6 +1808,7 @@ class LiveDigitalTwinSession:
                 if self.control_mode != "waypoint":
                     self.control_mode = "waypoint"
                     self.free_flight = True
+                    self._clear_t3_auto_fault_if_needed()
                 if self.flight_phase == "CRASHED":
                     self.reset(task_id=None, ground_start=False, reset_battery=False)
                 elif self.flight_phase == "IDLE":
@@ -1584,6 +1830,7 @@ class LiveDigitalTwinSession:
                     self._sync_obs_history_snapshot()
                 self.control_mode = "waypoint"
                 self.free_flight = True
+                self._clear_t3_auto_fault_if_needed()
                 self.waypoint_idx = 0
                 self.active_waypoint = list(self.waypoints[0])
                 if self.flight_phase == "CRASHED":
@@ -1664,6 +1911,7 @@ class LiveDigitalTwinSession:
                     self._sync_obs_history_snapshot()
                 self.control_mode = "waypoint"
                 self.free_flight = True
+                self._clear_t3_auto_fault_if_needed()
                 if self.flight_phase == "CRASHED":
                     self.reset(task_id=None, ground_start=False, reset_battery=False)
                 elif self.flight_phase == "IDLE":
@@ -1703,22 +1951,32 @@ class LiveDigitalTwinSession:
             if self.control_mode == "manual":
                 self.manual_cmd.update(MANUAL_PRESETS["stall"])
             elif self.flight_phase not in ("IDLE", "CRASHED"):
-                sim.quat[:] = euler_to_quat_yxz(torch.tensor([0.65]), torch.tensor([0.38]), torch.tensor([0.0]))
-                sim.vel[0, 2] = 3.5
+                _, _, yaw_t = quat_to_euler_yxz(sim.quat)
+                yaw_cur = float(yaw_t[0].item())
+                sim.quat[:] = euler_to_quat_yxz(torch.tensor([0.65]), torch.tensor([0.38]), torch.tensor([yaw_cur]))
+                sim.vel[0, 0] = 3.5 * math.sin(yaw_cur)
+                sim.vel[0, 1] = 0.0
+                sim.vel[0, 2] = 3.5 * math.cos(yaw_cur)
+                sim.u_fwd_filt[0] = 3.5 * math.cos(0.65)
+                self._sensed_fresh = False
                 self._patch_fast_sim()
 
         elif mtype == "recover_stall":
             if self.control_mode == "manual":
                 self.manual_cmd.update(MANUAL_PRESETS["cruise"])
             else:
-                # Recover cleanly to level hover at current/safe altitude without re-injecting T3 initial upset
-                sim.quat[:] = euler_to_quat_yxz(torch.tensor([0.22]), torch.tensor([0.0]), torch.tensor([0.0]))
+                # Recover cleanly to level hover at current heading & safe altitude without re-injecting T3 upset
+                _, _, yaw_t = quat_to_euler_yxz(sim.quat)
+                yaw_cur = float(yaw_t[0].item())
+                sim.quat[:] = euler_to_quat_yxz(torch.tensor([0.22]), torch.tensor([0.0]), torch.tensor([yaw_cur]))
                 sim.vel[:] = 0.0
                 sim.omega[:] = 0.0
+                sim.u_fwd_filt[0] = 0.0
                 if float(sim.pos[0, 1].item()) < 1.2:
                     sim.pos[0, 1] = 2.0
                 self._reset_base_ctrl()
                 self.env.prev_res_action.zero_()
+                self._sensed_fresh = False
                 self._patch_fast_sim()
                 self.emergency_killed = False
                 self.flight_phase = "FLYING"
@@ -1739,6 +1997,8 @@ class LiveDigitalTwinSession:
             self.env.sim.servo_health[:] = 1.0
             self.env.sim.servo_stuck_val[:] = 0.0
             self._apply_fault_state()
+
+        return deferred_pid
 
     # ------------------------------------------------------------------ Goal & Alpha resolution
     def _effective_alpha_and_reason(self) -> Tuple[float, str]:
@@ -1763,15 +2023,18 @@ class LiveDigitalTwinSession:
                 return 0.0, "RC_GLIDE"
             if self.policy is None:
                 return 0.0, ("CLASSICAL_SELECTED" if self._user_selected_classical else "NO_COMPATIBLE_POLICY")
-            if self.rc.source in ("sbus", "crsf", "hil"):
-                return self.rc.alpha_rl_switch, ""
-            if self.alpha_rl <= 1e-6:
+            a_rc = self.rc.alpha_rl_switch if self.rc.source in ("sbus", "crsf", "hil") else self.alpha_rl
+            if a_rc <= 1e-6:
                 return 0.0, "CLASSICAL_SELECTED"
-            return self.alpha_rl, ""
+            if self.env.base_mode == "pure_rl":
+                return 1.0, "PURE_RL_ACTIVE"
+            return a_rc, ""
         if self.control_mode == "classical" or self.alpha_rl <= 1e-6:
             return 0.0, "CLASSICAL_SELECTED"
         if self.policy is None:
             return 0.0, ("CLASSICAL_SELECTED" if self._user_selected_classical else "NO_COMPATIBLE_POLICY")
+        if self.env.base_mode == "pure_rl":
+            return 1.0, "PURE_RL_ACTIVE"
         return self.alpha_rl, ""
 
     def _build_lifecycle_override_goal(self, dt_step: float) -> Optional[Tuple[FlightGoal, float, bool]]:
@@ -1949,6 +2212,7 @@ class LiveDigitalTwinSession:
             vy_now = float(sim.vel[0, 1].item())
             if y_now <= 0.17 and abs(vy_now) < 0.45:
                 self.flight_phase = "IDLE"
+                self._ctrl_sub_idx = 0
                 sim.f_act[0] = 0.0
                 self._patch_fast_sim()
                 goal = FlightGoal(
@@ -1973,6 +2237,23 @@ class LiveDigitalTwinSession:
             return goal, 0.0, False
 
         if arm_state == "rth":
+            dx_h = self.rc_home_pos[0] - float(pos_now[0])
+            dz_h = self.rc_home_pos[2] - float(pos_now[2])
+            horiz_h = math.hypot(dx_h, dz_h)
+            vh_h = float(torch.linalg.norm(sim.vel[0, [0, 2]]).item())
+            if horiz_h < 0.55 and vh_h < 0.85:
+                # Consistent with UI RTH: once home is reached, transition cleanly to LANDING -> IDLE
+                self._land_anchor = [self.rc_home_pos[0], float(pos_now[1]), self.rc_home_pos[2]]
+                self._land_yaw = 0.0
+                self._rth_planner.clear()
+                self.flight_phase = "LANDING"
+                self._ctrl_sub_idx = 0
+                self._rc_prev_submode = submode
+                self._rc_prev_arm = arm_state
+                self._rc_prev_failsafe = False
+                lc = self._build_lifecycle_override_goal(dt_step if advance else 0.0)
+                if lc is not None:
+                    return lc
             if self._rc_prev_arm != "rth" or not self._rth_planner.is_active:
                 self._replan_rth_trajectory()
             self._rc_prev_submode = submode
@@ -2095,9 +2376,7 @@ class LiveDigitalTwinSession:
                 self._last_est_priv = est_list
             else:
                 raw_act = torch.zeros((1, env.action_dim), device=self.device)
-                if self.policy is not None:
-                    _, est_list = self._act_policy_with_est(obs_a)
-                    self._last_est_priv = est_list
+                self._last_est_priv = None
             u_total, res_8 = env.combine_base_and_residual(u_base, raw_act)
 
         env.last_base_cmd = u_base
@@ -2113,23 +2392,25 @@ class LiveDigitalTwinSession:
         """Evaluate NaN/Inf divergence, crash conditions, and realistic 2S LiPo low-voltage auto-landing."""
         sim = self.env.sim
 
-        # 0) Numerical finiteness guard (applies across ALL modes including wind tunnel so orjson never emits nulls)
+        # 0) Comprehensive numerical finiteness guard (ALL modes including tethered wind tunnel & RL output)
+        est_ok = self._last_est_priv is None or all(math.isfinite(float(x)) for x in self._last_est_priv)
         is_finite = (
-            bool(torch.isfinite(sim.pos[0]).all().item())
+            est_ok
+            and bool(torch.isfinite(sim.pos[0]).all().item())
             and bool(torch.isfinite(sim.vel[0]).all().item())
             and bool(torch.isfinite(sim.quat[0]).all().item())
             and bool(torch.isfinite(sim.omega[0]).all().item())
             and bool(torch.isfinite(sim.last_body_accel[0]).all().item())
+            and bool(torch.isfinite(sim.last_force_body[0]).all().item())
+            and bool(torch.isfinite(sim.last_torque_body[0]).all().item())
+            and bool(torch.isfinite(sim.last_power[0]).all().item())
+            and bool(torch.isfinite(sim.last_lift_total[0]).all().item())
+            and bool(torch.isfinite(self.last_cmd[0]).all().item())
+            and bool(torch.isfinite(self.last_res_action[0]).all().item())
         )
         if not is_finite:
             pre_crash_alpha, _ = self._effective_alpha_and_reason()
-            sim.pos[0] = torch.tensor([0.0, 0.125, 0.0], dtype=torch.float32)
-            sim.vel[0].zero_()
-            sim.quat[0] = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32)
-            sim.omega[0].zero_()
-            sim.f_act[0] = 0.0
-            sim.last_body_accel[0] = torch.tensor([0.0, self.cfg.gravity, 0.0], dtype=torch.float32)
-            self._patch_fast_sim()
+            self._sanitize_all_nan_state()
             self._payload_needs_sanitize = True
             self.flight_phase = "CRASHED"
             self.crash_reason = "数值发散保护 (NaN/Inf)"
@@ -2160,19 +2441,20 @@ class LiveDigitalTwinSession:
                 self.flight_phase = "LANDING"
                 self._ctrl_sub_idx = 0
 
-        # 2) Crash detection (attitude upset / hard impact / severe flyaway)
+        # 2) Crash detection (attitude upset / hard impact using pre-clamp impact speed / severe flyaway)
         pitch_up, roll_right, _ = quat_to_euler_yxz(sim.quat)
         p_deg = abs(float(pitch_up[0].item()) * RAD2DEG)
         r_deg = abs(float(roll_right[0].item()) * RAD2DEG)
         y_now = float(sim.pos[0, 1].item())
         vy_now = float(sim.vel[0, 1].item())
+        impact_vy = min(vy_now, float(sim.last_impact_vy[0].item()))
         dist_origin = math.hypot(float(sim.pos[0, 0].item()), float(sim.pos[0, 2].item()))
 
         reason = ""
         if p_deg > 78.0 or r_deg > 78.0:
             reason = f"姿态失控倾覆 (Pitch {p_deg:.0f}° / Roll {r_deg:.0f}°)"
-        elif y_now <= 0.13 and vy_now < -2.4:
-            reason = f"触地重着陆 (Vy = {vy_now:.2f} m/s)"
+        elif y_now <= 0.15 and impact_vy < -2.4:
+            reason = f"触地重着陆 (Vy = {impact_vy:.2f} m/s)"
         elif y_now > 25.0 or (self.run_mode != "timed" and dist_origin > 80.0):
             reason = f"超出安全空域 (高度 {y_now:.1f} m / 水平 {dist_origin:.1f} m)"
 
@@ -2327,238 +2609,247 @@ class LiveDigitalTwinSession:
                 self.last_goal_pos = [round(float(x), 4) for x in sim.pos[0].tolist()]
                 self.last_goal_speed = 0.0
                 self.last_glide_flag = True
-                if float(sim.pos[0, 1].item()) <= 0.17 and abs(float(sim.vel[0, 1].item())) < 0.45:
-                    self.flight_phase = "IDLE"
-
-            elif is_lc_active:
-                if gust_add is not None:
-                    sim.wind_gust[:] = gust_add
-                else:
-                    sim.wind_gust[:] = 0.0
-                if self.flight_phase == "IDLE":
-                    cmd = torch.zeros((1, 8), dtype=torch.float32)
-                    cmd[0, 1] = 180.0
-                    self._step_sim_chunk(cmd, n_sub, free_flight=True, compute_telemetry_last=True)
-                    self._sensed_fresh = False
-                    self.last_cmd = cmd
-                    self.last_base_cmd = cmd
-                    self.last_res_action = torch.zeros((1, 8))
-                    self.last_goal_pos = [round(float(x), 4) for x in sim.pos[0].tolist()]
-                    self.last_goal_speed = 0.0
-                    self.last_glide_flag = True
-                else:
-                    rem = n_sub
-                    while rem > 0:
-                        if self._ctrl_sub_idx == 0:
-                            lc = self._build_lifecycle_override_goal(self.env.control_dt)
-                            if lc is None:
-                                # Transitioned to FLYING mid-tick; fall back cleanly on next tick
-                                break
-                            g_lc, a_lc, is_idle_kill = lc
-                            if is_idle_kill:
-                                cmd = torch.zeros((1, 8), dtype=torch.float32)
-                                cmd[0, 1] = 180.0
-                                self.last_cmd = cmd
-                                self.last_base_cmd = cmd
-                                self.last_res_action.zero_()
-                                self.last_glide_flag = True
-                                self._custom_goal = g_lc
-                            else:
-                                self._custom_goal = g_lc
-                                self._begin_custom_goal_control(g_lc, a_lc)
-                        chunk = min(rem, self.env.substeps - self._ctrl_sub_idx)
-                        self._step_sim_chunk(
-                            self.last_cmd,
-                            chunk,
-                            free_flight=True,
-                            compute_telemetry_last=(rem == chunk),
-                        )
-                        rem -= chunk
-                        self._ctrl_sub_idx += chunk
-                        if self._ctrl_sub_idx >= self.env.substeps:
-                            self._ctrl_sub_idx = 0
-                            # Do not advance task/benchmark clock during TAKEOFF or timed-mode overrides
-                            if self.run_mode != "timed" and self.flight_phase != "TAKEOFF":
-                                self.env.ep_time += self.env.control_dt
-                            self.env.sense()
-                            self._sensed_fresh = True
-                            if self._custom_goal is not None:
-                                new_frame = self._build_obs_frame(self._custom_goal)
-                                self._push_obs_history(new_frame)
-
-            elif self.control_mode in ("rc", "waypoint"):
-                if gust_add is not None:
-                    sim.wind_gust[:] = gust_add
-                started_on_boundary = (self._ctrl_sub_idx == 0)
-                goal_preview, eff_alpha_preview, use_direct_stab = self._build_rc_or_waypoint_goal(
-                    self.env.control_dt, advance=started_on_boundary
-                )
-                if use_direct_stab:
-                    # Run direct attitude/glide/kill RC controller at fixed 50 Hz cadence
-                    rem = n_sub
-                    while rem > 0:
-                        if self._ctrl_sub_idx == 0:
-                            self.env.sense()
-                            self._sensed_fresh = True
-                            sensed = self.env.sensed
-                            stab_ctrl = self._fast_ctrl if self._fast_ctrl is not None else self.env.base_ctrl
-                            cmd = stab_ctrl.compute_stabilize_rc_action(
-                                sensed.quat, sensed.omega,
-                                throttle_unit=self.rc.throttle_unit,
-                                pitch_stick=self.rc.pitch,
-                                roll_stick=self.rc.roll,
-                                yaw_stick=self.rc.yaw,
-                                dphi_deg=self.rc.dphi_knob_deg,
-                                glide=(self.rc.flight_submode == "glide"),
-                                disarmed=(self.rc.arm_state == "kill" or self.flight_phase == "IDLE"),
-                                vel=sensed.vel,
-                            )
-                            self.last_cmd = cmd
-                            self.last_base_cmd = cmd
-                            self.last_res_action.zero_()
-                        chunk = min(rem, self.env.substeps - self._ctrl_sub_idx)
-                        self._step_sim_chunk(
-                            self.last_cmd,
-                            chunk,
-                            free_flight=True,
-                            compute_telemetry_last=(rem == chunk),
-                        )
-                        rem -= chunk
-                        self._ctrl_sub_idx += chunk
-                        if self._ctrl_sub_idx >= self.env.substeps:
-                            self._ctrl_sub_idx = 0
-                            self.env.sense()
-                            self._sensed_fresh = True
-                            new_frame = self._build_obs_frame(goal_preview)
-                            self._push_obs_history(new_frame)
-                    self._custom_goal = None
-                    self.last_goal_pos = [round(float(x), 4) for x in sim.pos[0].tolist()]
-                    self.last_goal_speed = round(float(torch.linalg.norm(sim.vel[0]).item()), 2)
-                    self.last_glide_flag = (self.rc.flight_submode == "glide") or (self.rc.arm_state == "kill") or (self.flight_phase == "IDLE")
-                else:
-                    rem = n_sub
-                    used_preview = False
-                    while rem > 0:
-                        if self._ctrl_sub_idx == 0:
-                            if started_on_boundary and not used_preview:
-                                g_now, a_now, mid_direct_stab = goal_preview, eff_alpha_preview, False
-                                used_preview = True
-                            else:
-                                g_now, a_now, mid_direct_stab = self._build_rc_or_waypoint_goal(self.env.control_dt, advance=True)
-                            self._custom_goal = g_now
-                            self._custom_eff_alpha = a_now
-                            if mid_direct_stab:
-                                # Mid-frame transition to failsafe touchdown IDLE or direct stab
-                                cmd = torch.zeros((1, 8), dtype=torch.float32)
-                                cmd[0, 1] = 180.0
-                                self.last_cmd = cmd
-                                self.last_base_cmd = cmd
-                                self.last_res_action.zero_()
-                                self.last_glide_flag = True
-                            else:
-                                self._begin_custom_goal_control(g_now, a_now)
-                        chunk = min(rem, self.env.substeps - self._ctrl_sub_idx)
-                        self._step_sim_chunk(
-                            self.last_cmd,
-                            chunk,
-                            free_flight=True,
-                            compute_telemetry_last=(rem == chunk),
-                        )
-                        rem -= chunk
-                        self._ctrl_sub_idx += chunk
-                        if self._ctrl_sub_idx >= self.env.substeps:
-                            self._ctrl_sub_idx = 0
-                            self.env.ep_time += self.env.control_dt
-                            g_ref = self._custom_goal if self._custom_goal is not None else goal_preview
-                            self.env.sense()
-                            self._sensed_fresh = True
-                            new_frame = self._build_obs_frame(g_ref)
-                            self._push_obs_history(new_frame)
+                impact_vy = min(float(sim.vel[0, 1].item()), float(sim.last_impact_vy[0].item()))
+                if float(sim.pos[0, 1].item()) <= 0.17:
+                    # Only transition to safe ground IDLE if touchdown impact was gentle; hard drops fall through to CRASHED
+                    if impact_vy >= -2.4 and abs(float(sim.vel[0, 1].item())) < 0.45:
+                        self.flight_phase = "IDLE"
 
             else:
-                # Autonomous mode (T0..T4): continuous infinite flight OR explicit timed benchmark
-                eff_alpha, _ = self._effective_alpha_and_reason()
-                self.env.alpha_rl = eff_alpha
-
-                rem = n_sub
-                while rem > 0:
-                    if self._ctrl_sub_idx == 0:
-                        t_now = float(self.env.ep_time[0].item())
-                        # Scheduled gusts (T0) & single-wing fault (T3) when user has not overridden fault
-                        if self.task_id == 0 and (self.run_mode == "timed" or not self.wind_user_override):
-                            t_g = t_now if self.run_mode == "timed" else (t_now % 12.0)
-                            if 2.0 <= t_g < 3.6:
-                                gp = (t_g - 2.0) / 1.6
-                                ge = 0.5 * (1.0 - math.cos(2.0 * math.pi * gp))
-                                self._sched_gust.copy_(self.env.gust_vec * ge)
-                            else:
-                                self._sched_gust.zero_()
-                        else:
-                            self._sched_gust.zero_()
-
-                        if self.task_id == 3 and self.fault_wing < 0 and (not self._t3_auto_fault_fired) and t_now >= 1.5:
-                            w_i = int(self.env.fault_wing_idx[0].item())
-                            sim.servo_health[0, w_i] = float(self.env.fault_health_val[0].item())
-                            sim.servo_stuck_val[0, w_i] = float(self.env.fault_stuck_rad[0].item())
-                            self._t3_auto_fault_fired = True
-                            self._t3_auto_fault_wing = w_i
-
-                        g_auto = self._compute_auto_goal(t_now)
-                        self._custom_goal = g_auto
-                        self._begin_custom_goal_control(g_auto, eff_alpha)
-                        self._power_acc = 0.0
-                        self._stall_acc = 0.0
-
+                lc_fell_through_rem = 0
+                if is_lc_active:
                     if gust_add is not None:
-                        sim.wind_gust.copy_(self._sched_gust + gust_add)
+                        sim.wind_gust[:] = gust_add
                     else:
-                        sim.wind_gust.copy_(self._sched_gust)
+                        sim.wind_gust[:] = 0.0
+                    if self.flight_phase == "IDLE":
+                        cmd = torch.zeros((1, 8), dtype=torch.float32)
+                        cmd[0, 1] = 180.0
+                        self._step_sim_chunk(cmd, n_sub, free_flight=True, compute_telemetry_last=True)
+                        self._sensed_fresh = False
+                        self.last_cmd = cmd
+                        self.last_base_cmd = cmd
+                        self.last_res_action = torch.zeros((1, 8))
+                        self.last_goal_pos = [round(float(x), 4) for x in sim.pos[0].tolist()]
+                        self.last_goal_speed = 0.0
+                        self.last_glide_flag = True
+                    else:
+                        rem = n_sub
+                        while rem > 0:
+                            if self._ctrl_sub_idx == 0:
+                                lc = self._build_lifecycle_override_goal(self.env.control_dt)
+                                if lc is None:
+                                    # Transitioned to FLYING mid-tick; continue seamlessly with remaining substeps
+                                    lc_fell_through_rem = rem
+                                    break
+                                g_lc, a_lc, is_idle_kill = lc
+                                if is_idle_kill:
+                                    cmd = torch.zeros((1, 8), dtype=torch.float32)
+                                    cmd[0, 1] = 180.0
+                                    self.last_cmd = cmd
+                                    self.last_base_cmd = cmd
+                                    self.last_res_action.zero_()
+                                    self.last_glide_flag = True
+                                    self._custom_goal = g_lc
+                                else:
+                                    self._custom_goal = g_lc
+                                    self._begin_custom_goal_control(g_lc, a_lc)
+                            chunk = min(rem, self.env.substeps - self._ctrl_sub_idx)
+                            self._step_sim_chunk(
+                                self.last_cmd,
+                                chunk,
+                                free_flight=True,
+                                compute_telemetry_last=(rem == chunk),
+                            )
+                            rem -= chunk
+                            self._ctrl_sub_idx += chunk
+                            if self._ctrl_sub_idx >= self.env.substeps:
+                                self._ctrl_sub_idx = 0
+                                # Do not advance task/benchmark clock during TAKEOFF or timed-mode overrides
+                                if self.run_mode != "timed" and self.flight_phase != "TAKEOFF":
+                                    self.env.ep_time += self.env.control_dt
+                                self.env.sense()
+                                self._sensed_fresh = True
+                                if self._custom_goal is not None:
+                                    new_frame = self._build_obs_frame(self._custom_goal)
+                                    self._push_obs_history(new_frame)
 
-                    chunk = min(rem, self.env.substeps - self._ctrl_sub_idx)
-                    pwr_sum, stall_sum = self._step_sim_chunk(
-                        self.last_cmd,
-                        chunk,
-                        free_flight=True,
-                        compute_telemetry_last=(rem == chunk),
-                    )
-                    self._power_acc += pwr_sum
-                    self._stall_acc += stall_sum
-                    rem -= chunk
-                    self._ctrl_sub_idx += chunk
-
-                    if self._ctrl_sub_idx >= self.env.substeps:
-                        self._ctrl_sub_idx = 0
-                        self.env.step_count += 1
-                        self.env.ep_time += self.env.control_dt
-                        if self.task_id == 4:
-                            spd4 = float(self.free_env["target_speed"])
-                            glide4 = bool(self.free_env["glide"])
-                            if spd4 >= 0.30 or glide4:
-                                eff_spd4 = max(spd4, 5.2 if glide4 else 0.5)
-                                self._free_env_angle = (self._free_env_angle + (eff_spd4 / 6.0) * self.env.control_dt) % (2.0 * math.pi)
-                        g_ref = self._custom_goal if self._custom_goal is not None else self._compute_auto_goal(float(self.env.ep_time[0].item()))
-                        self.env.sense()
-                        self._sensed_fresh = True
-                        new_frame = self._build_obs_frame(g_ref)
-                        self._push_obs_history(new_frame)
-
-                        if self.run_mode == "timed":
-                            if float(g_ref.use_pos_ctrl[0].item()) < 0.5:
-                                # Corridor metric for Task 1 straight benchmark (altitude + cross-track)
-                                pe = math.hypot(
-                                    float(g_ref.target_pos[0, 0] - sim.pos[0, 0]),
-                                    float(g_ref.target_pos[0, 1] - sim.pos[0, 1]),
+                rem_fly = lc_fell_through_rem if is_lc_active else n_sub
+                if rem_fly > 0:
+                    if self.control_mode in ("rc", "waypoint"):
+                        if gust_add is not None:
+                            sim.wind_gust[:] = gust_add
+                        started_on_boundary = (self._ctrl_sub_idx == 0)
+                        goal_preview, eff_alpha_preview, use_direct_stab = self._build_rc_or_waypoint_goal(
+                            self.env.control_dt, advance=started_on_boundary
+                        )
+                        if use_direct_stab:
+                            # Run direct attitude/glide/kill RC controller at fixed 50 Hz cadence
+                            rem = rem_fly
+                            while rem > 0:
+                                if self._ctrl_sub_idx == 0:
+                                    self.env.sense()
+                                    self._sensed_fresh = True
+                                    sensed = self.env.sensed
+                                    stab_ctrl = self._fast_ctrl if self._fast_ctrl is not None else self.env.base_ctrl
+                                    cmd = stab_ctrl.compute_stabilize_rc_action(
+                                        sensed.quat, sensed.omega,
+                                        throttle_unit=self.rc.throttle_unit,
+                                        pitch_stick=self.rc.pitch,
+                                        roll_stick=self.rc.roll,
+                                        yaw_stick=self.rc.yaw,
+                                        dphi_deg=self.rc.dphi_knob_deg,
+                                        glide=(self.rc.flight_submode == "glide"),
+                                        disarmed=(self.rc.arm_state == "kill" or self.flight_phase == "IDLE"),
+                                        vel=sensed.vel,
+                                        flap_freq=sensed.f_act,
+                                    )
+                                    self.last_cmd = cmd
+                                    self.last_base_cmd = cmd
+                                    self.last_res_action.zero_()
+                                chunk = min(rem, self.env.substeps - self._ctrl_sub_idx)
+                                self._step_sim_chunk(
+                                    self.last_cmd,
+                                    chunk,
+                                    free_flight=True,
+                                    compute_telemetry_last=(rem == chunk),
                                 )
+                                rem -= chunk
+                                self._ctrl_sub_idx += chunk
+                                if self._ctrl_sub_idx >= self.env.substeps:
+                                    self._ctrl_sub_idx = 0
+                                    self.env.sense()
+                                    self._sensed_fresh = True
+                                    new_frame = self._build_obs_frame(goal_preview)
+                                    self._push_obs_history(new_frame)
+                            self._custom_goal = None
+                            self.last_goal_pos = [round(float(x), 4) for x in sim.pos[0].tolist()]
+                            self.last_goal_speed = round(float(torch.linalg.norm(sim.vel[0]).item()), 2)
+                            self.last_glide_flag = (self.rc.flight_submode == "glide") or (self.rc.arm_state == "kill") or (self.flight_phase == "IDLE")
+                        else:
+                            rem = rem_fly
+                            used_preview = False
+                            while rem > 0:
+                                if self._ctrl_sub_idx == 0:
+                                    if started_on_boundary and not used_preview:
+                                        g_now, a_now, mid_direct_stab = goal_preview, eff_alpha_preview, False
+                                        used_preview = True
+                                    else:
+                                        g_now, a_now, mid_direct_stab = self._build_rc_or_waypoint_goal(self.env.control_dt, advance=True)
+                                    self._custom_goal = g_now
+                                    self._custom_eff_alpha = a_now
+                                    if mid_direct_stab:
+                                        # Mid-frame transition to failsafe touchdown IDLE or direct stab
+                                        cmd = torch.zeros((1, 8), dtype=torch.float32)
+                                        cmd[0, 1] = 180.0
+                                        self.last_cmd = cmd
+                                        self.last_base_cmd = cmd
+                                        self.last_res_action.zero_()
+                                        self.last_glide_flag = True
+                                    else:
+                                        self._begin_custom_goal_control(g_now, a_now)
+                                chunk = min(rem, self.env.substeps - self._ctrl_sub_idx)
+                                self._step_sim_chunk(
+                                    self.last_cmd,
+                                    chunk,
+                                    free_flight=True,
+                                    compute_telemetry_last=(rem == chunk),
+                                )
+                                rem -= chunk
+                                self._ctrl_sub_idx += chunk
+                                if self._ctrl_sub_idx >= self.env.substeps:
+                                    self._ctrl_sub_idx = 0
+                                    self.env.ep_time += self.env.control_dt
+                                    g_ref = self._custom_goal if self._custom_goal is not None else goal_preview
+                                    self.env.sense()
+                                    self._sensed_fresh = True
+                                    new_frame = self._build_obs_frame(g_ref)
+                                    self._push_obs_history(new_frame)
+
+                    else:
+                        # Autonomous mode (T0..T4): continuous infinite flight OR explicit timed benchmark
+                        eff_alpha, _ = self._effective_alpha_and_reason()
+                        self.env.alpha_rl = eff_alpha
+
+                        rem = rem_fly
+                        while rem > 0:
+                            if self._ctrl_sub_idx == 0:
+                                t_now = float(self.env.ep_time[0].item())
+                                # Scheduled gusts (T0) & single-wing fault (T3) when user has not overridden fault
+                                if self.task_id == 0 and (self.run_mode == "timed" or not self.wind_user_override):
+                                    t_g = t_now if self.run_mode == "timed" else (t_now % 12.0)
+                                    if 2.0 <= t_g < 3.6:
+                                        gp = (t_g - 2.0) / 1.6
+                                        ge = 0.5 * (1.0 - math.cos(2.0 * math.pi * gp))
+                                        self._sched_gust.copy_(self.env.gust_vec * ge)
+                                    else:
+                                        self._sched_gust.zero_()
+                                else:
+                                    self._sched_gust.zero_()
+
+                                if self.task_id == 3 and self.fault_wing < 0 and (not self._t3_auto_fault_fired) and t_now >= 1.5:
+                                    w_i = int(self.env.fault_wing_idx[0].item())
+                                    sim.servo_health[0, w_i] = float(self.env.fault_health_val[0].item())
+                                    sim.servo_stuck_val[0, w_i] = float(self.env.fault_stuck_rad[0].item())
+                                    self._t3_auto_fault_fired = True
+                                    self._t3_auto_fault_wing = w_i
+
+                                g_auto = self._compute_auto_goal(t_now)
+                                self._custom_goal = g_auto
+                                self._begin_custom_goal_control(g_auto, eff_alpha)
+                                self._power_acc = 0.0
+                                self._stall_acc = 0.0
+
+                            if gust_add is not None:
+                                sim.wind_gust.copy_(self._sched_gust + gust_add)
                             else:
-                                pe = float(torch.linalg.norm(g_ref.target_pos[0] - sim.pos[0]).item())
-                            self._bench_err_sum += pe
-                            self._bench_err_max = max(self._bench_err_max, pe)
-                            self._bench_pwr_sum += self._power_acc / self.env.substeps
-                            self._bench_stall_sum += self._stall_acc / self.env.substeps
-                            self._bench_steps += 1
-                            if float(self.env.ep_time[0].item()) >= self.benchmark_duration_s - 1e-6:
-                                self._finalize_benchmark(survived=True)
-                                break
+                                sim.wind_gust.copy_(self._sched_gust)
+
+                            chunk = min(rem, self.env.substeps - self._ctrl_sub_idx)
+                            pwr_sum, stall_sum = self._step_sim_chunk(
+                                self.last_cmd,
+                                chunk,
+                                free_flight=True,
+                                compute_telemetry_last=(rem == chunk),
+                            )
+                            self._power_acc += pwr_sum
+                            self._stall_acc += stall_sum
+                            rem -= chunk
+                            self._ctrl_sub_idx += chunk
+
+                            if self._ctrl_sub_idx >= self.env.substeps:
+                                self._ctrl_sub_idx = 0
+                                self.env.step_count += 1
+                                self.env.ep_time += self.env.control_dt
+                                if self.task_id == 4:
+                                    spd4 = float(self.free_env["target_speed"])
+                                    glide4 = bool(self.free_env["glide"])
+                                    if spd4 >= 0.30 or glide4:
+                                        eff_spd4 = max(spd4, 5.2 if glide4 else 0.5)
+                                        self._free_env_angle = (self._free_env_angle + (eff_spd4 / 6.0) * self.env.control_dt) % (2.0 * math.pi)
+                                g_ref = self._custom_goal if self._custom_goal is not None else self._compute_auto_goal(float(self.env.ep_time[0].item()))
+                                self.env.sense()
+                                self._sensed_fresh = True
+                                new_frame = self._build_obs_frame(g_ref)
+                                self._push_obs_history(new_frame)
+
+                                if self.run_mode == "timed":
+                                    if float(g_ref.use_pos_ctrl[0].item()) < 0.5:
+                                        # Corridor metric for Task 1 straight benchmark (altitude + cross-track)
+                                        pe = math.hypot(
+                                            float(g_ref.target_pos[0, 0] - sim.pos[0, 0]),
+                                            float(g_ref.target_pos[0, 1] - sim.pos[0, 1]),
+                                        )
+                                    else:
+                                        pe = float(torch.linalg.norm(g_ref.target_pos[0] - sim.pos[0]).item())
+                                    self._bench_err_sum += pe
+                                    self._bench_err_max = max(self._bench_err_max, pe)
+                                    self._bench_pwr_sum += self._power_acc / self.env.substeps
+                                    self._bench_stall_sum += self._stall_acc / self.env.substeps
+                                    self._bench_steps += 1
+                                    if float(self.env.ep_time[0].item()) >= self.benchmark_duration_s - 1e-6:
+                                        self._finalize_benchmark(survived=True)
+                                        break
 
             self._check_crash_and_battery()
 
@@ -2631,7 +2922,7 @@ class LiveDigitalTwinSession:
             "health_true": [round(float(true_priv[4 + i]), 2) for i in range(4)],
             "health_est": [1.0, 1.0, 1.0, 1.0],
         }
-        if self.policy_loaded and self.policy is not None:
+        if self.policy_loaded and self.policy is not None and eff_alpha_report > 1e-6:
             if (
                 self._last_est_priv is None
                 and do_phys_step
@@ -2830,9 +3121,10 @@ class LiveDigitalTwinSession:
             payload["ref_path"] = self._build_reference_path()
             self._ref_path_dirty = False
 
-        if self._payload_needs_sanitize:
+        if self._payload_needs_sanitize or self.flight_phase == "CRASHED":
             payload = _sanitize_payload_numbers(payload)
-            self._payload_needs_sanitize = False
+            if self.flight_phase != "CRASHED":
+                self._payload_needs_sanitize = False
 
         return payload
 
@@ -2864,6 +3156,24 @@ def api_config() -> Dict[str, Any]:
         "tasks": TASK_NAMES,
         "console_tasks": CONSOLE_TASK_NAMES,
         "manual_presets": MANUAL_PRESETS,
+        "bounds": {
+            "manual": {k: [lo, hi] for k, (lo, hi) in MANUAL_BOUNDS.items()},
+            "wind_base": [-5.0, 5.0],
+            "turb_sigma": [0.0, 3.0],
+            "mass_scale": [0.70, 1.40],
+            "aero_scale": [0.70, 1.40],
+            "time_scale": [0.05, 2.0],
+            "alpha_rl": [0.0, 1.0],
+            "fault_health": [0.0, 1.0],
+            "fault_stuck_deg": [-25.0, 25.0],
+            "waypoint_xz": [-20.0, 20.0],
+            "waypoint_y": [0.5, 9.0],
+            "free_env": {
+                "target_speed": [0.0, 6.5],
+                "target_alt": [0.8, 6.0],
+                "target_yaw_deg": [-180.0, 180.0],
+            },
+        },
     }
     with _CACHE_LOCK:
         _CONFIG_CACHE = out
@@ -2871,8 +3181,8 @@ def api_config() -> Dict[str, Any]:
 
 
 @app.get("/api/policies")
-def api_policies() -> Dict[str, Any]:
-    return {"policies": discover_policies()}
+def api_policies(refresh: bool = False) -> Dict[str, Any]:
+    return {"policies": discover_policies(force_refresh=refresh)}
 
 
 @app.get("/api/experiments/summary")
@@ -2909,26 +3219,36 @@ def api_experiments_summary() -> Dict[str, Any]:
 async def ws_sim(websocket: WebSocket) -> None:
     global _ACTIVE_WS_COUNT
     origin = websocket.headers.get("origin", "")
-    if origin and not _LOCAL_ORIGIN_RE.match(origin):
+    if origin and not _is_origin_allowed(origin):
         await websocket.close(code=1008, reason="Origin not allowed")
         return
 
+    rejected = False
     with _WS_LOCK:
         if _ACTIVE_WS_COUNT >= MAX_WS_SESSIONS:
+            rejected = True
+        else:
+            _ACTIVE_WS_COUNT += 1
+    if rejected:
+        # Release _WS_LOCK BEFORE any await so concurrent handshakes/disconnects can never deadlock
+        try:
+            await websocket.accept()
             await websocket.close(code=1013, reason="Too many active simulation sessions")
-            return
-        _ACTIVE_WS_COUNT += 1
+        except Exception:
+            pass
+        return
 
     try:
         await websocket.accept()
         _configure_realtime_torch_threads()
         session = await asyncio.to_thread(LiveDigitalTwinSession)
         lock = threading.Lock()
+        send_lock = asyncio.Lock()
         wake_ev = asyncio.Event()
 
-        def _apply_msg(msg: Dict[str, Any]) -> None:
+        def _apply_msg(msg: Dict[str, Any]) -> Optional[str]:
             with lock:
-                session.handle_message(msg)
+                return session.handle_message(msg, defer_policy_io=True)
 
         def _tick_session() -> Tuple[str, bool, int]:
             with lock:
@@ -2941,21 +3261,51 @@ async def ws_sim(websocket: WebSocket) -> None:
                 text = json.dumps(frame, separators=(",", ":"))
             return text, active, hz
 
+        async def _send_ws_text(text: str) -> None:
+            async with send_lock:
+                await asyncio.wait_for(websocket.send_text(text), timeout=5.0)
+
+        async def _send_error(message: str) -> None:
+            err_payload = {"type": "error", "message": message}
+            err_txt = _orjson.dumps(err_payload).decode("utf-8") if _orjson is not None else json.dumps(err_payload)
+            try:
+                await _send_ws_text(err_txt)
+            except Exception:
+                pass
+
+        async def _load_and_swap_policy(pid: str, force_refresh: bool = False) -> None:
+            # Heavy disk I/O + torch.load + Rust GRU conversion run OFF-LOCK in worker thread
+            bundle = await asyncio.to_thread(session.prepare_policy_load, pid, force_refresh)
+            with lock:
+                session.apply_prepared_policy(bundle)
+            wake_ev.set()
+
         async def _receiver() -> None:
             try:
                 while True:
                     raw = await websocket.receive_text()
                     try:
                         msg = _orjson.loads(raw) if _orjson is not None else json.loads(raw)
-                        if isinstance(msg, dict):
-                            mtype = msg.get("type", "")
-                            if mtype in ("select_policy", "refresh_policies"):
-                                await asyncio.to_thread(_apply_msg, msg)
-                            else:
-                                _apply_msg(msg)
+                        if not isinstance(msg, dict):
+                            await _send_error("Expected JSON object message")
+                            continue
+                        mtype = msg.get("type", "")
+                        if mtype == "select_policy":
+                            pid = str(msg.get("policy_id", "classical"))
+                            await _load_and_swap_policy(pid, force_refresh=False)
+                        elif mtype == "refresh_policies":
+                            catalog = await asyncio.to_thread(session.prepare_policy_catalog, True)
+                            with lock:
+                                session.apply_policy_catalog(catalog)
                             wake_ev.set()
+                        else:
+                            deferred_pid = _apply_msg(msg)
+                            wake_ev.set()
+                            if deferred_pid is not None:
+                                await _load_and_swap_policy(deferred_pid, force_refresh=False)
                     except (json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
                         logger.debug("Ignored malformed WS message: %s", exc)
+                        await _send_error(f"Malformed message: {exc}")
             except (WebSocketDisconnect, RuntimeError, ConnectionResetError):
                 pass
             except Exception as exc:
@@ -2965,39 +3315,34 @@ async def ws_sim(websocket: WebSocket) -> None:
 
         recv_task = asyncio.create_task(_receiver())
         next_deadline = time.perf_counter()
+        timer_guard = _WinHighResTimer()
         try:
-            with _high_res_timer_scope():
-                while not recv_task.done():
-                    wake_ev.clear()
-                    # Direct ~1.1 ms Rust step avoids 100 Hz thread-pool dispatch jitter
-                    if session._fast_sim is not None:
-                        frame_text, is_active, stream_hz = _tick_session()
-                    else:
-                        frame_text, is_active, stream_hz = await asyncio.to_thread(_tick_session)
-                    await asyncio.wait_for(websocket.send_text(frame_text), timeout=5.0)
-                    if is_active:
-                        target_period = 1.0 / max(20, min(120, stream_hz))
-                        now = time.perf_counter()
-                        next_deadline += target_period
-                        if now - next_deadline > 0.05:
-                            next_deadline = now
-                        sleep_s = next_deadline - now
-                        if sleep_s > 0.0020:
-                            await asyncio.sleep(sleep_s - 0.0012)
-                        # Fine cooperative alignment (< 2.5 ms cap) for sub-millisecond arrival jitter
-                        spin_limit = time.perf_counter() + 0.0025
-                        while not wake_ev.is_set():
-                            t_now = time.perf_counter()
-                            if t_now >= next_deadline or t_now >= spin_limit:
-                                break
-                            await asyncio.sleep(0)
-                    else:
-                        # Paused / crashed: low-rate 4 Hz heartbeat, but wake instantaneously on any command
-                        try:
-                            await asyncio.wait_for(wake_ev.wait(), timeout=0.25)
-                        except asyncio.TimeoutError:
-                            pass
-                        next_deadline = time.perf_counter()
+            while not recv_task.done():
+                wake_ev.clear()
+                # Direct ~1.1 ms Rust step avoids 100 Hz thread-pool jitter; fallback/TCN/MLP offload to worker thread
+                if session.is_fast_tick_eligible():
+                    frame_text, is_active, stream_hz = _tick_session()
+                else:
+                    frame_text, is_active, stream_hz = await asyncio.to_thread(_tick_session)
+                await _send_ws_text(frame_text)
+                if is_active:
+                    timer_guard.acquire()
+                    target_period = 1.0 / max(20, min(120, stream_hz))
+                    now = time.perf_counter()
+                    next_deadline += target_period
+                    if now - next_deadline > 0.05:
+                        next_deadline = now
+                    sleep_s = next_deadline - now
+                    if sleep_s > 0.0005:
+                        await asyncio.sleep(sleep_s)
+                else:
+                    # Release 1 ms Windows timer while paused/crashed at 4 Hz idle heartbeat
+                    timer_guard.release()
+                    try:
+                        await asyncio.wait_for(wake_ev.wait(), timeout=0.25)
+                    except asyncio.TimeoutError:
+                        pass
+                    next_deadline = time.perf_counter()
         except (WebSocketDisconnect, ConnectionResetError, asyncio.TimeoutError):
             pass
         except Exception as exc:
@@ -3007,6 +3352,7 @@ async def ws_sim(websocket: WebSocket) -> None:
             except Exception:
                 pass
         finally:
+            timer_guard.release()
             recv_task.cancel()
             await asyncio.gather(recv_task, return_exceptions=True)
     finally:

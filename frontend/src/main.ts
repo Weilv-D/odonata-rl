@@ -10,6 +10,7 @@ import { RCCockpit } from './ui/RCCockpit';
 import { RightDock } from './ui/RightDock';
 import { TopBar } from './ui/TopBar';
 import { ViewportHud } from './ui/ViewportHud';
+import { isTextEntryElement } from './ui/dom';
 
 const CAM_KEYS: CameraPreset[] = ['chase', 'fpv', 'iso', 'front', 'side', 'top', 'wake'];
 
@@ -102,6 +103,12 @@ function bootstrap(): void {
   scene3d.showRefPath = store.layers.refPath;
   scene3d.onOrbitStateChange = (orbiting) => {
     store.setUi({ cameraUserOrbiting: orbiting });
+  };
+  // V-P1-05: Ingest every 100 Hz WS frame straight into 18 ms timestamp jitter buffer (zero 3:2 60/100 Hz stutter)
+  client.onRawLiveFrame = (frame, wallMs) => {
+    if (!store.isReplaying) {
+      scene3d.pushKinematicSample(frame, wallMs);
+    }
   };
 
   const rcCockpit = new RCCockpit(
@@ -245,8 +252,13 @@ function bootstrap(): void {
       sound.click();
     },
     onReplayExit: () => {
+      // Force live reference path re-sync upon returning from historical replay (F-P2-04)
+      lastSyncedRefPathVer = -1;
       const live = store.liveFrame;
-      if (live) sound.updateWingbeat(live.f_act_hz, live.running);
+      if (live) {
+        const wingAudioActive = live.running && live.flight_phase !== 'IDLE' && live.flight_phase !== 'CRASHED';
+        sound.updateWingbeat(live.f_act_hz, wingAudioActive);
+      }
     },
   });
 
@@ -328,6 +340,7 @@ function bootstrap(): void {
       rcCockpit.setAlphaSwitch(v < 0.25 ? 0 : (v < 0.75 ? 0.5 : 1));
       store.resetLiveMetrics();
     },
+    getLiveTrail: () => scene3d.getLiveTrailFlat(),
   });
 
   // Click-to-Fly 3D Waypoints (honors user's Direct vs Append click mode!)
@@ -379,6 +392,14 @@ function bootstrap(): void {
       rightDock.resizeScopes();
       vpHud.overlay.resize();
       rcCockpit.refreshStickGeometry();
+      // F-P2-02: Redraw cleared 2D canvases immediately when paused or offline after layout collapse/zen transition
+      const f = store.activeFrame;
+      if (f) {
+        if (store.layers.instruments) {
+          vpHud.overlay.draw(f, scene3d.getLiveTrailFlat());
+        }
+        rightDock.syncFrame(f, store.isReplaying, store.replaySlice, true, true);
+      }
     }, 210);
   };
 
@@ -386,6 +407,9 @@ function bootstrap(): void {
   let pendingFrame: SimFrame | null = null;
   let wasRcMode = false;
   let lastSyncedRefPathVer = -1;
+  let lastReplayRefIdx = -1;
+  let lastSessionObj: unknown = null;
+  let sessionRev = 0;
   let lastUiStateSig = '';
   let lastDomSyncMs = 0;
   let lastHudDrawMs = 0;
@@ -395,7 +419,7 @@ function bootstrap(): void {
   const syncRcCockpitMode = (f: SimFrame | null) => {
     const isRc = Boolean(f && f.control_mode === 'rc');
     rcCockpit.active = isRc;
-    // Keep backend RC watchdog alive via 5Hz heartbeat when modal/replay/pause/crashed suppresses 30Hz stick loop
+    // Keep backend RC watchdog alive via ~4 Hz heartbeat when modal/replay/pause/crashed suppresses 30Hz stick loop
     rcCockpit.heartbeatOnly = isRc && (
       store.isReplaying
       || store.helpOpen
@@ -408,6 +432,7 @@ function bootstrap(): void {
     const nowMs = performance.now();
     const isRc = f.control_mode === 'rc';
     const isWp = f.control_mode === 'waypoint';
+    const isAuto = f.control_mode === 'residual_rl' || f.control_mode === 'classical';
     const enteredRc = isRc && !wasRcMode;
     wasRcMode = isRc;
 
@@ -415,14 +440,27 @@ function bootstrap(): void {
     rcCockpit.syncSwitchesFromTelemetry(f.rc, enteredRc);
     scene3d.directWaypointClick = isWp && !store.isReplaying;
     scene3d.blockGroundClick = isRc || f.control_mode === 'manual' || store.isReplaying;
-    vpHud.overlay.allowRadarClick = (isWp || f.control_mode === 'residual_rl' || f.control_mode === 'classical') && !store.isReplaying;
+    vpHud.overlay.allowRadarClick = (isWp || isAuto) && !store.isReplaying;
+    // F-P2-04: Autonomous mode requires Shift+Click on radar (matching 3D ground & help text)
+    vpHud.overlay.requireShiftForRadarClick = isAuto && !isWp;
     viewportEl.classList.toggle('wp-pick-cursor', isWp && !store.isReplaying);
 
-    // Zero-drop ref_path sync: driven by store.refPathVersion captured on every WS packet before rAF coalescing
-    if (!store.isReplaying && store.refPathVersion !== lastSyncedRefPathVer) {
-      lastSyncedRefPathVer = store.refPathVersion;
-      scene3d.setReferencePath(store.latestRefPath);
-      vpHud.overlay.setReferencePath(store.latestRefPath);
+    // Zero-drop ref_path sync: live tracks store.refPathVersion; replay restores historical ref_path per frame
+    if (store.isReplaying) {
+      if (store.replayIndex !== lastReplayRefIdx) {
+        lastReplayRefIdx = store.replayIndex;
+        const histRef = store.getReplayRefPath(store.replayIndex);
+        scene3d.setReferencePath(histRef);
+        vpHud.overlay.setReferencePath(histRef);
+      }
+      lastSyncedRefPathVer = -1;
+    } else {
+      lastReplayRefIdx = -1;
+      if (store.refPathVersion !== lastSyncedRefPathVer) {
+        lastSyncedRefPathVer = store.refPathVersion;
+        scene3d.setReferencePath(store.latestRefPath);
+        vpHud.overlay.setReferencePath(store.latestRefPath);
+      }
     }
 
     // 3D scene & bionic audio always run at full display cadence (60/120/144 Hz)
@@ -430,25 +468,33 @@ function bootstrap(): void {
     const wingAudioActive = f.running && !store.isReplaying && f.flight_phase !== 'IDLE' && f.flight_phase !== 'CRASHED';
     sound.updateWingbeat(f.f_act_hz, wingAudioActive);
 
-    // Immediate zero-latency refresh on ANY mode/phase/alert/config edge transition, pause, or replay
-    const uiStateSig = `${f.control_mode}|${f.flight_phase}|${f.running ? 1 : 0}|${f.task_id}|${f.policy_id}|${f.alpha_override_reason}|${f.rc.arm_state}|${f.rc.submode}|${f.rc.failsafe ? 1 : 0}|${store.isReplaying ? 1 : 0}|${store.visibleAlerts.length}|${f.benchmark_result?.completed ? 1 : 0}|${f.session?.waypoint_idx ?? 0}|${f.session?.waypoints?.length ?? 0}`;
-    const forceImmediate = uiStateSig !== lastUiStateSig || !f.running || store.isReplaying;
+    // F-P1-02 & F-P2-01: Comprehensive edge-triggered state signature (no paused 60 FPS throttle bypass!)
+    if (f.session !== lastSessionObj) {
+      lastSessionObj = f.session;
+      sessionRev += 1;
+    }
+    const alertIds = store.visibleAlerts.map((a) => a.id).join(',');
+    const ph = f.physics;
+    const phyBits = `${ph.inertial_recoil_on ? 1 : 0}${ph.ground_effect_on ? 1 : 0}${ph.boundary_shear_on ? 1 : 0}${ph.thermal_on ? 1 : 0}${f.sensors.noise_on ? 1 : 0}`;
+    const repIdxSig = store.isReplaying ? store.replayIndex : -1;
+    const uiStateSig = `${f.control_mode}|${f.flight_phase}|${f.running ? 1 : 0}|${f.run_mode}|${f.task_id}|${f.policy_id}|${f.alpha_rl.toFixed(2)}|${f.alpha_override_reason}|${f.rc.arm_state}|${f.rc.submode}|${f.rc.alpha_switch.toFixed(1)}|${f.rc.failsafe ? 1 : 0}|${repIdxSig}|${alertIds}|${f.benchmark_result?.completed ? 1 : 0}|${sessionRev}|${phyBits}`;
+    const forceImmediate = uiStateSig !== lastUiStateSig;
     if (forceImmediate) {
       lastUiStateSig = uiStateSig;
     }
 
-    // Numeric DOM readouts: 20 Hz steady-state (0 ms latency on state transitions)
-    const doDom = forceImmediate || (nowMs - lastDomSyncMs >= 48);
+    // Numeric DOM readouts: 20 Hz steady-state while running, edge-only when paused (0 ms latency on state transitions)
+    const doDom = forceImmediate || (f.running && nowMs - lastDomSyncMs >= 48);
     if (doDom) {
       lastDomSyncMs = nowMs;
       topBar.sync();
       leftDock.sync();
     }
 
-    // 2D Canvases: staggered ~30 Hz alternating between HudOverlay and Scopes (zero frame-time spikes!)
+    // 2D Canvases: staggered ~30 Hz alternating between HudOverlay and Scopes while running; edge-only when paused
     let drawHud = forceImmediate;
     let drawScopes = forceImmediate;
-    if (!forceImmediate) {
+    if (!forceImmediate && f.running) {
       const hudDue = store.layers.instruments && (nowMs - lastHudDrawMs >= 32);
       const scopesDue = !store.rightCollapsed && !store.zenMode && (nowMs - lastScopeDrawMs >= 32);
       if (hudDue && scopesDue) {
@@ -511,10 +557,15 @@ function bootstrap(): void {
       lastUiStateSig = ''; // Force immediate full DOM + 2D canvas sync on tab/dock/layer changes
       syncWorkspaceLayout();
       helpModalEl.hidden = !store.helpOpen;
-      syncRcCockpitMode(store.activeFrame);
+      const curF = store.activeFrame;
+      syncRcCockpitMode(curF);
       topBar.sync();
       leftDock.sync();
       rightDock.syncUiTabs();
+      // F-P2-02: Sync RightDock active tab values & scopes immediately when paused/offline (e.g. battery pill click)
+      if (curF) {
+        rightDock.syncFrame(curF, store.isReplaying, store.replaySlice, true, true);
+      }
       vpHud.syncUi();
       logDrawer.sync();
       return;
@@ -539,11 +590,7 @@ function bootstrap(): void {
       return;
     }
     if (e.ctrlKey || e.metaKey || e.altKey) return;
-    if (
-      e.target instanceof HTMLInputElement
-      || e.target instanceof HTMLTextAreaElement
-      || e.target instanceof HTMLSelectElement
-    ) {
+    if (isTextEntryElement(e.target)) {
       return;
     }
 

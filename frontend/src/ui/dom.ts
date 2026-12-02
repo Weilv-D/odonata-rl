@@ -13,6 +13,24 @@ export function fmtSigned(n: number, digits = 1): string {
   return clean >= 0 ? `+${s}` : s;
 }
 
+const TEXT_INPUT_TYPES = new Set([
+  '', 'text', 'number', 'search', 'password', 'email', 'url', 'tel',
+]);
+
+/** True ONLY for text/select entry elements (allows range sliders & checkboxes without trapping WASD/shortcuts). */
+export function isTextEntryElement(target: EventTarget | null): boolean {
+  if (target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) {
+    return true;
+  }
+  if (target instanceof HTMLInputElement) {
+    return TEXT_INPUT_TYPES.has((target.type || '').toLowerCase());
+  }
+  if (target instanceof HTMLElement && target.isContentEditable) {
+    return true;
+  }
+  return false;
+}
+
 /** Write textContent only when changed (prevents unnecessary DOM mutation/invalidation at 40-50 Hz). */
 export function setText(el: Element | null | undefined, next: string): void {
   if (el && el.textContent !== next) {
@@ -59,10 +77,15 @@ export function markDragAwareRange(el: HTMLInputElement): void {
   };
 
   const end = () => {
+    const wasDragging = draggingRanges.has(el);
     draggingRanges.delete(el);
     setCooldown();
     window.removeEventListener('pointerup', end);
     window.removeEventListener('pointercancel', end);
+    // Release pointer focus so arrow keys / WASD / shortcuts are not hijacked after dragging a slider
+    if (wasDragging && typeof el.blur === 'function') {
+      el.blur();
+    }
   };
 
   el.addEventListener('pointerdown', () => {

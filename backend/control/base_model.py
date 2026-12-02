@@ -163,15 +163,28 @@ class IdentifiedPlant:
         w = ((query - grid[idx]) / (grid[idx + 1] - grid[idx])).clamp(0.0, 1.0)
         return idx, w
 
+    def segment_u(self, airspeed: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Precompute airspeed grid cell `(iu, wu)` once per control step to avoid redundant searchsorted calls."""
+        return self._segment(airspeed, self.u_grid, self.n_u)
+
+    def interp_u_seg(self, table: torch.Tensor, iu: torch.Tensor, wu: torch.Tensor) -> torch.Tensor:
+        """Piecewise-linear interpolation of a per-airspeed table using precomputed `(iu, wu)`."""
+        v0, v1 = table[iu], table[iu + 1]
+        return v0 + (v1 - v0) * wu.reshape(-1, *([1] * (table.dim() - 1)))
+
     def interp_u(self, table: torch.Tensor, airspeed: torch.Tensor) -> torch.Tensor:
         """Piecewise-linear interpolation of a per-airspeed table (n_u, ...) at (B,) airspeeds."""
         idx, w = self._segment(airspeed, self.u_grid, self.n_u)
-        v0, v1 = table[idx], table[idx + 1]
-        return v0 + (v1 - v0) * w.reshape(-1, *([1] * (table.dim() - 1)))
+        return self.interp_u_seg(table, idx, w)
 
-    def freq_bounds(self, airspeed: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def freq_bounds(
+        self,
+        airspeed: torch.Tensor,
+        u_seg: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Lowest / highest flap frequency with an identified level trim at each airspeed."""
-        return self.interp_u(self.f_lo, airspeed), self.interp_u(self.f_hi, airspeed)
+        iu, wu = self.segment_u(airspeed) if u_seg is None else u_seg
+        return self.interp_u_seg(self.f_lo, iu, wu), self.interp_u_seg(self.f_hi, iu, wu)
 
     def _cell(self, table: torch.Tensor, iu: torch.Tensor, jf: torch.Tensor, wf: torch.Tensor) -> torch.Tensor:
         return table[iu, jf] * (1.0 - wf) + table[iu, jf + 1] * wf
@@ -186,13 +199,19 @@ class IdentifiedPlant:
         hi = self._cell(table, iu + 1, jf, wf)
         return lo * (1.0 - wu) + hi * wu
 
-    def lookup_trim(self, airspeed: torch.Tensor, freq_hz: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def lookup_trim(
+        self,
+        airspeed: torch.Tensor,
+        freq_hz: torch.Tensor,
+        u_seg: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        f_bounds: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Bilinear tethered trim lookup (collective, fore-hind offset, body pitch) at (airspeed, frequency).
 
         The frequency is confined to the identified band of that airspeed before interpolation.
         """
-        iu, wu = self._segment(airspeed, self.u_grid, self.n_u)
-        f_lo, f_hi = self.freq_bounds(airspeed)
+        iu, wu = self.segment_u(airspeed) if u_seg is None else u_seg
+        f_lo, f_hi = self.freq_bounds(airspeed, u_seg=(iu, wu)) if f_bounds is None else f_bounds
         jf, wf = self._segment(torch.minimum(torch.maximum(freq_hz, f_lo), f_hi), self.f_grid, self.n_f)
         return (
             self._bilinear(self.coll_grid, iu, wu, jf, wf),
@@ -200,15 +219,22 @@ class IdentifiedPlant:
             self._bilinear(self.pitch_grid, iu, wu, jf, wf),
         )
 
-    def sample(self, airspeed: torch.Tensor, freq_hz: torch.Tensor, glide_w: torch.Tensor) -> PlantSample:
+    def sample(
+        self,
+        airspeed: torch.Tensor,
+        freq_hz: torch.Tensor,
+        glide_w: torch.Tensor,
+        u_seg: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        f_bounds: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    ) -> PlantSample:
         """Effectiveness matrix, force slopes and trim moments at (airspeed, frequency) per environment.
 
         `B` holds the allocator rows [lift, pitch, yaw, roll] (B, 4, 6); the frequency slopes are
         zero in glide; everything blends linearly with `glide_w` toward the glide identification.
         """
         s = PlantSample()
-        iu, wu = self._segment(airspeed, self.u_grid, self.n_u)
-        f_lo, f_hi = self.freq_bounds(airspeed)
+        iu, wu = self.segment_u(airspeed) if u_seg is None else u_seg
+        f_lo, f_hi = self.freq_bounds(airspeed, u_seg=(iu, wu)) if f_bounds is None else f_bounds
         jf, wf = self._segment(torch.minimum(torch.maximum(freq_hz, f_lo), f_hi), self.f_grid, self.n_f)
         w1, w2 = glide_w.reshape(-1, 1, 1), glide_w.reshape(-1, 1)
 

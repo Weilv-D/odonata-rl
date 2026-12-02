@@ -156,10 +156,12 @@ export function makeMockFrame(overrides: Partial<SimFrame> = {}): SimFrame {
     ...base,
     ...overrides,
     session: { ...base.session, ...(overrides.session ?? {}) },
+    rma: { ...base.rma, ...(overrides.rma ?? {}) },
     telemetry: { ...base.telemetry, ...(overrides.telemetry ?? {}) },
     physics: { ...base.physics, ...(overrides.physics ?? {}) },
     structural: { ...base.structural, ...(overrides.structural ?? {}) },
     powertrain: { ...base.powertrain, ...(overrides.powertrain ?? {}) },
     rc: { ...base.rc, ...(overrides.rc ?? {}) },
+    sensors: { ...base.sensors, ...(overrides.sensors ?? {}) },
   };
 }

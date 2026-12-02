@@ -15,7 +15,7 @@ export class HudOverlay {
   private readonly radarCtx: CanvasRenderingContext2D | null;
   private dpr = 1;
 
-  // Cached gradients & offscreen static backdrops rebuilt only on resize/range change
+  // Cached gradients, monospace glyph widths & offscreen static backdrops rebuilt only on resize/range/font/DPR change
   private skyGrad: CanvasGradient | null = null;
   private gndGrad: CanvasGradient | null = null;
   private horizonBezelCv: HTMLCanvasElement | null = null;
@@ -23,6 +23,12 @@ export class HudOverlay {
   private radarBgCv: HTMLCanvasElement | null = null;
   private radarBgKey = '';
   private lastHorizonRad = 0;
+  private monoCharKey = '';
+  private monoCharW = 6;
+  private footerCharKey = '';
+  private footerCharW = 5.5;
+  private dprMediaQuery: MediaQueryList | null = null;
+  private disposed = false;
 
   private refPath: [number, number, number][] = [];
   private ghostPts: [number, number, number][] = [];
@@ -40,6 +46,7 @@ export class HudOverlay {
   private pendingMoveClient: { x: number; y: number } | null = null;
 
   public allowRadarClick = true;
+  public requireShiftForRadarClick = false;
   public getWaypointAltM: () => number = () => 2.2;
   public onRadarWaypointClick?: (pos: [number, number, number], append: boolean) => void;
   public onRadarRangeChange?: (rangeM: number) => void;
@@ -49,6 +56,12 @@ export class HudOverlay {
   private readonly handlePointerLeave: () => void;
   private readonly handleWheel: (ev: WheelEvent) => void;
   private readonly handleClick: (ev: MouseEvent) => void;
+  private readonly handleDprChange = () => {
+    this.rebindDprWatcher();
+    if (this.resize() && this.lastFrame) {
+      this.draw(this.lastFrame, this.liveTrailFlat ?? this.livePts);
+    }
+  };
 
   constructor(horizonCv: HTMLCanvasElement, radarCv: HTMLCanvasElement) {
     this.horizonCv = horizonCv;
@@ -56,6 +69,21 @@ export class HudOverlay {
     this.horizonCtx = horizonCv.getContext('2d');
     this.radarCtx = radarCv.getContext('2d');
     this.resize();
+    this.rebindDprWatcher();
+
+    // Invalidate cached offscreen backdrops & monospace width metrics once WebFonts finish loading
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        if (this.disposed) return;
+        this.horizonBezelKey = '';
+        this.radarBgKey = '';
+        this.monoCharKey = '';
+        this.footerCharKey = '';
+        if (this.lastFrame) {
+          this.draw(this.lastFrame, this.liveTrailFlat ?? this.livePts);
+        }
+      });
+    }
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
@@ -100,13 +128,16 @@ export class HudOverlay {
 
     this.handleClick = (ev: MouseEvent) => {
       if (!this.allowRadarClick || !this.onRadarWaypointClick) return;
+      // F-P2-04: In autonomous modes require Shift+Click (matching 3D ground click & help modal)
+      if (this.requireShiftForRadarClick && !ev.shiftKey) return;
       const world = this.clientToWorld(ev.clientX, ev.clientY);
       if (!world) return;
       const wx = Math.max(-18, Math.min(18, Math.round(world[0] * 10) / 10));
       const wz = Math.max(-18, Math.min(18, Math.round(world[1] * 10) / 10));
       const wy = Math.max(0.6, Math.min(8.5, Math.round(this.getWaypointAltM() * 10) / 10));
       this.clickPing = { wx, wz, startedAt: performance.now() };
-      this.onRadarWaypointClick([wx, wy, wz], ev.shiftKey);
+      const forceAppend = !this.requireShiftForRadarClick && ev.shiftKey;
+      this.onRadarWaypointClick([wx, wy, wz], forceAppend);
       this.pumpClickPing();
     };
 
@@ -163,7 +194,21 @@ export class HudOverlay {
     return [worldX, worldZ];
   }
 
+  private rebindDprWatcher(): void {
+    if (this.dprMediaQuery) {
+      this.dprMediaQuery.removeEventListener('change', this.handleDprChange);
+      this.dprMediaQuery = null;
+    }
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      const dpr = window.devicePixelRatio || 1;
+      const mq = window.matchMedia(`(resolution: ${dpr}dppx)`);
+      mq.addEventListener('change', this.handleDprChange);
+      this.dprMediaQuery = mq;
+    }
+  }
+
   public dispose(): void {
+    this.disposed = true;
     if (this.hoverRafId !== null) cancelAnimationFrame(this.hoverRafId);
     if (this.pingRafId !== null) cancelAnimationFrame(this.pingRafId);
     this.hoverRafId = null;
@@ -174,6 +219,14 @@ export class HudOverlay {
     this.radarCv.removeEventListener('click', this.handleClick);
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
+    if (this.dprMediaQuery) {
+      this.dprMediaQuery.removeEventListener('change', this.handleDprChange);
+      this.dprMediaQuery = null;
+    }
+    this.horizonBezelCv = null;
+    this.radarBgCv = null;
+    this.skyGrad = null;
+    this.gndGrad = null;
   }
 
   /** Batched read-then-write resize. Returns true if dimensions or DPR changed. */
@@ -199,6 +252,8 @@ export class HudOverlay {
       this.lastHorizonRad = 0;
       this.horizonBezelKey = '';
       this.radarBgKey = '';
+      this.monoCharKey = '';
+      this.footerCharKey = '';
     }
     return changed;
   }
@@ -329,7 +384,7 @@ export class HudOverlay {
       ctx.fillText(`${r}m`, cx + 3 * dpr, cy - r * scale + 9 * dpr);
     }
 
-    // Cardinal crosshairs
+    // Cardinal crosshairs (N +Z and +X labels are drawn AFTER trails in drawRadar so tracks never cover them)
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.09)';
     ctx.lineWidth = 1 * dpr;
     ctx.beginPath();
@@ -338,16 +393,6 @@ export class HudOverlay {
     ctx.moveTo(10 * dpr, cy);
     ctx.lineTo(w - 10 * dpr, cy);
     ctx.stroke();
-
-    // Static top-center & lateral cardinal labels (+X points left in top-down +Z-up view)
-    ctx.font = `600 ${fs * 0.86}px "JetBrains Mono", monospace`;
-    ctx.fillStyle = '#cbd5e1';
-    ctx.textAlign = 'center';
-    ctx.fillText('N +Z', cx, 13 * dpr);
-    ctx.font = `500 ${fs * 0.74}px "JetBrains Mono", monospace`;
-    ctx.fillStyle = 'rgba(148, 163, 184, 0.72)';
-    ctx.textAlign = 'left';
-    ctx.fillText('+X', 4 * dpr, cy - 4 * dpr);
 
     this.radarBgCv = cv;
     this.radarBgKey = key;
@@ -487,14 +532,21 @@ export class HudOverlay {
     ctx.fill();
     ctx.restore();
 
-    // 5) Crisp Digital Telemetry Corner Boxes
+    // 5) Crisp Digital Telemetry Corner Boxes (cached monospace glyph width — zero per-frame measureText!)
     const pad = 5 * dpr;
     const pillH = fs * 1.55;
+    const pillFont = `600 ${fs * 0.88}px "JetBrains Mono", monospace`;
+    ctx.font = pillFont;
+    if (this.monoCharKey !== pillFont) {
+      this.monoCharKey = pillFont;
+      const m = ctx.measureText('0000000000').width;
+      this.monoCharW = (Number.isFinite(m) && m > 0) ? m * 0.1 : fs * 0.54;
+    }
+    const cw = this.monoCharW;
 
     // Top-left: Airspeed (IAS with m/s unit)
     const iasTxt = `IAS ${f.telemetry.airspeed_mps.toFixed(1)}m/s`;
-    ctx.font = `600 ${fs * 0.88}px "JetBrains Mono", monospace`;
-    const iasW = ctx.measureText(iasTxt).width + 9 * dpr;
+    const iasW = iasTxt.length * cw + 9 * dpr;
     ctx.lineWidth = 1 * dpr;
     this.drawPill(ctx, pad, pad, iasW, pillH, 4 * dpr, 'rgba(7, 11, 17, 0.86)', 'rgba(56, 189, 248, 0.34)');
     ctx.fillStyle = '#e2edf7';
@@ -505,7 +557,7 @@ export class HudOverlay {
     const vy = f.vel[1] ?? 0;
     const vyArrow = vy > 0.15 ? '↑' : (vy < -0.15 ? '↓' : '');
     const altTxt = `ALT ${f.pos[1].toFixed(2)}m${vyArrow}`;
-    const altW = ctx.measureText(altTxt).width + 9 * dpr;
+    const altW = altTxt.length * cw + 9 * dpr;
     this.drawPill(ctx, w - pad - altW, pad, altW, pillH, 4 * dpr, 'rgba(7, 11, 17, 0.86)', 'rgba(52, 211, 153, 0.34)');
     ctx.fillStyle = '#d1fae5';
     ctx.textAlign = 'right';
@@ -513,7 +565,7 @@ export class HudOverlay {
 
     // Bottom-left: Pitch numeric
     const pTxt = `P ${pitchDeg >= 0 ? '+' : ''}${pitchDeg.toFixed(0)}°`;
-    const pW = ctx.measureText(pTxt).width + 8 * dpr;
+    const pW = pTxt.length * cw + 8 * dpr;
     this.drawPill(ctx, pad, h - pad - pillH, pW, pillH, 4 * dpr, 'rgba(7, 11, 17, 0.84)', 'rgba(255,255,255,0.14)');
     ctx.fillStyle = '#cbd5e1';
     ctx.textAlign = 'left';
@@ -521,7 +573,7 @@ export class HudOverlay {
 
     // Bottom-right: Roll numeric
     const rTxt = `R ${rollDeg >= 0 ? '+' : ''}${rollDeg.toFixed(0)}°`;
-    const rW = ctx.measureText(rTxt).width + 8 * dpr;
+    const rW = rTxt.length * cw + 8 * dpr;
     this.drawPill(ctx, w - pad - rW, h - pad - pillH, rW, pillH, 4 * dpr, 'rgba(7, 11, 17, 0.84)', 'rgba(255,255,255,0.14)');
     ctx.fillStyle = '#cbd5e1';
     ctx.textAlign = 'right';
@@ -530,7 +582,7 @@ export class HudOverlay {
     // Bottom-center: Heading pill
     const hdg = ((Math.round(-yawDeg) % 360) + 360) % 360;
     const hdgTxt = `HDG ${String(hdg).padStart(3, '0')}°`;
-    const hdgW = ctx.measureText(hdgTxt).width + 10 * dpr;
+    const hdgW = hdgTxt.length * cw + 10 * dpr;
     this.drawPill(ctx, cx - hdgW * 0.5, h - pad - pillH, hdgW, pillH, 4 * dpr, 'rgba(11, 26, 40, 0.90)', 'rgba(56, 189, 248, 0.48)');
     ctx.fillStyle = '#38bdf8';
     ctx.textAlign = 'center';
@@ -541,7 +593,7 @@ export class HudOverlay {
     if (f.telemetry.stall_ratio > 0.22 || (f.glide_flag && !isKill && f.flight_phase === 'FLYING')) {
       const isStall = f.telemetry.stall_ratio > 0.22;
       const bTxt = isStall ? 'STALL' : 'GLIDE';
-      const bW = ctx.measureText(bTxt).width + 12 * dpr;
+      const bW = bTxt.length * cw + 12 * dpr;
       this.drawPill(
         ctx,
         cx - bW * 0.5,
@@ -624,21 +676,23 @@ export class HudOverlay {
       ctx.stroke();
     }
 
-    // Live flight trail (zero-GC Float32Array fast path or tuple fallback)
-    if (this.liveTrailFlat && this.liveTrailFlat.count >= 2) {
-      const data = this.liveTrailFlat.data;
-      const n = this.liveTrailFlat.count;
-      ctx.strokeStyle = 'rgba(245, 166, 35, 0.88)';
-      ctx.lineWidth = 1.8 * dpr;
-      ctx.beginPath();
-      for (let i = 0; i < n; i++) {
-        const o = i * 3;
-        const x = mx(data[o]);
-        const y = my(data[o + 2]);
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
+    // Live flight trail (zero-GC Float32Array fast path; never fall back to stale livePts when liveTrailFlat is active)
+    if (this.liveTrailFlat !== null) {
+      if (this.liveTrailFlat.count >= 2) {
+        const data = this.liveTrailFlat.data;
+        const n = this.liveTrailFlat.count;
+        ctx.strokeStyle = 'rgba(245, 166, 35, 0.88)';
+        ctx.lineWidth = 1.8 * dpr;
+        ctx.beginPath();
+        for (let i = 0; i < n; i++) {
+          const o = i * 3;
+          const x = mx(data[o]);
+          const y = my(data[o + 2]);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
       }
-      ctx.stroke();
     } else if (this.livePts.length >= 2) {
       ctx.strokeStyle = 'rgba(245, 166, 35, 0.88)';
       ctx.lineWidth = 1.8 * dpr;
@@ -778,15 +832,38 @@ export class HudOverlay {
       ctx.setLineDash([]);
     }
 
-    // Bottom status / hover coordinate bar (static N +Z / +X labels already blitted from radarBgCv)
-    const pad = 5 * dpr;
+    // Cardinal labels drawn ON TOP of trails/waypoints so tracks never obscure N +Z / +X (F-P2-05)
+    ctx.font = `600 ${fs * 0.86}px "JetBrains Mono", monospace`;
+    ctx.fillStyle = '#cbd5e1';
+    ctx.textAlign = 'center';
+    ctx.fillText('N +Z', cx, 13 * dpr);
     ctx.font = `500 ${fs * 0.74}px "JetBrains Mono", monospace`;
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.82)';
+    ctx.textAlign = 'left';
+    ctx.fillText('+X', 4 * dpr, cy - 4 * dpr);
+
+    // Bottom status / hover coordinate bar (cached glyph width — zero per-frame measureText!)
+    const pad = 5 * dpr;
+    const footerFont = `500 ${fs * 0.74}px "JetBrains Mono", monospace`;
+    ctx.font = footerFont;
+    if (this.footerCharKey !== footerFont) {
+      this.footerCharKey = footerFont;
+      const fm = ctx.measureText('0000000000').width;
+      this.footerCharW = (Number.isFinite(fm) && fm > 0) ? fm * 0.1 : fs * 0.48;
+    }
     const pillH = fs * 1.48;
-    const clickHint = this.allowRadarClick ? '点击设点' : '监控视图';
+    const clickHint = this.allowRadarClick
+      ? (this.requireShiftForRadarClick ? 'Shift+点击设点' : '点击设点')
+      : '监控视图';
     const footerTxt = this.hoverWorld
       ? `(${this.hoverWorld[0].toFixed(1)}, ${this.hoverWorld[1].toFixed(1)}) m · ${clickHint}`
       : `±${rangeM}m · 滚轮缩放 · ${clickHint}`;
-    const fw = Math.min(w - pad * 2, ctx.measureText(footerTxt).width + 12 * dpr);
+    // CJK characters are ~1.7x ASCII monospace width
+    let estUnits = 0;
+    for (let i = 0; i < footerTxt.length; i++) {
+      estUnits += footerTxt.charCodeAt(i) > 255 ? 1.72 : 1.0;
+    }
+    const fw = Math.min(w - pad * 2, estUnits * this.footerCharW + 12 * dpr);
     this.drawPill(ctx, cx - fw * 0.5, h - pad - pillH, fw, pillH, 4 * dpr, 'rgba(7, 11, 17, 0.88)', 'rgba(255, 255, 255, 0.14)');
     ctx.fillStyle = this.hoverWorld ? '#38bdf8' : '#b2c2d4';
     ctx.textAlign = 'center';

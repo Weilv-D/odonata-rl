@@ -39,6 +39,7 @@ const OVERRIDE_ZH: Record<string, string> = {
   RC_GLIDE: 'RC 无动力滑翔',
   NO_COMPATIBLE_POLICY: '无兼容 RL 权重（经典运行）',
   CLASSICAL_SELECTED: '经典底座模式',
+  PURE_RL_ACTIVE: '纯 RL 端到端控制 (α=1.0)',
 };
 
 const WING_LABELS = ['FL 前左', 'FR 前右', 'HL 后左', 'HR 后右'];
@@ -92,6 +93,7 @@ export class LeftDock {
   private lastWpSignature = '';
   private lastWtLogSig = '';
   private lastPolicySig = '';
+  private lastBoundsRef: unknown = null;
   private benchDurationS = 10;
   private domCache = new Map<string, HTMLElement>();
   private chkCooldown = new WeakMap<HTMLInputElement, number>();
@@ -539,6 +541,10 @@ export class LeftDock {
     this.faultWingBtns = this.el.querySelectorAll<HTMLButtonElement>('#env-fault-wings .wing-btn');
 
     this.el.querySelectorAll<HTMLInputElement>('input[type="range"]').forEach(markDragAwareRange);
+    // Release focus on pointer-toggled checkboxes so Space/WASD/shortcuts are never hijacked (F-P2-03)
+    this.el.querySelectorAll<HTMLInputElement>('input[type="checkbox"]').forEach((chk) => {
+      chk.addEventListener('click', () => chk.blur());
+    });
 
     this.tabBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -1048,7 +1054,50 @@ export class LeftDock {
     }
   }
 
+  private applyBoundsFromConfig(): void {
+    const b = this.store.configBounds;
+    if (!b || b === this.lastBoundsRef) return;
+    this.lastBoundsRef = b;
+    const setRange = (sel: string, pair?: [number, number]) => {
+      if (!pair) return;
+      const el = this.el.querySelector<HTMLInputElement>(sel);
+      if (!el) return;
+      el.min = String(pair[0]);
+      el.max = String(pair[1]);
+    };
+    const m = b.manual;
+    if (m) {
+      setRange('#wt-freq', m.freq);
+      setRange('#wt-dphi', m.dphi_deg);
+      setRange('#wt-air', m.airspeed);
+      setRange('#wt-pitch', m.body_pitch_deg);
+      setRange('#wt-roll', m.body_roll_deg);
+      setRange('#wt-fl', m.theta_FL_deg);
+      setRange('#wt-fr', m.theta_FR_deg);
+      setRange('#wt-hl', m.theta_HL_deg);
+      setRange('#wt-hr', m.theta_HR_deg);
+      setRange('#wt-abdp', m.abd_pitch_deg);
+      setRange('#wt-abdy', m.abd_yaw_deg);
+    }
+    setRange('#env-turb', b.turb_sigma);
+    setRange('#env-wx', b.wind_base);
+    setRange('#env-wz', b.wind_base);
+    setRange('#env-mass', b.mass_scale);
+    setRange('#env-aero', b.aero_scale);
+    setRange('#env-fstuck', b.fault_stuck_deg);
+    setRange('#wp-in-x', b.waypoint_xz);
+    setRange('#wp-in-z', b.waypoint_xz);
+    setRange('#wp-in-y', b.waypoint_y);
+    setRange('#ld-wp-alt', b.waypoint_y);
+    if (b.free_env) {
+      setRange('#ld-fe-spd', b.free_env.target_speed);
+      setRange('#ld-fe-alt', b.free_env.target_alt);
+      setRange('#ld-fe-yaw', b.free_env.target_yaw_deg);
+    }
+  }
+
   public sync(): void {
+    this.applyBoundsFromConfig();
     if (this.store.leftCollapsed || this.store.zenMode) return;
 
     const tab = this.store.leftTab;

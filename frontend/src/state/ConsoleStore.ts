@@ -1,4 +1,5 @@
 import type {
+  BackendBounds,
   CameraPreset,
   ExperimentsSummary,
   GhostSnapshot,
@@ -73,6 +74,7 @@ export class ConsoleStore {
   public expSummary: ExperimentsSummary | null = null;
   public expLoadFailed = false;
   public policies: PolicyDescriptor[] = [];
+  public configBounds: BackendBounds | null = null;
 
   // Debounced annunciators & structured event log
   public alertEngine = new AlertEngine();
@@ -87,8 +89,10 @@ export class ConsoleStore {
   public replaySpeed = 1.0;
   public replayIndex = 0;
   private recRing: (SimFrame | null)[] = new Array<SimFrame | null>(MAX_RECORD_FRAMES).fill(null);
+  private recRefPaths: ([number, number, number][] | null)[] = new Array<[number, number, number][] | null>(MAX_RECORD_FRAMES).fill(null);
   private recHead = 0;
   private recCount = 0;
+  private recEvictCount = 0;
   public recErrSum = 0;
   public recPowerSum = 0;
   public recMaxLoad = 0;
@@ -175,6 +179,12 @@ export class ConsoleStore {
     if (logicalIndex < 0 || logicalIndex >= this.recCount) return null;
     const start = (this.recHead - this.recCount + MAX_RECORD_FRAMES) % MAX_RECORD_FRAMES;
     return this.recRing[(start + logicalIndex) % MAX_RECORD_FRAMES];
+  }
+
+  public getReplayRefPath(logicalIndex: number): [number, number, number][] {
+    if (logicalIndex < 0 || logicalIndex >= this.recCount) return [];
+    const start = (this.recHead - this.recCount + MAX_RECORD_FRAMES) % MAX_RECORD_FRAMES;
+    return this.recRefPaths[(start + logicalIndex) % MAX_RECORD_FRAMES] ?? [];
   }
 
   public getRecordedFramesArray(): SimFrame[] {
@@ -301,13 +311,32 @@ export class ConsoleStore {
               evictedPeak = true;
             }
           }
+          this.recEvictCount += 1;
         } else {
           this.recCount += 1;
         }
         this.recRing[this.recHead] = frame;
+        this.recRefPaths[this.recHead] = this.latestRefPath;
         this.recHead = (this.recHead + 1) % MAX_RECORD_FRAMES;
         this.recErrSum += frame.telemetry.pos_err_m;
         this.recPowerSum += frame.telemetry.power_W;
+
+        // Periodically recompute sums on ring wrap to eliminate cumulative IEEE-754 subtraction drift
+        if (this.recEvictCount >= 1000) {
+          this.recEvictCount = 0;
+          let errS = 0;
+          let pwrS = 0;
+          const start = (this.recHead - this.recCount + MAX_RECORD_FRAMES) % MAX_RECORD_FRAMES;
+          for (let i = 0; i < this.recCount; i++) {
+            const rf = this.recRing[(start + i) % MAX_RECORD_FRAMES];
+            if (rf) {
+              errS += rf.telemetry.pos_err_m;
+              pwrS += rf.telemetry.power_W;
+            }
+          }
+          this.recErrSum = errS;
+          this.recPowerSum = pwrS;
+        }
 
         if (evictedPeak) {
           // Rare path: recompute max load only when the previous peak actually aged out of the ring
@@ -361,6 +390,11 @@ export class ConsoleStore {
 
   public setPolicies(policies: PolicyDescriptor[]): void {
     this.policies = policies;
+    this.emit('ui');
+  }
+
+  public setConfigBounds(bounds: BackendBounds | null): void {
+    this.configBounds = bounds;
     this.emit('ui');
   }
 
@@ -443,8 +477,10 @@ export class ConsoleStore {
 
   public clearRecording(): void {
     this.recRing.fill(null);
+    this.recRefPaths.fill(null);
     this.recHead = 0;
     this.recCount = 0;
+    this.recEvictCount = 0;
     this.recErrSum = 0;
     this.recPowerSum = 0;
     this.recMaxLoad = 0;

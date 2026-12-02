@@ -423,6 +423,8 @@ class VectorizedDragonflySim:
         self.last_recoil_y = torch.zeros((b,), dtype=torch.float32, device=dev)
         self.last_ground_effect_pct = torch.zeros((b,), dtype=torch.float32, device=dev)
         self.last_on_ground = torch.zeros((b,), dtype=torch.bool, device=dev)
+        self.last_impact_vy = torch.zeros((b,), dtype=torch.float32, device=dev)
+        self._noise_buf = torch.zeros((b, 3), dtype=torch.float32, device=dev)
         self.last_root_bending_nm = torch.zeros((b, 4), dtype=torch.float32, device=dev)
         self.last_root_twist_nm = torch.zeros((b, 4), dtype=torch.float32, device=dev)
         self.last_wing_bend_deg = torch.zeros((b, 4), dtype=torch.float32, device=dev)
@@ -544,6 +546,7 @@ class VectorizedDragonflySim:
         self.last_recoil_y[env_ids] = 0.0
         self.last_ground_effect_pct[env_ids] = 0.0
         self.last_on_ground[env_ids] = False
+        self.last_impact_vy[env_ids] = 0.0
         self.last_root_bending_nm[env_ids] = 0.0
         self.last_root_twist_nm[env_ids] = 0.0
         self.last_wing_bend_deg[env_ids] = 0.0
@@ -590,17 +593,63 @@ class VectorizedDragonflySim:
         self.servo_health[idx, wing_idx] = health
         self.servo_stuck_val[idx, wing_idx] = stuck_deg * DEG2RAD
 
-    def _update_wind_dryden(self) -> torch.Tensor:
+    def _update_wind_dryden(self, noise_override: Optional[torch.Tensor] = None) -> torch.Tensor:
         """Update 1st-order Dryden atmospheric turbulence filter and return total world wind."""
+        if noise_override is None and self.device.type == "cpu" and float(self.turb_sigma.max().item()) <= 0.0:
+            v_speed = torch.clamp(torch.linalg.norm(self.vel, dim=-1, keepdim=True), min=2.0)
+            alpha = torch.exp((-self.dt * 0.25) * v_speed)
+            self.wind_turb = alpha * self.wind_turb
+            return self.wind_base + self.wind_turb + self.wind_gust
         v_speed = torch.clamp(torch.linalg.norm(self.vel, dim=-1, keepdim=True), min=2.0)
         alpha = torch.exp((-self.dt * 0.25) * v_speed)
-        noise = torch.randn_like(self.wind_turb)
+        if noise_override is not None:
+            noise = noise_override
+        else:
+            self._noise_buf.normal_()
+            noise = self._noise_buf
         sigma = self.turb_sigma.unsqueeze(-1)
         self.wind_turb = (
             alpha * self.wind_turb
             + torch.sqrt(torch.clamp(1.0 - alpha * alpha, min=0.0)) * sigma * self._axis_scale * noise
         )
         return self.wind_base + self.wind_turb + self.wind_gust
+
+    def sanitize_nan_state(self) -> None:
+        """Atomically purge any NaN/Inf across all dynamic states, filters, rings, strips & battery."""
+        def _clean(t: torch.Tensor, val: float = 0.0) -> None:
+            if not torch.isfinite(t).all():
+                t.copy_(torch.where(torch.isfinite(t), t, torch.full_like(t, val)))
+
+        _clean(self.pos, 0.0)
+        self.pos[:, 1] = torch.clamp(self.pos[:, 1], min=0.10, max=50.0)
+        _clean(self.vel, 0.0)
+        bad_q = (~torch.isfinite(self.quat).all(dim=-1)) | (self.quat.norm(dim=-1) < 1e-4)
+        if bad_q.any():
+            self.quat[bad_q] = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=self.quat.dtype, device=self.device)
+        self.quat.copy_(quat_normalize(self.quat))
+        _clean(self.omega, 0.0)
+        for t in (
+            self.psi_f, self.psi_h, self.sim_time, self.f_act, self.theta_act, self.abd_act,
+            self.u_fwd_filt, self.cmd_delay_buf, self.wake_ring, self._w_wake_buf,
+            self.wind_base, self.wind_turb, self.wind_gust, self.turb_sigma,
+            self.imu_omega_filt, self._imu_w_x1, self._imu_w_x2, self._imu_w_y1, self._imu_w_y2,
+            self.last_body_accel, self.last_force_body, self.last_torque_body, self.last_wind_world,
+            self.last_lift_total, self.last_lift_fore, self.last_lift_hind, self.last_thrust,
+            self.last_power, self.last_max_aoa_deg, self.last_stall_ratio, self.last_wake_dw,
+            self.last_recoil_y, self.last_ground_effect_pct, self.last_thermal_updraft,
+            self.last_impact_vy, self.last_root_bending_nm, self.last_root_twist_nm,
+            self.last_wing_bend_deg, self.last_root_load_pct,
+            self.last_strip_forces, self.last_strip_aoa_deg,
+            self.batt_mah_used, self.batt_current_a, self.endurance_min,
+        ):
+            _clean(t, 0.0)
+        for t in (self.imu_accel_filt, self._imu_a_x1, self._imu_a_x2, self._imu_a_y1, self._imu_a_y2):
+            _clean(t, 0.0)
+        _clean(self.batt_soc, 1.0)
+        self.batt_soc.clamp_(0.0, 1.0)
+        _clean(self.batt_voltage_v, 7.4)
+        _clean(self.elec_power_w, 1.4)
+        _clean(self.motor_temp_c, 26.0)
 
     def _get_compiled_fast_kernel(
         self,
@@ -946,9 +995,9 @@ class VectorizedDragonflySim:
                 fx_i = -t_wing_mass * ax_cg
                 fy_i = -t_wing_mass * ay_cg
                 fz_i = -t_wing_mass * az_cg
-                fx_rec = torch.clamp(fx_i.sum(dim=-1), -1.8, 1.8)
-                fy_rec = torch.clamp(fy_i.sum(dim=-1), -2.5, 2.5)
-                fz_rec = torch.clamp(fz_i.sum(dim=-1), -1.8, 1.8)
+                fx_rec = torch.clamp(fx_i.sum(dim=-1), -4.0, 4.0)
+                fy_rec = torch.clamp(fy_i.sum(dim=-1), -6.0, 6.0)
+                fz_rec = torch.clamp(fz_i.sum(dim=-1), -4.0, 4.0)
                 F_recoil_b = torch.stack([fx_rec, fy_rec, fz_rec], dim=-1)
 
                 rcg_sb = t_wing_rcg * sb_w
@@ -1052,8 +1101,10 @@ class VectorizedDragonflySim:
             stalled = (aoa_abs_deg > stall_aoa_thresh) & (u_fwd_inst.view(b, 1, 1) > 2.4)
 
             last_lift_total = F_total_w[:, 1]
-            last_lift_fore = dF_y[:, 0:2, :].sum(dim=(1, 2))
-            last_lift_hind = dF_y[:, 2:4, :].sum(dim=(1, 2))
+            F_fore_b = torch.stack([dF_x[:, 0:2, :].sum(dim=(1, 2)), dF_y[:, 0:2, :].sum(dim=(1, 2)), dF_z[:, 0:2, :].sum(dim=(1, 2))], dim=-1)
+            F_hind_b = torch.stack([dF_x[:, 2:4, :].sum(dim=(1, 2)), dF_y[:, 2:4, :].sum(dim=(1, 2)), dF_z[:, 2:4, :].sum(dim=(1, 2))], dim=-1)
+            last_lift_fore = (R[:, 1, :] * F_fore_b).sum(dim=-1)
+            last_lift_hind = (R[:, 1, :] * F_hind_b).sum(dim=-1)
             last_thrust = F_wings_b[:, 2] + F_body_drag[:, 2]
             last_power = dP_strip.sum(dim=(1, 2))
             last_stall_ratio = stalled.float().mean(dim=(1, 2))
@@ -1182,6 +1233,7 @@ class VectorizedDragonflySim:
         free_flight: bool = True,
         compute_telemetry: bool = True,
         update_battery: bool = True,
+        noise_override: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         """Advance physics by one substep dt.
 
@@ -1201,6 +1253,7 @@ class VectorizedDragonflySim:
             and (not compute_telemetry)
             and (not update_battery)
             and (not self.enable_thermal)
+            and (noise_override is None)
         ):
             try:
                 return self._step_compiled_fast(cmd)
@@ -1274,7 +1327,7 @@ class VectorizedDragonflySim:
         )
 
         # 4) Spatial 3D Wind (Dryden Turbulence + Boundary-Layer Shear + Optional Thermal Column)
-        wind_w = self._update_wind_dryden()
+        wind_w = self._update_wind_dryden(noise_override=noise_override)
         if self.enable_boundary_shear:
             h_ref = torch.clamp(self.pos[:, 1], 0.25, 12.0)
             shear_fac = (h_ref * 0.5).pow(0.15).unsqueeze(-1)
@@ -1507,9 +1560,9 @@ class VectorizedDragonflySim:
             fy_i = -mw * ay_cg
             fz_i = -mw * az_cg
 
-            fx_rec = torch.clamp(fx_i.sum(dim=-1), -1.8, 1.8)
-            fy_rec = torch.clamp(fy_i.sum(dim=-1), -2.5, 2.5)
-            fz_rec = torch.clamp(fz_i.sum(dim=-1), -1.8, 1.8)
+            fx_rec = torch.clamp(fx_i.sum(dim=-1), -4.0, 4.0)
+            fy_rec = torch.clamp(fy_i.sum(dim=-1), -6.0, 6.0)
+            fz_rec = torch.clamp(fz_i.sum(dim=-1), -4.0, 4.0)
             F_recoil_b = torch.stack([fx_rec, fy_rec, fz_rec], dim=-1)
 
             rcg_sb = rcg * sb_w
@@ -1611,6 +1664,14 @@ class VectorizedDragonflySim:
             self.vel = self.vel + accel_w * dt
             self.pos = self.pos + self.vel * dt
 
+            # Record true pre-clamp vertical touchdown velocity for hard-impact crash detection
+            self.last_impact_vy = torch.where(self.pos[:, 1] > 0.18, self._zero_b, self.last_impact_vy)
+            self.last_impact_vy = torch.where(
+                (self.pos[:, 1] <= 0.125) & (self.vel[:, 1] < self.last_impact_vy),
+                self.vel[:, 1],
+                self.last_impact_vy,
+            )
+
             # Branchless hard floor safety clamp below full landing gear compression (y = 0.10 m)
             below_floor = self.pos[:, 1] < 0.10
             self.pos[:, 1] = torch.clamp(self.pos[:, 1], min=0.10)
@@ -1668,8 +1729,10 @@ class VectorizedDragonflySim:
         stall_aoa_thresh = (18.0 + 24.0 * hover_act).view(b, 1, 1)
         stalled = (aoa_abs_deg > stall_aoa_thresh) & (u_fwd_inst.view(b, 1, 1) > 2.4)
         self.last_lift_total = F_total_w[:, 1]
-        self.last_lift_fore = dF_y[:, 0:2, :].sum(dim=(1, 2))
-        self.last_lift_hind = dF_y[:, 2:4, :].sum(dim=(1, 2))
+        F_fore_b = torch.stack([dF_x[:, 0:2, :].sum(dim=(1, 2)), dF_y[:, 0:2, :].sum(dim=(1, 2)), dF_z[:, 0:2, :].sum(dim=(1, 2))], dim=-1)
+        F_hind_b = torch.stack([dF_x[:, 2:4, :].sum(dim=(1, 2)), dF_y[:, 2:4, :].sum(dim=(1, 2)), dF_z[:, 2:4, :].sum(dim=(1, 2))], dim=-1)
+        self.last_lift_fore = (R[:, 1, :] * F_fore_b).sum(dim=-1)
+        self.last_lift_hind = (R[:, 1, :] * F_hind_b).sum(dim=-1)
         self.last_thrust = F_wings_b[:, 2] + F_body_drag[:, 2]
         self.last_power = dP_strip.sum(dim=(1, 2))
         self.last_stall_ratio = stalled.float().mean(dim=(1, 2))

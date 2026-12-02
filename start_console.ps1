@@ -17,9 +17,48 @@ $distIndex = ".\frontend\dist\index.html"
 $needsBuild = $ForceBuild -or (-not (Test-Path $distIndex))
 if (-not $needsBuild) {
     $distTime = (Get-Item $distIndex).LastWriteTimeUtc
-    $newerSrc = Get-ChildItem -Path ".\frontend\src" -Recurse -File | Where-Object { $_.LastWriteTimeUtc -gt $distTime } | Select-Object -First 1
+    $watchFiles = @()
+    if (Test-Path ".\frontend\src") {
+        $watchFiles += Get-ChildItem -Path ".\frontend\src" -Recurse -File
+    }
+    foreach ($cfgFile in @(".\frontend\index.html", ".\frontend\package.json", ".\frontend\vite.config.ts", ".\frontend\tsconfig.json")) {
+        if (Test-Path $cfgFile) {
+            $watchFiles += Get-Item $cfgFile
+        }
+    }
+    $newerSrc = $watchFiles | Where-Object { $_.LastWriteTimeUtc -gt $distTime } | Select-Object -First 1
     if ($null -ne $newerSrc) {
         $needsBuild = $true
+    }
+}
+
+# Check whether native Rust extension (odonata_fast) is missing or older than backend/rust_core sources
+$rustCoreDir = ".\backend\rust_core"
+if (Test-Path "$rustCoreDir\Cargo.toml") {
+    $rustSources = @()
+    if (Test-Path "$rustCoreDir\src") {
+        $rustSources += Get-ChildItem -Path "$rustCoreDir\src" -Recurse -File
+    }
+    $rustSources += Get-Item "$rustCoreDir\Cargo.toml"
+    $latestRust = ($rustSources | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).LastWriteTimeUtc
+    $extPath = & $PY -c "import odonata_fast; print(odonata_fast.__file__)" 2>$null
+    $rustNeedsBuild = $ForceBuild -or (-not $extPath) -or (-not (Test-Path $extPath)) -or ((Get-Item $extPath).LastWriteTimeUtc -lt $latestRust)
+    if ($rustNeedsBuild) {
+        $maturinExe = ".\.venv\Scripts\maturin.exe"
+        if (Test-Path $maturinExe) {
+            Write-Host "Rebuilding native Rust kernel (odonata_fast)..." -ForegroundColor Yellow
+            Push-Location $rustCoreDir
+            try {
+                & (Resolve-Path "..\..\.venv\Scripts\maturin.exe") develop --release
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Warning "Rust rebuild failed (exit $LASTEXITCODE); falling back to existing extension or PyTorch."
+                }
+            } finally {
+                Pop-Location
+            }
+        } else {
+            Write-Warning "Rust sources are newer than installed odonata_fast, but maturin is not installed in .venv."
+        }
     }
 }
 

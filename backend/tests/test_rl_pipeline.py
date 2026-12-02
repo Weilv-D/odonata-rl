@@ -20,11 +20,20 @@ def test_asymmetric_ppo_update_and_checkpoint_roundtrip(tmp_path: Path) -> None:
         device="cpu",
     )
     trainer = ResidualPPOTrainer(cfg, ppo_cfg)
+    params_before = [p.detach().clone() for p in trainer.policy.parameters()]
     res = trainer.train(save_dir=tmp_path, verbose=False)
     assert len(res["history"]) == 2
     assert (tmp_path / "best_policy.pt").exists()
     assert (tmp_path / "final_policy.pt").exists()
     assert res["actor_params"] < 50_000
+
+    # T-H03: Verify all metrics are finite AND gradient updates genuinely moved policy weights
+    for rec in res["history"]:
+        for key in ("pg_loss", "vf_loss", "est_loss", "mean_step_reward", "kl"):
+            assert key in rec, f"Missing expected metric {key}"
+            assert torch.isfinite(torch.tensor(float(rec[key]))), f"Non-finite {key}: {rec[key]}"
+    total_delta = sum(float((p.detach() - p0).abs().sum().item()) for p, p0 in zip(trainer.policy.parameters(), params_before))
+    assert total_delta > 1e-4, "PPO update did not modify policy parameters!"
 
     loaded = load_policy_checkpoint(tmp_path / "best_policy.pt", device="cpu")
     x = torch.randn(4, trainer.env.actor_obs_dim)
@@ -48,8 +57,22 @@ def test_ablation_modes_construct_cleanly() -> None:
             device="cpu",
         )
         trainer = ResidualPPOTrainer(cfg, ppo_cfg)
+        # T-H03: Verify real architectural semantics of symmetric_critic & no_history_actor
+        if sym:
+            assert trainer.policy.critic_obs_dim == trainer.env.actor_obs_dim
+        else:
+            assert trainer.policy.critic_obs_dim > trainer.env.actor_obs_dim
+        if no_h:
+            assert trainer.policy.no_history_actor is True
+            # Perturbing past frames [0..H-2] must produce IDENTICAL actor output when no_history_actor=True!
+            obs_a = torch.randn(2, trainer.env.actor_obs_dim)
+            obs_b = obs_a.clone()
+            obs_b[:, :-trainer.policy.frame_dim] += 5.0
+            assert torch.allclose(trainer.policy.act_deterministic(obs_a), trainer.policy.act_deterministic(obs_b), atol=1e-7)
         res = trainer.train(save_dir=None, verbose=False)
         assert len(res["history"]) == 1
+        assert torch.isfinite(torch.tensor(float(res["history"][0]["vf_loss"])))
+        assert torch.isfinite(torch.tensor(float(res["history"][0]["pg_loss"])))
 
 
 def test_orthogonal_ablation_switches_and_param_alignment(tmp_path: Path) -> None:

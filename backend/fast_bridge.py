@@ -171,6 +171,7 @@ class FastSimBridge:
         self._last_ground_effect_pct = s.last_ground_effect_pct.numpy()
         self._last_thermal_updraft = s.last_thermal_updraft.numpy()
         self._last_on_ground = s.last_on_ground.numpy()
+        self._last_impact_vy = s.last_impact_vy.numpy()
         self._last_root_bending_nm = s.last_root_bending_nm.numpy()
         self._last_root_twist_nm = s.last_root_twist_nm.numpy()
         self._last_wing_bend_deg = s.last_wing_bend_deg.numpy()
@@ -207,13 +208,20 @@ class FastSimBridge:
             s.wind_turb.data_ptr(),
             s.batt_soc.data_ptr(),
             s.batt_mah_used.data_ptr(),
+            s.batt_voltage_v.data_ptr(),
             s.motor_temp_c.data_ptr(),
+            s.last_body_accel.data_ptr(),
+            s.last_force_body.data_ptr(),
+            s.last_lift_total.data_ptr(),
+            s.last_strip_forces.data_ptr(),
+            s.last_on_ground.data_ptr(),
+            s.last_impact_vy.data_ptr(),
             s.last_wing_stalled.data_ptr(),
         )
 
     def _capture_py_snap(self) -> tuple:
         p, v, q, w = self._pos, self._vel, self._quat, self._omega
-        ta, aa, wt = self._theta_act, self._abd_act, self._wind_turb
+        ta, aa, wt, ba = self._theta_act, self._abd_act, self._wind_turb, self._last_body_accel
         return (
             float(p[0, 0]), float(p[0, 1]), float(p[0, 2]),
             float(v[0, 0]), float(v[0, 1]), float(v[0, 2]),
@@ -226,15 +234,19 @@ class FastSimBridge:
             float(self._u_fwd_filt[0]),
             float(wt[0, 0]), float(wt[0, 1]), float(wt[0, 2]),
             float(self._batt_soc[0]), float(self._batt_mah_used[0]),
-            float(self._batt_voltage_v[0]), float(self._motor_temp_c[0]),
+            float(self._batt_voltage_v[0]), float(self._batt_current_a[0]),
+            float(self._elec_power_w[0]), float(self._motor_temp_c[0]),
+            float(self._endurance_min[0]),
+            float(ba[0, 0]), float(ba[0, 1]), float(ba[0, 2]),
+            bool(self._last_on_ground[0]), float(self._last_impact_vy[0]),
         )
 
     def patch_dynamic_state_from_py(self) -> None:
-        """Surgical mid-flight push of public pose/actuator/battery fields WITHOUT resetting delay/wake/IMU buffers."""
+        """Surgical mid-flight push of public pose/actuator/battery/accel fields WITHOUT resetting delay/wake/IMU buffers."""
         if self._capture_tensor_ptrs() != self._tensor_ptrs:
             self._bind_views()
         p, v, q, w = self._pos, self._vel, self._quat, self._omega
-        ta, aa, wt = self._theta_act, self._abd_act, self._wind_turb
+        ta, aa, wt, ba = self._theta_act, self._abd_act, self._wind_turb, self._last_body_accel
         batt_state = [
             float(self._batt_soc[0]),
             float(self._batt_mah_used[0]),
@@ -258,8 +270,17 @@ class FastSimBridge:
             float(self._u_fwd_filt[0]),
             [float(wt[0, 0]), float(wt[0, 1]), float(wt[0, 2])],
             batt_state,
+            [float(ba[0, 0]), float(ba[0, 1]), float(ba[0, 2])],
+            bool(self._last_on_ground[0]),
+            float(self._last_impact_vy[0]),
         )
         self._last_py_snap = self._capture_py_snap()
+
+    def sanitize_nan_state(self) -> None:
+        """Atomically purge any NaN/Inf in BOTH Rust and Python mirrors (including strips, IMU & rings)."""
+        self.rsim.sanitize_nan_state()
+        self.sim.sanitize_nan_state()
+        self.sync_to_py(include_strips=True)
 
     def set_tethered_state(
         self,
@@ -472,6 +493,7 @@ class FastSimBridge:
         self._elec_power_w[0] = out[73]
         self._motor_temp_c[0] = out[74]
         self._endurance_min[0] = out[75]
+        self._last_impact_vy[0] = out[76]
         self._last_py_snap = self._capture_py_snap()
 
         if include_strips:
@@ -629,12 +651,15 @@ class FastControllerBridge:
         glide: bool = False,
         disarmed: bool = False,
         vel: Optional[torch.Tensor] = None,
+        update_latch: bool = True,
+        flap_freq: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         q = quat.numpy(); w = omega.numpy()
         v_arg = None
         if vel is not None:
             vn = vel.numpy()
             v_arg = [float(vn[0, 0]), float(vn[0, 1]), float(vn[0, 2])]
+        ff = None if flap_freq is None else float(flap_freq.reshape(-1).numpy()[0])
         cmd, trim = self.rctrl.compute_stabilize_rc_action(
             [float(q[0, 0]), float(q[0, 1]), float(q[0, 2]), float(q[0, 3])],
             [float(w[0, 0]), float(w[0, 1]), float(w[0, 2])],
@@ -646,6 +671,8 @@ class FastControllerBridge:
             bool(glide),
             bool(disarmed),
             v_arg,
+            bool(update_latch),
+            ff,
         )
         self._cmd_np[0, :] = cmd
         if self.ctrl.last_trim is not None and self.ctrl.last_trim.shape[0] >= 1:

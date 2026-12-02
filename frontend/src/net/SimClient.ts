@@ -1,4 +1,5 @@
 import type {
+  BackendConfig,
   ControlMode,
   ExperimentsSummary,
   FlightAction,
@@ -31,12 +32,14 @@ export class SimClient {
   // Request deduplication guards
   private policiesInFlight = false;
   private expInFlight = false;
+  private configInFlight = false;
 
   // Cached cold SessionState for hot/cold WS delta frames (shared immutable ref across unchanged frames)
   private lastSession: SessionState | null = null;
 
   public onDisconnect?: () => void;
   public onReconnect?: () => void;
+  public onRawLiveFrame?: (frame: SimFrame, wallMs: number) => void;
 
   constructor(store: ConsoleStore) {
     this.store = store;
@@ -97,6 +100,7 @@ export class SimClient {
       );
       if (this.store.policies.length === 0) void this.fetchPolicies();
       if (!this.store.expSummary) void this.fetchExperimentsSummary();
+      if (!this.store.configBounds) void this.fetchConfig();
 
       // Silent-stream staleness watchdog: detect half-open TCP drops within 4.5s
       this.watchdogTimer = window.setInterval(() => {
@@ -119,6 +123,7 @@ export class SimClient {
         this.watchdogTimer = null;
       }
       this.ws = null;
+      this.lastSession = null;
       this.onDisconnect?.();
       this.store.setLinkStatus('reconnecting', 0);
       const wait = this.retryDelayMs;
@@ -132,13 +137,21 @@ export class SimClient {
 
     ws.onmessage = (ev) => {
       if (this.ws !== ws) return;
-      let raw: Partial<SimFrame>;
+      let frame: SimFrame | null = null;
       try {
-        raw = JSON.parse(ev.data) as Partial<SimFrame>;
+        const parsed: unknown = JSON.parse(ev.data);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return;
+        }
+        const rec = parsed as Record<string, unknown>;
+        if (rec.type === 'error') {
+          this.store.addLog('warn', 'SYS', `后端 WS 拒绝异常指令: ${String(rec.message ?? 'unknown')}`);
+          return;
+        }
+        frame = this.rehydrateDeltaFrame(parsed as Partial<SimFrame>);
       } catch {
         return;
       }
-      const frame = this.rehydrateDeltaFrame(raw);
       if (!frame) return;
       const now = performance.now();
       this.lastMsgAt = now;
@@ -149,24 +162,30 @@ export class SimClient {
         this.lastHzStamp = now;
         this.store.setLinkStatus('online', hz);
       }
+      this.onRawLiveFrame?.(frame, now);
       this.store.ingestLiveFrame(frame);
     };
   }
 
-  /** Rehydrate delta WS frame by attaching the last authoritative SessionState snapshot when omitted. */
-  public rehydrateDeltaFrame(raw: Partial<SimFrame>): SimFrame | null {
-    if (raw.session) {
-      this.lastSession = raw.session;
-    } else if (this.lastSession) {
-      raw.session = this.lastSession;
-    } else {
+  /** Rehydrate delta WS frame by attaching the last authoritative SessionState snapshot without mutating input. */
+  public rehydrateDeltaFrame(raw: unknown): SimFrame | null {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       return null;
     }
-    return raw as SimFrame;
+    const obj = raw as Partial<SimFrame>;
+    if (obj.session) {
+      this.lastSession = obj.session;
+      return obj as SimFrame;
+    }
+    if (this.lastSession) {
+      return { ...obj, session: this.lastSession } as SimFrame;
+    }
+    return null;
   }
 
   public dispose(): void {
     this.disposed = true;
+    this.lastSession = null;
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -299,7 +318,7 @@ export class SimClient {
 
   public refreshPolicies(): void {
     this.send({ type: 'refresh_policies' });
-    void this.fetchPolicies();
+    void this.fetchPolicies(true);
   }
 
   public resetAllDisturbances(): void {
@@ -374,11 +393,12 @@ export class SimClient {
     }
   }
 
-  public async fetchPolicies(): Promise<void> {
+  public async fetchPolicies(forceRefresh = false): Promise<void> {
     if (this.policiesInFlight) return;
     this.policiesInFlight = true;
     try {
-      const res = await this.fetchWithTimeout('/api/policies', 8000);
+      const url = forceRefresh ? '/api/policies?refresh=1' : '/api/policies';
+      const res = await this.fetchWithTimeout(url, 8000);
       if (!res.ok) {
         this.store.addLog('warn', 'SYS', `拉取策略列表失败 (HTTP ${res.status})`);
         return;
@@ -389,6 +409,23 @@ export class SimClient {
       this.store.addLog('warn', 'SYS', '策略列表拉取超时或网络异常');
     } finally {
       this.policiesInFlight = false;
+    }
+  }
+
+  public async fetchConfig(): Promise<void> {
+    if (this.configInFlight) return;
+    this.configInFlight = true;
+    try {
+      const res = await this.fetchWithTimeout('/api/config', 8000);
+      if (!res.ok) return;
+      const data = (await res.json()) as BackendConfig;
+      if (data?.bounds) {
+        this.store.setConfigBounds(data.bounds);
+      }
+    } catch {
+      // Non-fatal: sliders fall back to compiled HTML bounds
+    } finally {
+      this.configInFlight = false;
     }
   }
 

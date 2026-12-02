@@ -1,6 +1,7 @@
 """Tests for 8-Channel RC (SBUS/CRSF), Coupled Physics Mechanics, and 5-Mode WebSocket API."""
 from __future__ import annotations
 
+import math
 import pytest
 import torch
 from fastapi.testclient import TestClient
@@ -104,9 +105,13 @@ def test_websocket_rc_waypoint_windtunnel_and_singlestep() -> None:
         f1 = _recv_until(
             ws,
             lambda f: f.get("control_mode") == "rc"
+            and f["rc"].get("source") == "sbus"
             and f["physics"].get("thermal_on") is True
             and f["sensors"].get("noise_on") is True,
         )
+        assert f1["rc"]["source"] == "sbus"
+        assert abs(f1["rc"]["pwm"][0] - 1600) <= 3
+        assert abs(f1["rc"]["pwm"][1] - 1700) <= 3
         assert "sensors" in f1
 
         ws.send_json({"type": "set_waypoint", "pos": [2.5, 2.2, 3.0]})
@@ -205,15 +210,31 @@ def test_rc_safety_invariants_and_malformed_ws_resilience() -> None:
     assert abs(f_hold["target_pos"][0] - 4.5) < 0.6
     assert abs(f_hold["target_pos"][2] + 3.0) < 0.6
 
-    # Malformed WS messages must not kill the WebSocket telemetry stream
+    # T-C05 FIX: Malformed WS messages emit error receipt AND _receiver() stays genuinely alive for valid commands!
     client = TestClient(app)
     with client.websocket_connect("/ws/sim") as ws:
         ws.receive_json()
         ws.send_text("{bad json")
         ws.send_json({"type": "rc_input", "crsf_hex": "deadbeef"})
         ws.send_json({"type": "rc_input", "pwm": [1500, 1500]})
-        f_ok = ws.receive_json()
-        assert "telemetry" in f_ok
+        # Verify server emits structured error receipts (B-P2-06) without closing socket
+        saw_error = False
+        for _ in range(15):
+            msg = ws.receive_json()
+            if msg.get("type") == "error":
+                saw_error = True
+                break
+        assert saw_error
+
+        # Send a real valid command AFTER malformed messages and verify server applies it
+        ws.send_json({"type": "set_params", "alpha_rl": 0.37})
+        applied = False
+        for _ in range(40):
+            f_ok = ws.receive_json()
+            if "telemetry" in f_ok and abs(f_ok.get("session", {}).get("alpha_rl_setting", -1.0) - 0.37) < 1e-2:
+                applied = True
+                break
+        assert applied, "WS _receiver() failed to process valid command after malformed messages"
 
 
 def test_abdomen_yaw_damping_and_ground_accel() -> None:
@@ -234,15 +255,18 @@ def test_abdomen_yaw_damping_and_ground_accel() -> None:
 
 
 def test_rc_timescale_rth_alpha_and_boundary_shear_telemetry() -> None:
-    # 1) RC 2.0x time_scale must integrate yaw target by exact dt_eff (no double-counting)
-    sess = LiveDigitalTwinSession()
-    sess.handle_message({"type": "set_params", "control_mode": "rc", "time_scale": 2.0})
-    sess.handle_message({"type": "rc_input", "yaw": 1.0, "flight_mode": "pos_hold", "arm_state": "armed"})
-    yaw_before = sess.rc_hold_yaw
-    sess.step_and_pack()
-    dyaw = sess.rc_hold_yaw - yaw_before
-    dt_eff_expected = 2.0 / sess.stream_hz
-    assert abs(dyaw - 1.9 * dt_eff_expected) < 1e-4
+    # 1) RC 2.0x and non-integer 1.5x / 0.75x time_scale integrate yaw target by exact dt_eff (T-H05)
+    for ts_rc in (2.0, 1.5, 0.75):
+        sess = LiveDigitalTwinSession()
+        sess.handle_message({"type": "set_params", "control_mode": "rc", "time_scale": ts_rc})
+        sess.handle_message({"type": "rc_input", "yaw": 1.0, "flight_mode": "pos_hold", "arm_state": "armed"})
+        yaw_before = sess.rc_hold_yaw
+        n_frames = 20
+        for _ in range(n_frames):
+            sess.step_and_pack()
+        dyaw = math.atan2(math.sin(sess.rc_hold_yaw - yaw_before), math.cos(sess.rc_hold_yaw - yaw_before))
+        expected_dyaw = 1.9 * (n_frames * ts_rc / sess.stream_hz)
+        assert abs(dyaw - expected_dyaw) < 0.045, f"RC yaw drift at time_scale={ts_rc}: got {dyaw}, exp {expected_dyaw}"
 
     # 2) RTH + STABILIZE reports consistent alpha_rl when paused vs running
     sess_rth = LiveDigitalTwinSession()
@@ -432,13 +456,17 @@ def test_console_v3_abort_hold_waypoint_takeoff_and_disturbance_reset() -> None:
 
     sess = LiveDigitalTwinSession()
 
-    # 1) B-P1-08: Unchanged 30 Hz virtual rc_input ticks (same alpha_switch=1.0) MUST NOT clobber global alpha_rl slider!
+    # 1) Unchanged 30 Hz virtual ticks must NOT clobber slider, while active switch flip DOES take effect (T-H05)
     sess.handle_message({"type": "set_params", "primary_mode": "rc"})
     sess.handle_message({"type": "rc_input", "roll": 0.0, "pitch": 0.0, "throttle": 0.5, "yaw": 0.0, "alpha_switch": 1.0, "source": "virtual"})
     sess.handle_message({"type": "set_params", "alpha_rl": 0.35})
     sess.handle_message({"type": "rc_input", "roll": 0.1, "pitch": 0.0, "throttle": 0.5, "yaw": 0.0, "alpha_switch": 1.0, "source": "virtual"})
     f_rc = sess.step_and_pack()
     assert abs(f_rc["session"]["alpha_rl_setting"] - 0.35) < 1e-2
+    # Flipping CH6 to 0.5 MUST take effect immediately!
+    sess.handle_message({"type": "rc_input", "roll": 0.0, "pitch": 0.0, "throttle": 0.5, "yaw": 0.0, "alpha_switch": 0.5, "source": "virtual"})
+    f_rc2 = sess.step_and_pack()
+    assert abs(f_rc2["session"]["alpha_rl_setting"] - 0.5) < 1e-2
 
     # rc_input while in auto mode must NOT clobber alpha_rl either
     sess.handle_message({"type": "set_params", "primary_mode": "auto", "alpha_rl": 0.42})
@@ -488,33 +516,43 @@ def test_console_v3_abort_hold_waypoint_takeoff_and_disturbance_reset() -> None:
     assert f_empty["session"]["waypoints"] == []
     assert f_empty["session"]["waypoint_patrol"] is False
 
-    # 5) LANDING monotonic descent even inside thermal updraft
+    # 5) LANDING monotonic descent even when thermal updraft lifts craft upward (T-H05)
     sess.handle_message({"type": "reset", "task_id": 0})
     sess.handle_message({"type": "set_params", "physics": {"thermal": True}})
     sess.env.sim.pos[0] = torch.tensor([3.5, 2.2, 4.5])  # inside thermal column
     sess._patch_fast_sim()
     sess.handle_message({"type": "flight_action", "action": "land"})
     f_land0 = sess.step_and_pack()
-    tgt_y0 = f_land0["target_pos"][1]
-    for _ in range(30):
+    prev_tgt_y = f_land0["target_pos"][1]
+    for step_i in range(30):
+        if step_i == 10:
+            # Simulate strong updraft pushing craft 0.6 m higher: landing target ceiling must NEVER rise!
+            sess.env.sim.pos[0, 1] += 0.6
+            sess._patch_fast_sim()
         f_land1 = sess.step_and_pack()
-    assert f_land1["target_pos"][1] < tgt_y0 - 0.05
+        assert f_land1["target_pos"][1] <= prev_tgt_y + 1e-4
+        prev_tgt_y = f_land1["target_pos"][1]
+    assert f_land1["target_pos"][1] < f_land0["target_pos"][1] - 0.05
 
-    # 6) Failsafe touchdown transitions to IDLE at 0 Hz (no 8.25 Hz bounce!)
-    sess.handle_message({"type": "reset", "task_id": 0})
-    sess.handle_message({"type": "set_params", "primary_mode": "rc"})
-    sess.handle_message({"type": "trigger_failsafe", "active": True})
-    sess.env.sim.pos[0] = torch.tensor([0.0, 0.14, 0.0])
-    sess.env.sim.vel[0] = torch.tensor([0.0, -0.05, 0.0])
-    sess._patch_fast_sim()
-    for _ in range(25):
+    # 6) T-C02 & B-P1-02 FIX: Failsafe touchdown on BOTH boundary (_ctrl_sub_idx=0) AND mid-boundary (_ctrl_sub_idx=5)
+    #    MUST assert cmd_total[0] == 0.0 on the EXACT touchdown frame (prevents 10 ms 8.25 Hz bounce!)
+    for start_sub_idx in (0, 5):
+        sess.handle_message({"type": "reset", "task_id": 0})
+        sess.handle_message({"type": "set_params", "primary_mode": "rc"})
+        sess.handle_message({"type": "trigger_failsafe", "active": True})
+        # Prime non-zero flapping command before touchdown
+        sess.step_and_pack()
+        assert float(sess.last_cmd[0, 0].item()) > 1.0
+        sess.env.sim.pos[0] = torch.tensor([0.0, 0.14, 0.0])
+        sess.env.sim.vel[0] = torch.tensor([0.0, -0.05, 0.0])
+        sess._patch_fast_sim()
+        sess._ctrl_sub_idx = start_sub_idx
         f_fs = sess.step_and_pack()
-        if f_fs["flight_phase"] == "IDLE":
-            break
-    assert f_fs["flight_phase"] == "IDLE"
-    f_fs_after = sess.step_and_pack()
-    assert f_fs_after["flight_phase"] == "IDLE"
-    assert f_fs_after["cmd_total"][0] == 0.0
+        assert f_fs["flight_phase"] == "IDLE", f"start_sub_idx={start_sub_idx} did not reach IDLE"
+        assert f_fs["cmd_total"][0] == 0.0, f"Non-zero actuation on exact touchdown frame (start_sub_idx={start_sub_idx}): {f_fs['cmd_total'][0]}"
+        f_fs_after = sess.step_and_pack()
+        assert f_fs_after["flight_phase"] == "IDLE"
+        assert f_fs_after["cmd_total"][0] == 0.0
 
     # 7) reset_all_disturbances atomically restores nominal wind, faults, and plant scaling
     sess.handle_message({"type": "set_params", "wind_base": [2.2, 0.0, -1.2], "mass_scale": 1.25, "aero_scale": 0.85})

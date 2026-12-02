@@ -52,10 +52,21 @@ export class ScopesRenderer {
 
   private lastFrame: SimFrame | null = null;
   private lastPushedSimT = Number.NaN;
+  private pendingDraw = false;
+  private lastAuxSig = '';
   private lastUvlm: UVLMSweepPoint[] | null = null;
   private lastReplaySlice: SimFrame[] | null = null;
   private lastVis: ScopeVisibility = { force: true, residual: false, rc: false, uvlm: false };
   private resizeObserver: ResizeObserver | null = null;
+  private dprMediaQuery: MediaQueryList | null = null;
+  private disposed = false;
+  private readonly onDprChange = () => {
+    this.rebindDprWatcher();
+    if (this.resize() && this.lastFrame) {
+      this.lastUvlmDPhi = -999;
+      this.redrawCurrent(this.lastFrame, this.lastUvlm, this.lastReplaySlice, this.lastVis);
+    }
+  };
 
   constructor(
     forceCanvas: HTMLCanvasElement,
@@ -82,6 +93,21 @@ export class ScopesRenderer {
     this.repRecoil = new Float32Array(this.maxLen);
 
     this.resize();
+    this.rebindDprWatcher();
+
+    // Invalidate cached offscreen backdrops once WebFonts finish loading
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        if (this.disposed) return;
+        this.forceBgKey = '';
+        this.resBgKey = '';
+        this.rcBgKey = '';
+        this.lastUvlmDPhi = -999;
+        if (this.lastFrame) {
+          this.redrawCurrent(this.lastFrame, this.lastUvlm, this.lastReplaySlice, this.lastVis);
+        }
+      });
+    }
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
@@ -96,9 +122,30 @@ export class ScopesRenderer {
     }
   }
 
+  private rebindDprWatcher(): void {
+    if (this.dprMediaQuery) {
+      this.dprMediaQuery.removeEventListener('change', this.onDprChange);
+      this.dprMediaQuery = null;
+    }
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      const dpr = window.devicePixelRatio || 1;
+      const mq = window.matchMedia(`(resolution: ${dpr}dppx)`);
+      mq.addEventListener('change', this.onDprChange);
+      this.dprMediaQuery = mq;
+    }
+  }
+
   public dispose(): void {
+    this.disposed = true;
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
+    if (this.dprMediaQuery) {
+      this.dprMediaQuery.removeEventListener('change', this.onDprChange);
+      this.dprMediaQuery = null;
+    }
+    this.forceBgCv = null;
+    this.resBgCv = null;
+    this.rcBgCv = null;
   }
 
   /** Batched DOM read-then-write resize (zero interleaved layout reflows). Returns true if any backing store changed. */
@@ -139,6 +186,7 @@ export class ScopesRenderer {
       this.histRecoil[this.ringHead] = frame.physics?.recoil_y_N ?? 0;
       this.ringHead = (this.ringHead + 1) % this.maxLen;
       if (this.ringCount < this.maxLen) this.ringCount += 1;
+      this.pendingDraw = true;
       return true;
     }
     return false;
@@ -269,7 +317,16 @@ export class ScopesRenderer {
     this.ringHead = 0;
     this.ringCount = 0;
     this.lastPushedSimT = Number.NaN;
+    this.pendingDraw = true;
+    this.lastAuxSig = '';
     this.lastUvlmDPhi = -999;
+  }
+
+  private computeAuxSig(frame: SimFrame, uvlmCruise: UVLMSweepPoint[] | null): string {
+    const pwm = frame.rc?.pwm ?? DEFAULT_RC_PWM;
+    const res = frame.res_action;
+    const dphiR = Math.round(frame.dphi_actual_deg * 2);
+    return `${frame.alpha_rl.toFixed(2)}|${frame.rc?.failsafe ? 1 : 0}|${pwm[0]},${pwm[1]},${pwm[2]},${pwm[3]},${pwm[4]},${pwm[5]},${pwm[6]},${pwm[7]}|${res[0]?.toFixed(2)},${res[1]?.toFixed(2)},${res[2]?.toFixed(2)},${res[6]?.toFixed(2)}|${dphiR}|${uvlmCruise?.length ?? 0}`;
   }
 
   public pushAndDraw(
@@ -291,9 +348,19 @@ export class ScopesRenderer {
 
     // Push live force sample ONLY when simulation time actually advances (never wash out waveform while paused!)
     const simAdvanced = replaySlice === null ? this.pushSampleOnly(frame) : true;
+    const auxSig = this.computeAuxSig(frame, uvlmCruise);
+    const auxChanged = auxSig !== this.lastAuxSig;
 
-    // If paused with identical sim timestamp and unchanged visibility/replay, skip redundant canvas redraw
-    if (!simAdvanced && !visChanged && replaySlice === null && prevFrame !== null && !frame.running) {
+    // F-P1-01: Flush any pending undrawn sample (from staggered 30 Hz pushSampleOnly) AND paused parameter/RC edits!
+    if (
+      !simAdvanced
+      && !this.pendingDraw
+      && !visChanged
+      && !auxChanged
+      && replaySlice === null
+      && prevFrame !== null
+      && !frame.running
+    ) {
       return;
     }
 
@@ -303,9 +370,13 @@ export class ScopesRenderer {
       || (vis.rc && this.rcCanvas.width === 0)
       || (vis.uvlm && this.uvlmCanvas.width === 0)
     ) {
-      this.resize();
+      if (this.resize()) {
+        // F-P2-02: Reset UVLM cache whenever zero-size resize restores backing store
+        this.lastUvlmDPhi = -999;
+      }
     }
 
+    this.lastAuxSig = auxSig;
     this.drawVisible(frame, uvlmCruise, replaySlice, vis);
   }
 
@@ -319,6 +390,7 @@ export class ScopesRenderer {
     this.lastUvlm = uvlmCruise;
     this.lastReplaySlice = replaySlice;
     this.lastVis = vis;
+    this.lastAuxSig = this.computeAuxSig(frame, uvlmCruise);
     this.lastUvlmDPhi = -999;
     this.drawVisible(frame, uvlmCruise, replaySlice, vis);
   }
@@ -329,6 +401,7 @@ export class ScopesRenderer {
     replaySlice: SimFrame[] | null,
     vis: ScopeVisibility,
   ): void {
+    this.pendingDraw = false;
     if (vis.force) {
       if (replaySlice !== null) {
         const n = Math.min(this.maxLen, replaySlice.length);

@@ -18,21 +18,27 @@ function createSoftParticleTexture(): THREE.CanvasTexture {
 }
 
 function createRibbonMaterial(opacity = 0.72, additive = false): THREE.ShaderMaterial {
+  const useFog = !additive;
   return new THREE.ShaderMaterial({
-    uniforms: {
-      uOpacity: { value: opacity },
-    },
+    uniforms: THREE.UniformsUtils.merge([
+      useFog ? THREE.UniformsLib.fog : {},
+      { uOpacity: { value: opacity } },
+    ]),
+    fog: useFog,
     vertexShader: `
       attribute vec3 aColor;
       attribute float aAlpha;
       varying vec3 vColor;
       varying float vAlpha;
       varying vec2 vUv;
+      ${useFog ? '#include <fog_pars_vertex>' : ''}
       void main() {
         vColor = aColor;
         vAlpha = aAlpha;
         vUv = uv;
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+        gl_Position = projectionMatrix * mvPosition;
+        ${useFog ? '#include <fog_vertex>' : ''}
       }
     `,
     fragmentShader: `
@@ -40,13 +46,18 @@ function createRibbonMaterial(opacity = 0.72, additive = false): THREE.ShaderMat
       varying vec3 vColor;
       varying float vAlpha;
       varying vec2 vUv;
+      ${useFog ? '#include <fog_pars_fragment>' : ''}
       void main() {
         // Soft Gaussian-like feather across ribbon width
         float edge = sin(clamp(vUv.y, 0.0, 1.0) * 3.14159265);
         float core = pow(edge, 1.35);
         float alpha = core * vAlpha * uOpacity;
         if (alpha < 0.008) discard;
-        gl_FragColor = vec4(vColor, alpha);
+        vec3 linCol = pow(max(vColor, vec3(0.0)), vec3(2.2));
+        gl_FragColor = vec4(linCol, alpha);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+        ${useFog ? '#include <fog_fragment>' : ''}
       }
     `,
     transparent: true,
@@ -82,7 +93,10 @@ function createWindRibbonMaterial(opacity = 0.54): THREE.ShaderMaterial {
         float core = pow(edge, 1.35);
         float alpha = core * vAlpha * uOpacity;
         if (alpha < 0.008) discard;
-        gl_FragColor = vec4(uColor, alpha);
+        vec3 linCol = pow(max(uColor, vec3(0.0)), vec3(2.2));
+        gl_FragColor = vec4(linCol, alpha);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
       }
     `,
     transparent: true,
@@ -264,7 +278,9 @@ export class AirflowVisuals {
           float wave = 0.65 + 0.35 * sin(vUv.y * 22.0 - uTime * 3.8 + vUv.x * 12.566);
           float alpha = fresnel * vFade * wave * 0.24;
           vec3 col = mix(vec3(0.95, 0.56, 0.14), vec3(1.0, 0.80, 0.42), vUv.y);
-          gl_FragColor = vec4(col, alpha);
+          gl_FragColor = vec4(pow(col, vec3(2.2)), alpha);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
         }
       `,
       transparent: true,
@@ -285,7 +301,10 @@ export class AirflowVisuals {
           float r = length(vUv - 0.5) * 2.0;
           float glow = exp(-r * r * 2.6) * 0.22 + smoothstep(0.98, 0.88, r) * smoothstep(0.76, 0.88, r) * 0.26;
           if (r > 1.0) discard;
-          gl_FragColor = vec4(0.96, 0.62, 0.20, glow);
+          vec3 col = pow(vec3(0.96, 0.62, 0.20), vec3(2.2));
+          gl_FragColor = vec4(col, glow);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
         }
       `,
       transparent: true,
@@ -362,7 +381,14 @@ export class AirflowVisuals {
     this.groundTrackGeo.setDrawRange(0, 0);
     this.groundTrackLine = new THREE.Line(
       this.groundTrackGeo,
-      new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.24, depthWrite: false }),
+      new THREE.LineDashedMaterial({
+        color: 0x38bdf8,
+        dashSize: 0.18,
+        gapSize: 0.12,
+        transparent: true,
+        opacity: 0.26,
+        depthWrite: false,
+      }),
     );
     this.groundTrackLine.frustumCulled = false;
     this.trailGroup.add(this.groundTrackLine);
@@ -690,9 +716,47 @@ export class AirflowVisuals {
     }
   }
 
+  public markTexturesDirty(): void {
+    this.thermalPartTex.needsUpdate = true;
+  }
+
+  /** Lock vortex ribbon head vertex (index 0) directly onto interpolated wingtip positions each render frame. */
+  public syncVortexHeads(camera: THREE.Camera, tipsWorld: THREE.Vector3[]): void {
+    if (!this.vortexGroup.visible || tipsWorld.length < 4) return;
+    camera.getWorldPosition(this._camPos);
+    for (let wi = 0; wi < 4; wi++) {
+      const rb = this.ribbons[wi];
+      if (rb.validCount < 2) continue;
+      const tip = tipsWorld[wi];
+      rb.pts[0].x = tip.x;
+      rb.pts[0].y = tip.y;
+      rb.pts[0].z = tip.z;
+      const nxt = rb.pts[1];
+      this._pA.set(tip.x, tip.y, tip.z);
+      this._dir.set(nxt.x - tip.x, nxt.y - tip.y, nxt.z - tip.z);
+      if (this._dir.lengthSq() < 1e-8) this._dir.set(0, 0, -1);
+      else this._dir.normalize();
+      this._toCam.subVectors(this._camPos, this._pA).normalize();
+      this._side.crossVectors(this._dir, this._toCam);
+      if (this._side.lengthSq() < 1e-6) this._side.set(1, 0, 0);
+      else this._side.normalize();
+
+      const halfW = 0.005;
+      const posArr = rb.geo.attributes.position.array as Float32Array;
+      posArr[0] = tip.x - this._side.x * halfW;
+      posArr[1] = tip.y - this._side.y * halfW;
+      posArr[2] = tip.z - this._side.z * halfW;
+      posArr[3] = tip.x + this._side.x * halfW;
+      posArr[4] = tip.y + this._side.y * halfW;
+      posArr[5] = tip.z + this._side.z * halfW;
+      rb.geo.attributes.position.needsUpdate = true;
+    }
+  }
+
   public refreshBillboards(camera: THREE.Camera): void {
     if (this.trailGroup.visible && this.lastTrailSamples.length >= 2) {
-      this.updateFlightTrailRibbon(camera, this.lastTrailSamples, true);
+      // Only re-orient the camera-facing 3D ribbon; never re-upload the flat non-billboard ground track!
+      this.updateFlightTrailRibbon(camera, this.lastTrailSamples, true, false);
     }
     if (this.vortexGroup.visible) {
       this.updateVortexRibbons(camera, [], [0, 0, 0], this.lastFlapHz, false, false, 0.025);
@@ -714,6 +778,7 @@ export class AirflowVisuals {
     camera: THREE.Camera,
     samples: { x: number; y: number; z: number; color: [number, number, number] }[],
     show: boolean,
+    updateGroundTrack = true,
   ): void {
     this.lastTrailSamples = samples;
     this.trailGroup.visible = show;
@@ -730,7 +795,7 @@ export class AirflowVisuals {
     const posArr = this.trailRibbonGeo.attributes.position.array as Float32Array;
     const colArr = this.trailRibbonGeo.attributes.aColor.array as Float32Array;
     const alpArr = this.trailRibbonGeo.attributes.aAlpha.array as Float32Array;
-    const gPos = this.groundTrackGeo.attributes.position.array as Float32Array;
+    const gPos = updateGroundTrack ? (this.groundTrackGeo.attributes.position.array as Float32Array) : null;
 
     for (let i = 0; i < n; i++) {
       const s = samples[startIdx + i];
@@ -765,9 +830,11 @@ export class AirflowVisuals {
       alpArr[v0] = alpha;
       alpArr[v1] = alpha;
 
-      gPos[i * 3] = s.x;
-      gPos[i * 3 + 1] = 0.022;
-      gPos[i * 3 + 2] = s.z;
+      if (gPos) {
+        gPos[i * 3] = s.x;
+        gPos[i * 3 + 1] = 0.022;
+        gPos[i * 3 + 2] = s.z;
+      }
     }
 
     this.trailRibbonGeo.setDrawRange(0, (n - 1) * 6);
@@ -775,8 +842,11 @@ export class AirflowVisuals {
     this.trailRibbonGeo.attributes.aColor.needsUpdate = true;
     this.trailRibbonGeo.attributes.aAlpha.needsUpdate = true;
 
-    this.groundTrackGeo.setDrawRange(0, n);
-    this.groundTrackGeo.attributes.position.needsUpdate = true;
+    if (updateGroundTrack) {
+      this.groundTrackGeo.setDrawRange(0, n);
+      this.groundTrackGeo.attributes.position.needsUpdate = true;
+      this.groundTrackLine.computeLineDistances();
+    }
   }
 
   public updateWingVectors(

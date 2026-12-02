@@ -270,6 +270,7 @@ pub struct RustUbetSim {
     pub last_recoil_y: f32,
     pub last_ground_effect_pct: f32,
     pub last_on_ground: bool,
+    pub last_impact_vy: f32,
     pub last_root_bending_nm: [f32; 4],
     pub last_root_twist_nm: [f32; 4],
     pub last_wing_bend_deg: [f32; 4],
@@ -541,6 +542,7 @@ impl RustUbetSim {
             last_recoil_y: 0.0,
             last_ground_effect_pct: 0.0,
             last_on_ground: false,
+            last_impact_vy: 0.0,
             last_root_bending_nm: [0.0; 4],
             last_root_twist_nm: [0.0; 4],
             last_wing_bend_deg: [0.0; 4],
@@ -599,7 +601,28 @@ impl RustUbetSim {
         batt_state: [f32; 7],
         toggles: [bool; 4],
         thermal_params: [f32; 4],
-    ) {
+    ) -> PyResult<()> {
+        let exp_delay = self.delay_steps * 6;
+        let ns = self.n_strips;
+        let exp_wake = self.wake_ring_len * 2 * ns;
+        if cmd_delay_flat.len() < exp_delay {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "cmd_delay_flat length {} < expected {exp_delay}",
+                cmd_delay_flat.len()
+            )));
+        }
+        if wake_ring_flat.len() < exp_wake {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "wake_ring_flat length {} < expected {exp_wake}",
+                wake_ring_flat.len()
+            )));
+        }
+        if imu_state.len() < 30 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "imu_state length {} < expected 30",
+                imu_state.len()
+            )));
+        }
         self.pos = pos;
         self.vel = vel;
         self.quat = quat;
@@ -611,30 +634,26 @@ impl RustUbetSim {
         self.theta_act = theta_act;
         self.abd_act = abd_act;
         self.u_fwd_filt = u_fwd_filt;
+        self.last_impact_vy = 0.0;
 
         for i in 0..self.delay_steps {
             let base = i * 6;
-            if base + 5 < cmd_delay_flat.len() {
-                self.cmd_delay_buf[i] = [
-                    cmd_delay_flat[base],
-                    cmd_delay_flat[base + 1],
-                    cmd_delay_flat[base + 2],
-                    cmd_delay_flat[base + 3],
-                    cmd_delay_flat[base + 4],
-                    cmd_delay_flat[base + 5],
-                ];
-            }
+            self.cmd_delay_buf[i] = [
+                cmd_delay_flat[base],
+                cmd_delay_flat[base + 1],
+                cmd_delay_flat[base + 2],
+                cmd_delay_flat[base + 3],
+                cmd_delay_flat[base + 4],
+                cmd_delay_flat[base + 5],
+            ];
         }
         self.delay_ptr = delay_ptr % self.delay_steps;
 
-        let ns = self.n_strips;
         for slot in 0..self.wake_ring_len {
             let sbase = slot * 2 * ns;
-            if sbase + 2 * ns <= wake_ring_flat.len() {
-                for w in 0..2 {
-                    for j in 0..ns {
-                        self.wake_ring[slot][w][j] = wake_ring_flat[sbase + w * ns + j];
-                    }
+            for w in 0..2 {
+                for j in 0..ns {
+                    self.wake_ring[slot][w][j] = wake_ring_flat[sbase + w * ns + j];
                 }
             }
         }
@@ -653,18 +672,16 @@ impl RustUbetSim {
         self.servo_health = servo_health;
         self.servo_stuck_val = servo_stuck_val;
 
-        if imu_state.len() >= 30 {
-            self.imu_omega_filt = [imu_state[0], imu_state[1], imu_state[2]];
-            self.imu_accel_filt = [imu_state[3], imu_state[4], imu_state[5]];
-            self.imu_w_x1 = [imu_state[6], imu_state[7], imu_state[8]];
-            self.imu_w_x2 = [imu_state[9], imu_state[10], imu_state[11]];
-            self.imu_w_y1 = [imu_state[12], imu_state[13], imu_state[14]];
-            self.imu_w_y2 = [imu_state[15], imu_state[16], imu_state[17]];
-            self.imu_a_x1 = [imu_state[18], imu_state[19], imu_state[20]];
-            self.imu_a_x2 = [imu_state[21], imu_state[22], imu_state[23]];
-            self.imu_a_y1 = [imu_state[24], imu_state[25], imu_state[26]];
-            self.imu_a_y2 = [imu_state[27], imu_state[28], imu_state[29]];
-        }
+        self.imu_omega_filt = [imu_state[0], imu_state[1], imu_state[2]];
+        self.imu_accel_filt = [imu_state[3], imu_state[4], imu_state[5]];
+        self.imu_w_x1 = [imu_state[6], imu_state[7], imu_state[8]];
+        self.imu_w_x2 = [imu_state[9], imu_state[10], imu_state[11]];
+        self.imu_w_y1 = [imu_state[12], imu_state[13], imu_state[14]];
+        self.imu_w_y2 = [imu_state[15], imu_state[16], imu_state[17]];
+        self.imu_a_x1 = [imu_state[18], imu_state[19], imu_state[20]];
+        self.imu_a_x2 = [imu_state[21], imu_state[22], imu_state[23]];
+        self.imu_a_y1 = [imu_state[24], imu_state[25], imu_state[26]];
+        self.imu_a_y2 = [imu_state[27], imu_state[28], imu_state[29]];
 
         self.batt_soc = batt_state[0];
         self.batt_mah_used = batt_state[1];
@@ -681,6 +698,7 @@ impl RustUbetSim {
         self.thermal_center = [thermal_params[0], thermal_params[1]];
         self.thermal_radius = thermal_params[2];
         self.thermal_strength = thermal_params[3];
+        Ok(())
     }
 
     /// Lightweight per-step environment parameter sync (wind/DR/faults/toggles) before step_n.
@@ -719,8 +737,9 @@ impl RustUbetSim {
         self.thermal_strength = thermal_params[3];
     }
 
-    /// Surgical mid-flight state patch (pose/actuators/wind_turb/battery) WITHOUT touching
+    /// Surgical mid-flight state patch (pose/actuators/wind_turb/battery/accel) WITHOUT touching
     /// internal delay queue, wake ring buffer, or IMU biquad filter history.
+    #[pyo3(signature = (pos, vel, quat, omega, psi_f, psi_h, sim_time, f_act, theta_act, abd_act, u_fwd_filt, wind_turb, batt_state, last_body_accel=None, last_on_ground=None, last_impact_vy=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn patch_dynamic_state(
         &mut self,
@@ -737,6 +756,9 @@ impl RustUbetSim {
         u_fwd_filt: f32,
         wind_turb: [f32; 3],
         batt_state: [f32; 7],
+        last_body_accel: Option<[f32; 3]>,
+        last_on_ground: Option<bool>,
+        last_impact_vy: Option<f32>,
     ) {
         self.pos = pos;
         self.vel = vel;
@@ -757,6 +779,112 @@ impl RustUbetSim {
         self.elec_power_w = batt_state[4];
         self.motor_temp_c = batt_state[5];
         self.endurance_min = batt_state[6];
+        if let Some(a) = last_body_accel {
+            self.last_body_accel = a;
+        }
+        if let Some(g) = last_on_ground {
+            self.last_on_ground = g;
+        }
+        if let Some(iv) = last_impact_vy {
+            self.last_impact_vy = iv;
+        }
+    }
+
+    /// Atomically purge any NaN/Inf across ALL dynamic states, filters, rings, strips & telemetry.
+    pub fn sanitize_nan_state(&mut self) {
+        let clean = |v: f32, d: f32| if v.is_finite() { v } else { d };
+        let clean3 = |a: &mut [f32; 3], d: [f32; 3]| {
+            for k in 0..3 {
+                a[k] = clean(a[k], d[k]);
+            }
+        };
+        let clean4 = |a: &mut [f32; 4], d: [f32; 4]| {
+            for k in 0..4 {
+                a[k] = clean(a[k], d[k]);
+            }
+        };
+        clean3(&mut self.pos, [0.0, 1.5, 0.0]);
+        clean3(&mut self.vel, [0.0; 3]);
+        if !self.quat.iter().all(|v| v.is_finite())
+            || (self.quat[0] * self.quat[0]
+                + self.quat[1] * self.quat[1]
+                + self.quat[2] * self.quat[2]
+                + self.quat[3] * self.quat[3])
+                < 1e-8
+        {
+            self.quat = [1.0, 0.0, 0.0, 0.0];
+        } else {
+            self.quat = quat_normalize(self.quat);
+        }
+        clean3(&mut self.omega, [0.0; 3]);
+        self.psi_f = clean(self.psi_f, 0.0);
+        self.psi_h = clean(self.psi_h, 0.0);
+        self.sim_time = clean(self.sim_time, 0.0);
+        self.f_act = clean(self.f_act, 0.0);
+        clean4(&mut self.theta_act, [0.0; 4]);
+        self.abd_act[0] = clean(self.abd_act[0], 0.0);
+        self.abd_act[1] = clean(self.abd_act[1], 0.0);
+        self.u_fwd_filt = clean(self.u_fwd_filt, 0.0);
+        for slot in &mut self.cmd_delay_buf {
+            for x in slot.iter_mut() {
+                *x = clean(*x, 0.0);
+            }
+        }
+        for slot in &mut self.wake_ring {
+            for w in slot.iter_mut() {
+                for x in w.iter_mut() {
+                    *x = clean(*x, 0.0);
+                }
+            }
+        }
+        clean3(&mut self.wind_base, [0.0; 3]);
+        clean3(&mut self.wind_turb, [0.0; 3]);
+        clean3(&mut self.wind_gust, [0.0; 3]);
+        self.turb_sigma = clean(self.turb_sigma, 0.0);
+        clean3(&mut self.imu_omega_filt, [0.0; 3]);
+        clean3(&mut self.imu_accel_filt, [0.0, self.gravity, 0.0]);
+        clean3(&mut self.imu_w_x1, [0.0; 3]);
+        clean3(&mut self.imu_w_x2, [0.0; 3]);
+        clean3(&mut self.imu_w_y1, [0.0; 3]);
+        clean3(&mut self.imu_w_y2, [0.0; 3]);
+        clean3(&mut self.imu_a_x1, [0.0, self.gravity, 0.0]);
+        clean3(&mut self.imu_a_x2, [0.0, self.gravity, 0.0]);
+        clean3(&mut self.imu_a_y1, [0.0, self.gravity, 0.0]);
+        clean3(&mut self.imu_a_y2, [0.0, self.gravity, 0.0]);
+        clean3(&mut self.last_body_accel, [0.0; 3]);
+        clean3(&mut self.last_force_body, [0.0; 3]);
+        clean3(&mut self.last_torque_body, [0.0; 3]);
+        clean3(&mut self.last_force_world, [0.0; 3]);
+        clean3(&mut self.last_wind_world, [0.0; 3]);
+        self.last_lift_total = clean(self.last_lift_total, 0.0);
+        self.last_lift_fore = clean(self.last_lift_fore, 0.0);
+        self.last_lift_hind = clean(self.last_lift_hind, 0.0);
+        self.last_thrust = clean(self.last_thrust, 0.0);
+        self.last_power = clean(self.last_power, 0.0);
+        self.last_max_aoa_deg = clean(self.last_max_aoa_deg, 0.0);
+        self.last_stall_ratio = clean(self.last_stall_ratio, 0.0);
+        self.last_wake_dw = clean(self.last_wake_dw, 0.0);
+        self.last_recoil_y = clean(self.last_recoil_y, 0.0);
+        self.last_ground_effect_pct = clean(self.last_ground_effect_pct, 0.0);
+        self.last_thermal_updraft = clean(self.last_thermal_updraft, 0.0);
+        self.last_impact_vy = clean(self.last_impact_vy, 0.0);
+        clean4(&mut self.last_root_bending_nm, [0.0; 4]);
+        clean4(&mut self.last_root_twist_nm, [0.0; 4]);
+        clean4(&mut self.last_wing_bend_deg, [0.0; 4]);
+        self.last_root_load_pct = clean(self.last_root_load_pct, 0.0);
+        for w in 0..4 {
+            for j in 0..self.n_strips {
+                clean3(&mut self.last_strip_forces[w][j], [0.0; 3]);
+                self.last_strip_aoa_deg[w][j] = clean(self.last_strip_aoa_deg[w][j], 0.0);
+            }
+        }
+        self.batt_soc = clampf(clean(self.batt_soc, 1.0), 0.0, 1.0);
+        self.batt_mah_used = clean(self.batt_mah_used, 0.0).max(0.0);
+        self.batt_voltage_v = clean(self.batt_voltage_v, 7.4);
+        self.batt_current_a = clean(self.batt_current_a, 0.0);
+        self.elec_power_w = clean(self.elec_power_w, 1.4);
+        self.motor_temp_c = clean(self.motor_temp_c, 26.0);
+        self.endurance_min = clean(self.endurance_min, 0.0);
     }
 
     /// Directly overwrite tethered wind-tunnel pose & laminar flow state.
@@ -849,7 +977,7 @@ impl RustUbetSim {
         out.extend_from_slice(&self.last_root_twist_nm);
         out.extend_from_slice(&self.last_wing_bend_deg);
         out.push(self.last_root_load_pct);
-        // [69..76] battery
+        // [69..77] battery + impact_vy
         out.push(self.batt_soc);
         out.push(self.batt_mah_used);
         out.push(self.batt_voltage_v);
@@ -857,6 +985,7 @@ impl RustUbetSim {
         out.push(self.elec_power_w);
         out.push(self.motor_temp_c);
         out.push(self.endurance_min);
+        out.push(self.last_impact_vy);
         (out, self.last_on_ground, self.last_wing_stalled)
     }
 
@@ -1098,8 +1227,8 @@ impl RustUbetSim {
 
         let mut f_wings = [0.0f32; 3];
         let mut tau_wings = [0.0f32; 3];
-        let mut lift_fore = 0.0f32;
-        let mut lift_hind = 0.0f32;
+        let mut f_fore_b = [0.0f32; 3];
+        let mut f_hind_b = [0.0f32; 3];
         let mut total_power = 0.0f32;
         let mut stalled_count: u32 = 0;
         let mut max_aoa_deg = 0.0f32;
@@ -1252,9 +1381,13 @@ impl RustUbetSim {
                 f_wings[1] += df_y;
                 f_wings[2] += df_z;
                 if is_hind {
-                    lift_hind += df_y;
+                    f_hind_b[0] += df_x;
+                    f_hind_b[1] += df_y;
+                    f_hind_b[2] += df_z;
                 } else {
-                    lift_fore += df_y;
+                    f_fore_b[0] += df_x;
+                    f_fore_b[1] += df_y;
+                    f_fore_b[2] += df_z;
                     let w_ind = clampf(
                         df_y / (self.t_fore_wake_denom[w][j] * v_rel.max(1.5)),
                         -4.0,
@@ -1343,10 +1476,10 @@ impl RustUbetSim {
                 ty_s += rz_cg * fx_i - rx_cg * fz_i;
                 tz_s += rx_cg * fy_i - ry_cg * fx_i;
             }
-            let fy_rec = clampf(fy_s, -2.5, 2.5);
+            let fy_rec = clampf(fy_s, -6.0, 6.0);
             self.last_recoil_y = fy_rec;
             (
-                [clampf(fx_s, -1.8, 1.8), fy_rec, clampf(fz_s, -1.8, 1.8)],
+                [clampf(fx_s, -4.0, 4.0), fy_rec, clampf(fz_s, -4.0, 4.0)],
                 [
                     clampf(tx_s, -0.18, 0.18),
                     clampf(ty_s, -0.18, 0.18),
@@ -1446,6 +1579,11 @@ impl RustUbetSim {
                 self.vel[k] += accel_w[k] * dt;
                 self.pos[k] += self.vel[k] * dt;
             }
+            if self.pos[1] > 0.18 {
+                self.last_impact_vy = 0.0;
+            } else if self.pos[1] <= 0.125 && self.vel[1] < self.last_impact_vy {
+                self.last_impact_vy = self.vel[1];
+            }
             if self.pos[1] < 0.10 {
                 self.pos[1] = 0.10;
                 if self.vel[1] < 0.0 {
@@ -1529,10 +1667,12 @@ impl RustUbetSim {
             self.imu_accel_filt[k] = ay0;
         }
 
-        // Lightweight scalar telemetry
+        // Lightweight scalar telemetry (all vertical lift quantities in unified world +Y frame)
+        let lift_fore_w = rot[1][0] * f_fore_b[0] + rot[1][1] * f_fore_b[1] + rot[1][2] * f_fore_b[2];
+        let lift_hind_w = rot[1][0] * f_hind_b[0] + rot[1][1] * f_hind_b[1] + rot[1][2] * f_hind_b[2];
         self.last_lift_total = f_total_w[1];
-        self.last_lift_fore = lift_fore;
-        self.last_lift_hind = lift_hind;
+        self.last_lift_fore = lift_fore_w;
+        self.last_lift_hind = lift_hind_w;
         self.last_thrust = f_wings[2] + f_body_drag[2];
         self.last_power = total_power;
         self.last_stall_ratio = (stalled_count as f32) / ((4 * ns) as f32);

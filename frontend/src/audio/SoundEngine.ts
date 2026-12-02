@@ -239,6 +239,7 @@ export class SoundEngine {
   }
 
   public dispose(): void {
+    this.enabled = false;
     if (this.suspendTimer !== null) {
       window.clearTimeout(this.suspendTimer);
       this.suspendTimer = null;
@@ -246,20 +247,36 @@ export class SoundEngine {
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this.onVisibilityChange);
     }
-    try {
-      if (this.ctx && this.wingGain) {
-        this.wingGain.gain.cancelScheduledValues(this.ctx.currentTime);
-        this.wingGain.gain.setValueAtTime(0.0, this.ctx.currentTime);
-      }
-      this.wingOsc?.stop();
-      this.wingLfo?.stop();
-      void this.ctx?.close();
-    } catch {
-      // Ignore already closed context
-    }
+    const ctxRef = this.ctx;
+    const oscRef = this.wingOsc;
+    const lfoRef = this.wingLfo;
+    const gainRef = this.wingGain;
     this.wingOsc = null;
     this.wingLfo = null;
     this.wingGain = null;
     this.ctx = null;
+
+    if (!ctxRef) return;
+    try {
+      const now = ctxRef.currentTime;
+      const fadeS = 0.025;
+      if (gainRef && ctxRef.state === 'running') {
+        const curVal = Number.isFinite(gainRef.gain.value) ? gainRef.gain.value : 0;
+        gainRef.gain.cancelScheduledValues(now);
+        gainRef.gain.setValueAtTime(curVal, now);
+        gainRef.gain.linearRampToValueAtTime(0.0, now + fadeS);
+        oscRef?.stop(now + fadeS + 0.005);
+        lfoRef?.stop(now + fadeS + 0.005);
+        window.setTimeout(() => {
+          void ctxRef.close().catch(() => {});
+        }, 40);
+      } else {
+        oscRef?.stop();
+        lfoRef?.stop();
+        void ctxRef.close().catch(() => {});
+      }
+    } catch {
+      // Ignore already closed context
+    }
   }
 }

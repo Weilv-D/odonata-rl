@@ -1,5 +1,5 @@
 import type { RCArmState, RCFlightSubMode, RCTelemetry } from '../types';
-import { setText } from './dom';
+import { isTextEntryElement, setText } from './dom';
 
 export interface RCInputPayload {
   type: 'rc_input';
@@ -9,6 +9,7 @@ export interface RCInputPayload {
   yaw: number;
   flight_mode: RCFlightSubMode;
   alpha_switch: number;
+  alpha_switch_explicit?: boolean;
   dphi_deg: number;
   arm_state: RCArmState;
   source: 'keyboard' | 'virtual' | 'gamepad';
@@ -123,11 +124,7 @@ export class RCCockpit {
 
     this.onKeyDown = (e: KeyboardEvent) => {
       if (!this.active || this.heartbeatOnly) return;
-      if (
-        e.target instanceof HTMLInputElement
-        || e.target instanceof HTMLTextAreaElement
-        || e.target instanceof HTMLSelectElement
-      ) {
+      if (isTextEntryElement(e.target)) {
         return;
       }
       // Never intercept browser modifier combos (Ctrl+W, Ctrl+R, etc.)
@@ -261,7 +258,7 @@ export class RCCockpit {
 
   public setAlphaSwitch(alpha: number): void {
     this.alphaSwitch = alpha;
-    this.emitImmediate();
+    this.emitImmediate(true);
   }
 
   public setArmState(arm: RCArmState): void {
@@ -303,9 +300,9 @@ export class RCCockpit {
     return true;
   }
 
-  private emitImmediate(): void {
+  private emitImmediate(alphaExplicit = false): void {
     if (!this.active) return;
-    this.onEmit({
+    const payload: RCInputPayload = {
       type: 'rc_input',
       roll: this.lastSentRoll,
       pitch: this.lastSentPitch,
@@ -316,7 +313,11 @@ export class RCCockpit {
       dphi_deg: this.dphiDeg,
       arm_state: this.armState,
       source: this.lastSentSource,
-    });
+    };
+    if (alphaExplicit) {
+      payload.alpha_switch_explicit = true;
+    }
+    this.onEmit(payload);
   }
 
   public bindVirtualSticks(refs: RCStickVisualRefs): void {
@@ -560,7 +561,7 @@ export class RCCockpit {
     }
     this.wasActive = true;
 
-    // When modal/replay/pause suppresses stick driving in RC mode, keep link alive via 5 Hz heartbeat without 30 Hz spam
+    // When modal/replay/pause suppresses stick driving in RC mode, keep link alive via ~3.8 Hz heartbeat (matches 4 Hz idle cadence)
     if (this.heartbeatOnly) {
       if (this.leftDragging || this.rightDragging) {
         this.resetVirtualDrag(true);
@@ -568,8 +569,9 @@ export class RCCockpit {
       if (this.keys.size > 0) {
         this.clearKeyboardState();
       }
-      this.heartbeatDivider = (this.heartbeatDivider + 1) % 6;
-      if (this.heartbeatDivider === 0) {
+      const fireNow = this.heartbeatDivider === 0;
+      this.heartbeatDivider = (this.heartbeatDivider + 1) % 8;
+      if (fireNow) {
         this.onHeartbeat?.();
       }
       return;

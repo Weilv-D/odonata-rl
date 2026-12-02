@@ -1,5 +1,5 @@
-import { describe, it, expect } from 'vitest';
-import { escHtml, fmtSigned, markDragAwareRange, syncRangeValue } from '../ui/dom';
+import { describe, it, expect, vi } from 'vitest';
+import { escHtml, fmtSigned, isTextEntryElement, markDragAwareRange, syncRangeValue } from '../ui/dom';
 
 describe('dom helpers', () => {
   it('escapes HTML meta characters safely', () => {
@@ -16,7 +16,8 @@ describe('dom helpers', () => {
     expect(fmtSigned(1.25, 2)).toBe('+1.25');
   });
 
-  it('syncRangeValue respects input step quantization tolerance', () => {
+  it('syncRangeValue respects input step quantization tolerance with ZERO redundant DOM writes', () => {
+    // T-C07 FIX: Spy directly on HTMLInputElement value setter so removing tolerance check MUST fail this test!
     const el = document.createElement('input');
     el.type = 'range';
     el.min = '0';
@@ -25,13 +26,44 @@ describe('dom helpers', () => {
     el.value = '2.5';
     markDragAwareRange(el);
 
-    // Within half-step quantization (0.25) -> should not churn DOM value
+    const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!;
+    const setSpy = vi.fn((v: string) => desc.set!.call(el, v));
+    Object.defineProperty(el, 'value', {
+      configurable: true,
+      get: () => desc.get!.call(el),
+      set: setSpy,
+    });
+
+    // Within half-step quantization (|2.7 - 2.5| = 0.2 <= 0.5 * 0.501) -> ZERO setter writes!
     syncRangeValue(el, 2.7);
+    expect(setSpy).toHaveBeenCalledTimes(0);
     expect(el.value).toBe('2.5');
 
-    // Beyond half-step -> updates cleanly
+    // Beyond half-step -> writes cleanly once
     syncRangeValue(el, 3.5);
+    expect(setSpy).toHaveBeenCalledTimes(1);
     expect(el.value).toBe('3.5');
+  });
+
+  it('isTextEntryElement guards text/number/select inputs while allowing range sliders & checkboxes', () => {
+    const textIn = document.createElement('input');
+    textIn.type = 'text';
+    const numIn = document.createElement('input');
+    numIn.type = 'number';
+    const rangeIn = document.createElement('input');
+    rangeIn.type = 'range';
+    const chkIn = document.createElement('input');
+    chkIn.type = 'checkbox';
+    const sel = document.createElement('select');
+    const ta = document.createElement('textarea');
+
+    expect(isTextEntryElement(textIn)).toBe(true);
+    expect(isTextEntryElement(numIn)).toBe(true);
+    expect(isTextEntryElement(sel)).toBe(true);
+    expect(isTextEntryElement(ta)).toBe(true);
+    expect(isTextEntryElement(rangeIn)).toBe(false);
+    expect(isTextEntryElement(chkIn)).toBe(false);
+    expect(isTextEntryElement(null)).toBe(false);
   });
 
   it('respects data-no-dbl-reset opt-out on timeline scrubbers', () => {

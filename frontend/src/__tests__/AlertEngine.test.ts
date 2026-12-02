@@ -69,14 +69,28 @@ describe('AlertEngine', () => {
   });
 
   it('clamps huge sim-time jumps (dtSim >= 2.0) instead of collapsing debounce windows', () => {
+    // T-C06 FIX: Start low_soc pending BEFORE the jump so pendingSince is already armed at t=1.0!
+    // Without dtSim clamping, jumping t=1.0 -> 51.0 would add 50,000 ms to nowMs and immediately fire low_soc.
     const engine = new AlertEngine();
     const noop = () => {};
-    engine.update(makeMockFrame({ t: 1.0 }), 1000, noop);
-    // Jump t by 50s while starting a low_soc condition -> pendingSince is set AFTER jump, must not fire on same frame
+    const fStart = makeMockFrame({
+      t: 1.0,
+      powertrain: { ...makeMockFrame().powertrain, soc_pct: 10 },
+    });
+    expect(engine.update(fStart, 1000, noop)).toHaveLength(0);
+
+    // Jump sim time by +50.0 s while only 50 ms of wall time elapsed (< 250 ms onDelayMs): MUST NOT fire!
     const fJump = makeMockFrame({
       t: 51.0,
       powertrain: { ...makeMockFrame().powertrain, soc_pct: 10 },
     });
     expect(engine.update(fJump, 1050, noop)).toHaveLength(0);
+
+    // Once real sim time advances past 250 ms debounce (t=51.30), low_soc MUST fire cleanly
+    const fAfter = makeMockFrame({
+      t: 51.30,
+      powertrain: { ...makeMockFrame().powertrain, soc_pct: 10 },
+    });
+    expect(engine.update(fAfter, 1350, noop).map((a) => a.id)).toContain('low_soc');
   });
 });

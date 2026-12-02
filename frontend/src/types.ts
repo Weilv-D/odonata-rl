@@ -303,6 +303,31 @@ export interface VisualLayerState {
   trailColor: TrailColorMode;
 }
 
+export interface BackendBounds {
+  manual?: Record<string, [number, number]>;
+  wind_base?: [number, number];
+  turb_sigma?: [number, number];
+  mass_scale?: [number, number];
+  aero_scale?: [number, number];
+  time_scale?: [number, number];
+  alpha_rl?: [number, number];
+  fault_health?: [number, number];
+  fault_stuck_deg?: [number, number];
+  waypoint_xz?: [number, number];
+  waypoint_y?: [number, number];
+  free_env?: {
+    target_speed?: [number, number];
+    target_alt?: [number, number];
+    target_yaw_deg?: [number, number];
+  };
+}
+
+export interface BackendConfig {
+  summary?: Record<string, unknown>;
+  aero?: Record<string, unknown>;
+  bounds?: BackendBounds;
+}
+
 export function toPrimaryMode(mode: ControlMode): PrimaryMode {
   if (mode === 'residual_rl' || mode === 'classical') return 'autonomous';
   return mode;

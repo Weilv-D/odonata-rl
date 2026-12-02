@@ -23,6 +23,7 @@ export interface ViewportHudCallbacks {
   onSwitchContinuous: () => void;
   onOpenReplay: () => void;
   onSetRcAlpha: (alpha: number) => void;
+  getLiveTrail?: () => TrailFlatView;
 }
 
 const CAM_ITEMS: { id: CameraPreset; label: string; key: string }[] = [
@@ -603,7 +604,7 @@ export class ViewportHud {
       window.requestAnimationFrame(() => {
         this.overlay.resize();
         const f = this.store.activeFrame;
-        if (f) this.overlay.draw(f);
+        if (f) this.overlay.draw(f, this.cb.getLiveTrail?.());
       });
     }
 

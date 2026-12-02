@@ -232,8 +232,12 @@ export class AlertEngine {
 
     if (this.lastSimT !== null) {
       const dtSim = frame.t - this.lastSimT;
-      if (dtSim > 0) {
-        this.accumMs += Math.min(2.0, dtSim) * 1000;
+      if (dtSim > 0 && dtSim < 2.0) {
+        this.accumMs += dtSim * 1000;
+      } else if (dtSim >= 2.0) {
+        // Large forward sim-time discontinuity (reconnect / replay scrub): use bounded wall-clock
+        // delta instead of clamping to 2000 ms, which would instantaneously collapse debounce windows.
+        this.accumMs += Math.min(100, dtWallMs);
       } else if (dtSim < -0.5) {
         this.reset();
         this.lastWallMs = wallNowMs;

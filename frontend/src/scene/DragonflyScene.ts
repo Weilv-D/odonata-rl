@@ -53,17 +53,41 @@ export interface WingKinematicsInput {
   abdActDeg: readonly number[];
   servoHealth: readonly number[];
   wingBendDeg?: readonly number[];
+  liftForeN?: number;
+  liftHindN?: number;
   strips: SimFrame['strips'];
   showCpMap: boolean;
 }
 
-/** Shortest signed angular delta in [-pi, pi] for continuous 2*pi phase unwrapping. */
+/** Shortest signed angular delta in [-pi, pi] for continuous 2*pi angle unwrapping. */
 export function unwrapAngleNear(prev: number, rawNext: number): number {
   const twoPi = Math.PI * 2;
   let d = (rawNext - prev) % twoPi;
   if (d > Math.PI) d -= twoPi;
   else if (d < -Math.PI) d += twoPi;
   return prev + d;
+}
+
+/**
+ * Forward-aware wing stroke-phase unwrapper: prevents visual backward crank/wing reversal
+ * when time_scale=2.0 or 60 Hz frame coalescing yields true phase advance > pi rad.
+ */
+export function unwrapWingPhase(
+  prev: number,
+  rawNext: number,
+  fActHz: number,
+  simDt: number,
+): number {
+  if (fActHz <= 0.1 || simDt <= 0) {
+    return unwrapAngleNear(prev, rawNext);
+  }
+  const twoPi = Math.PI * 2;
+  const expectedDelta = twoPi * fActHz * simDt;
+  // Normalize wrapped forward remainder into [0, 2*pi)
+  let rem = (rawNext - prev) % twoPi;
+  if (rem < 0) rem += twoPi;
+  const cycles = Math.max(0, Math.round((expectedDelta - rem) / twoPi));
+  return prev + rem + cycles * twoPi;
 }
 
 /** Merge static sibling meshes sharing the exact same Material & castShadow flag to slash Draw Calls with zero visual loss. */
@@ -114,6 +138,7 @@ function batchStaticMeshes(
   };
   walk(container);
 
+  const removedGeos = new Set<THREE.BufferGeometry>();
   for (const [, bucket] of buckets) {
     if (bucket.geos.length < 2) {
       for (const g of bucket.geos) g.dispose();
@@ -129,8 +154,21 @@ function batchStaticMeshes(
     for (const m of toRemove) {
       if (m.material === bucket.mat && m.castShadow === bucket.castShadow) {
         m.parent?.remove(m);
+        removedGeos.add(m.geometry);
       }
     }
+  }
+  // Dispose source geometries that are no longer referenced anywhere in container
+  if (removedGeos.size > 0) {
+    const stillUsed = new Set<THREE.BufferGeometry>();
+    container.traverse((obj) => {
+      if (obj instanceof THREE.Mesh && obj.geometry) {
+        stillUsed.add(obj.geometry);
+      }
+    });
+    removedGeos.forEach((g) => {
+      if (!stillUsed.has(g)) g.dispose();
+    });
   }
 }
 
@@ -854,13 +892,16 @@ class CurvedSparMesh {
   private readonly stations: number;
   private readonly posAttr: THREE.BufferAttribute;
   private readonly normAttr: THREE.BufferAttribute;
-  private readonly baseRadius: number;
-  private readonly tipRadius: number;
+  private readonly radii: Float32Array;
 
   constructor(stations: number, baseRadius: number, tipRadius: number, material: THREE.Material) {
     this.stations = stations;
-    this.baseRadius = baseRadius;
-    this.tipRadius = tipRadius;
+    this.radii = new Float32Array(stations);
+    const invN = 1 / Math.max(1, stations - 1);
+    for (let i = 0; i < stations; i++) {
+      const t = i * invN;
+      this.radii[i] = baseRadius + (tipRadius - baseRadius) * Math.pow(t, 0.82);
+    }
 
     const vertCount = stations * SPAR_SIDES;
     const positions = new Float32Array(vertCount * 3);
@@ -898,7 +939,6 @@ class CurvedSparMesh {
     const pos = this.posAttr.array as Float32Array;
     const norm = this.normAttr.array as Float32Array;
     const n = this.stations;
-    const invN = 1 / Math.max(1, n - 1);
 
     for (let i = 0; i < n; i++) {
       const iPrev = Math.max(0, i - 1) * 3;
@@ -932,8 +972,7 @@ class CurvedSparMesh {
       const vy = tz * ux - tx * uz;
       const vz = tx * uy - ty * ux;
 
-      const t = i * invN;
-      const radius = this.baseRadius + (this.tipRadius - this.baseRadius) * Math.pow(t, 0.82);
+      const radius = this.radii[i];
       const px = spine[iCurr];
       const py = spine[iCurr + 1];
       const pz = spine[iCurr + 2];
@@ -1585,9 +1624,11 @@ class DragonflyRig {
     batchStaticMeshes(this.modelGroup, dynamicNodes);
     const emptyDyn = new Set<THREE.Object3D>();
     for (const leg of this.legGroups) batchStaticMeshes(leg, emptyDyn);
-    for (const seg of this.abdSegments) {
-      const segExclude = new Set<THREE.Object3D>(this.abdSegments);
-      batchStaticMeshes(seg, segExclude);
+    // Only batch the last abdomen segment (tail + twin cerci + stinger share materials);
+    // intermediate segments have 1 mesh per material so skipping avoids wasted matrix clones.
+    if (this.abdSegments.length > 0) {
+      const lastSeg = this.abdSegments[this.abdSegments.length - 1];
+      batchStaticMeshes(lastSeg, emptyDyn);
     }
 
     // Initialize clean neutral geometry so frame 0 renders flawlessly before first telemetry packet
@@ -1626,7 +1667,7 @@ class DragonflyRig {
     const [px, py, pz] = frame.pos;
     const [qw, qx, qy, qz] = frame.quat;
     this.craftRoot.position.set(px, py, pz);
-    this.craftRoot.quaternion.set(qx, qy, qz, qw);
+    this.craftRoot.quaternion.set(qx, qy, qz, qw).normalize();
     this.craftRoot.updateMatrixWorld(true);
 
     this.updateKinematics({
@@ -1639,6 +1680,8 @@ class DragonflyRig {
       abdActDeg: frame.abd_act_deg,
       servoHealth: frame.servo_health,
       wingBendDeg: frame.structural?.wing_bend_deg,
+      liftForeN: frame.telemetry.lift_fore_N,
+      liftHindN: frame.telemetry.lift_hind_N,
       strips: frame.strips,
       showCpMap,
     });
@@ -1647,7 +1690,7 @@ class DragonflyRig {
   public updateKinematics(params: WingKinematicsInput): void {
     const {
       t, psiF, psiH, fActHz, airspeedMps,
-      thetaActDeg, abdActDeg, servoHealth, wingBendDeg, strips, showCpMap,
+      thetaActDeg, abdActDeg, servoHealth, wingBendDeg, liftForeN, liftHindN, strips, showCpMap,
     } = params;
 
     // 1) Tail navigation strobe pulse (clean aviation double-flash)
@@ -1679,9 +1722,10 @@ class DragonflyRig {
       this.abdSegments[i].rotation.set(abdP * w + naturalArch, -abdY * w, 0);
     }
 
-    // 5) Shared Aero Wing Envelope (synced 1:1 with ubet_sim.py)
+    // 5) Shared Aero Wing Envelope (synced 1:1 with ubet_sim.py Gaussian cruiseW & Berman-Wang tanh feathering)
     const ampScale = THREE.MathUtils.clamp(fActHz / 2.2, 0, 1);
-    const cruiseW = 1 - Math.exp(-airspeedMps / 2.2);
+    const uRatio = airspeedMps / 2.2;
+    const cruiseW = 1.0 - Math.exp(-(uRatio * uRatio));
     const ampGain = 1.10 - 0.45 * cruiseW;
     const pitchTrimGain = 0.22 + 0.78 * cruiseW;
     const freqRatio = THREE.MathUtils.clamp(fActHz / 12.0, 0, 1.15);
@@ -1689,6 +1733,7 @@ class DragonflyRig {
     const supAmp =
       FEATH_NOM * freqRatio +
       86 * DEG2RAD * (1 - cruiseW) * THREE.MathUtils.clamp(fActHz / 8.0, 0, 1);
+    const invTanhBw = 1.0 / Math.tanh(1.8);
 
     // 6) Update all 4 Wings, Curved Spars, Pushrods, Root Gimbals & Vector Anchor Points in ONE pass
     for (const wing of this.wings) {
@@ -1701,12 +1746,17 @@ class DragonflyRig {
       const cosB = Math.cos(beta);
       const sinB = Math.sin(beta);
 
+      // Exact orthonormal 32 deg canted stroke-plane basis (e_s span, e_n stroke-normal, e_c chord)
+      const eNx = -wing.side * sinB;
+      const eNy = cosB * COS_CANT;
+      const eNz = -cosB * SIN_CANT;
+
       const span = wing.isHind ? HIND_SPAN : FORE_SPAN;
       const zm = wing.isHind ? HIND_Z : FORE_Z;
       const ym = wing.isHind ? HIND_Y : FORE_Y;
       const degraded = (servoHealth[wing.wIdx] ?? 1) < 0.85;
       const bendTipRad = (wingBendDeg?.[wing.wIdx] ?? 0) * DEG2RAD;
-      const tipBendY = Math.sin(bendTipRad) * span * 0.35;
+      const tipBendN = Math.sin(bendTipRad) * span * 0.35;
 
       // Switch between crystal gossamer beauty material and scientific Cp heatmap material
       const useCp = showCpMap || degraded;
@@ -1734,10 +1784,11 @@ class DragonflyRig {
       // Compute 56% span force-vector anchor directly here (zero duplicate kinematics pass!)
       const sVec = 0.56;
       const rVec = sVec * span;
+      const bendVec = tipBendN * (sVec * sVec);
       this._pMidOrigin.set(
-        wing.side * (ROOT_X + rVec * cosB),
-        ym + rVec * sinB * COS_CANT + tipBendY * (sVec * sVec),
-        zm - rVec * sinB * SIN_CANT,
+        wing.side * (ROOT_X + rVec * cosB) + eNx * bendVec,
+        ym + rVec * sinB * COS_CANT + eNy * bendVec,
+        zm - rVec * sinB * SIN_CANT + eNz * bendVec,
       );
       wing.vectorOriginWorld.copy(this._pMidOrigin).applyMatrix4(this.modelGroup.matrixWorld);
 
@@ -1746,20 +1797,24 @@ class DragonflyRig {
       const colArr = wing.geo.attributes.color.array as Float32Array;
       const writeColors = useCp || wing.colorNeedsBeautyInit;
       const sinPsi = Math.sin(psi);
-      const downMask = Math.max(0, sinPsi);
-      const upMask = Math.max(0, -sinPsi);
+      const sBw = Math.tanh(1.8 * sinPsi) * invTanhBw;
+      const downMask = Math.max(0, sBw);
+      const upMask = Math.max(0, -sBw);
 
       const lut = wing.isHind ? WING_LUT_HIND : WING_LUT_FORE;
       const twistDyn = -pronAmp * downMask + supAmp * upMask;
+      // Fallback per-wing aeroelastic billow load when strip telemetry is omitted (include_strips=false)
+      const pairLiftN = wing.isHind ? (liftHindN ?? 0) : (liftForeN ?? 0);
+      const fallbackLoadBase = (pairLiftN / 16.0) * (0.45 + 0.55 * Math.abs(sinPsi));
 
       for (let i = 0; i <= WING_NS; i++) {
         const r = lut.r[i];
         const chord = lut.chord[i];
         const zQC = lut.zQC[i];
-        const bendOff = tipBendY * lut.s2[i];
+        const bendOff = tipBendN * lut.s2[i];
 
         const sx = wing.side * (ROOT_X + r * cosB);
-        const sy = ym + r * sinB * COS_CANT + bendOff;
+        const sy = ym + r * sinB * COS_CANT;
         const sz = zm - r * sinB * SIN_CANT;
 
         const tw = thetaPitchEff + lut.twBase[i] + twistDyn * lut.twScale[i];
@@ -1786,7 +1841,7 @@ class DragonflyRig {
           }
         }
 
-        const fyVal = sd ? sd.fy : 0;
+        const fyVal = sd ? sd.fy : fallbackLoadBase * Math.sin(Math.PI * lut.s[i]);
         const billowScale = 0.022 * chord * Math.tanh(fyVal * 6.0);
         const corrDecay = lut.corrDecay[i];
 
@@ -1798,16 +1853,19 @@ class DragonflyRig {
           const corrugation = corrDecay * WING_CORR_FAC[j];
           const hS = camber + billow + corrugation;
 
-          const locZ = sz + zQC + dz0 * ct - hS * st;
-          const locN = dz0 * st + hS * ct;
-          const vx = sx - wing.side * locN * sinB;
-          const vy = sy + locN * cosB;
+          // Project chord along canted stroke-plane chord axis e_c = (0, SIN_CANT, COS_CANT)
+          // and thickness + elastic bending along orthogonal stroke-normal e_n
+          const locC = zQC + dz0 * ct - hS * st;
+          const locN = dz0 * st + hS * ct + bendOff;
+          const vx = sx + eNx * locN;
+          const vy = sy + SIN_CANT * locC + eNy * locN;
+          const vz = sz + COS_CANT * locC + eNz * locN;
 
           const vIdx = i * (WING_NC + 1) + j;
           const o3 = vIdx * 3;
           posArr[o3] = vx;
           posArr[o3 + 1] = vy;
-          posArr[o3 + 2] = locZ;
+          posArr[o3 + 2] = vz;
           if (writeColors) {
             colArr[o3] = this._rgb[0];
             colArr[o3 + 1] = this._rgb[1];
@@ -1819,12 +1877,12 @@ class DragonflyRig {
             const s3 = i * 3;
             wing.leadSpine[s3] = vx;
             wing.leadSpine[s3 + 1] = vy;
-            wing.leadSpine[s3 + 2] = locZ;
+            wing.leadSpine[s3 + 2] = vz;
           } else if (j === 2 && i < MID_SPAR_STEPS) {
             const s3 = i * 3;
             wing.midSpine[s3] = vx;
             wing.midSpine[s3 + 1] = vy;
-            wing.midSpine[s3 + 2] = locZ;
+            wing.midSpine[s3 + 2] = vz;
           }
         }
       }
@@ -1963,7 +2021,9 @@ function createArenaSystem(scene: THREE.Scene): ArenaSystem {
           // Subtle cool atmospheric horizon band
           float band = exp(-abs(h - 0.035) * 15.0) * 0.028;
           col += vec3(0.14, 0.38, 0.48) * band;
-          gl_FragColor = vec4(col, 1.0);
+          gl_FragColor = vec4(pow(max(col, vec3(0.0)), vec3(2.2)), 1.0);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
         }
       `,
     }),
@@ -2003,13 +2063,20 @@ function createArenaSystem(scene: THREE.Scene): ArenaSystem {
     uPingAge: { value: 9.0 },
   };
   const floorMat = new THREE.ShaderMaterial({
-    uniforms: floorUniforms,
+    uniforms: THREE.UniformsUtils.merge([
+      THREE.UniformsLib.fog,
+      floorUniforms,
+    ]),
+    fog: true,
     vertexShader: `
       varying vec3 vW;
+      #include <fog_pars_vertex>
       void main() {
         vec4 w = modelMatrix * vec4(position, 1.0);
         vW = w.xyz;
-        gl_Position = projectionMatrix * viewMatrix * w;
+        vec4 mvPosition = viewMatrix * w;
+        gl_Position = projectionMatrix * mvPosition;
+        #include <fog_vertex>
       }
     `,
     fragmentShader: `
@@ -2018,6 +2085,7 @@ function createArenaSystem(scene: THREE.Scene): ArenaSystem {
       uniform vec2 uPingPos;
       uniform float uPingAge;
       varying vec3 vW;
+      #include <fog_pars_fragment>
 
       float hash21(vec2 p) {
         p = fract(p * vec2(123.34, 456.21));
@@ -2096,11 +2164,14 @@ function createArenaSystem(scene: THREE.Scene): ArenaSystem {
         vec3 horizon = vec3(0.055, 0.078, 0.110);
         float distFade = min(distCraft, length(wz - uCamPos));
         col = mix(col, horizon, smoothstep(16.0, 54.0, distFade));
-        gl_FragColor = vec4(col, 1.0);
+        gl_FragColor = vec4(pow(max(col, vec3(0.0)), vec3(2.2)), 1.0);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+        #include <fog_fragment>
       }
     `,
   });
-  const floorMesh = new THREE.Mesh(new THREE.PlaneGeometry(180, 180), floorMat);
+  const floorMesh = new THREE.Mesh(new THREE.PlaneGeometry(260, 260), floorMat);
   floorMesh.rotation.x = -Math.PI / 2;
   scene.add(floorMesh);
 
@@ -2195,7 +2266,10 @@ function createArenaSystem(scene: THREE.Scene): ArenaSystem {
         varying float vA;
         void main() {
           float fade = smoothstep(0.0, 0.75, vA) * uOpacity;
-          gl_FragColor = vec4(0.96, 0.68, 0.22, fade);
+          vec3 col = pow(vec3(0.96, 0.68, 0.22), vec3(2.2));
+          gl_FragColor = vec4(col, fade);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
         }
       `,
     }),
@@ -2251,7 +2325,9 @@ function createArenaSystem(scene: THREE.Scene): ArenaSystem {
           float core = exp(-r * r * 5.5) * 0.42;
           float alpha = (envelope * ripple * 0.65 + core) * uIntensity * 0.58;
           vec3 col = mix(vec3(0.16, 0.85, 0.68), vec3(0.32, 0.92, 0.96), r);
-          gl_FragColor = vec4(col, alpha);
+          gl_FragColor = vec4(pow(col, vec3(2.2)), alpha);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
         }
       `,
     }),
@@ -2289,7 +2365,7 @@ function createArenaSystem(scene: THREE.Scene): ArenaSystem {
   return {
     skyDome,
     floorMesh,
-    floorUniforms,
+    floorUniforms: floorMat.uniforms as typeof floorUniforms,
     keyLight,
     targetMarker,
     targetOuterRing,
@@ -2332,6 +2408,26 @@ interface RibbonSample {
   color: RGBTuple;
 }
 
+interface KinematicBufferSlot {
+  wallMs: number;
+  t: number;
+  pos: THREE.Vector3;
+  quat: THREE.Quaternion;
+  psiF: number;
+  psiH: number;
+  fActHz: number;
+  airspeedMps: number;
+  liftForeN: number;
+  liftHindN: number;
+  geNorm: number;
+  theta: [number, number, number, number];
+  abd: [number, number];
+  bend: [number, number, number, number];
+}
+
+const KIN_BUF_CAP = 16;
+const RENDER_DELAY_MS = 18;
+
 export class DragonflyScene {
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene: THREE.Scene;
@@ -2360,14 +2456,25 @@ export class DragonflyScene {
   private readonly wingLifts = [0, 0, 0, 0];
   private readonly wingThrusts = [0, 0, 0, 0];
   private readonly wingStalled = [false, false, false, false];
+  private hasVectorData = false;
   private readonly zero4 = [0, 0, 0, 0];
   private readonly false4 = [false, false, false, false];
   private lastRefPathSig = '';
   private billboardsFreshThisFrame = false;
   private chaseDist = 2.38;
+  private smoothChaseDist = 2.38;
+  private smoothChaseYaw = 0;
+  private chaseYawInit = false;
   private shadowNeedsUpdate = true;
   private shadowForceImmediate = true;
   private lastShadowUpdateMs = 0;
+  private sceneDirty = true;
+  private isSimRunning = true;
+  private lastOverlaySig = '';
+  private readonly lastCamPos = new THREE.Vector3(999, 999, 999);
+  private readonly lastCamQuat = new THREE.Quaternion();
+  private readonly lastShadowSnap = new Float64Array(15);
+  private hasShadowSnap = false;
 
   // Public Toggles & Callbacks
   public showVectors = false;
@@ -2397,14 +2504,34 @@ export class DragonflyScene {
   private readonly raycaster = new THREE.Raycaster();
   private readonly mouseNdc = new THREE.Vector2();
 
-  // Smooth Camera & Inter-Frame Pose Interpolation State
+  // Smooth Camera & 18 ms Timestamp-Buffered Kinematic Interpolation (zero 3:2 60/100 Hz stutter)
   private userOrbiting = false;
   private hasInitialFrame = false;
   private lastSimT = -1;
+  private lastKinPushT = -1;
   private lastFrameWallMs = performance.now();
-  private frameIntervalS = 0.025;
+  private frameIntervalS = 0.010;
   private poseElapsedS = 0;
   private poseInterpActive = false;
+  private readonly kinRing: KinematicBufferSlot[] = Array.from({ length: KIN_BUF_CAP }, () => ({
+    wallMs: 0,
+    t: 0,
+    pos: new THREE.Vector3(0, 2.0, 0),
+    quat: new THREE.Quaternion(),
+    psiF: 0,
+    psiH: Math.PI * 0.5,
+    fActHz: 0,
+    airspeedMps: 0,
+    liftForeN: 0,
+    liftHindN: 0,
+    geNorm: 0,
+    theta: [0, 0, 0, 0],
+    abd: [0, 0],
+    bend: [0, 0, 0, 0],
+  }));
+  private kinHead = 0;
+  private kinCount = 0;
+  private curGeNorm = 0;
   private readonly prevPosePos = new THREE.Vector3(0, 2.0, 0);
   private readonly targetPosePos = new THREE.Vector3(0, 2.0, 0);
   private readonly prevPoseQuat = new THREE.Quaternion();
@@ -2412,11 +2539,11 @@ export class DragonflyScene {
 
   // Pre-allocated zero-GC kinematic snapshots for full sub-frame wing/abdomen interpolation
   private readonly prevKin = {
-    t: 0, psiF: 0, psiH: Math.PI * 0.5, fActHz: 0, airspeedMps: 0,
+    t: 0, psiF: 0, psiH: Math.PI * 0.5, fActHz: 0, airspeedMps: 0, liftForeN: 0, liftHindN: 0,
     theta: [0, 0, 0, 0], abd: [0, 0], bend: [0, 0, 0, 0],
   };
   private readonly targetKin = {
-    t: 0, psiF: 0, psiH: Math.PI * 0.5, fActHz: 0, airspeedMps: 0,
+    t: 0, psiF: 0, psiH: Math.PI * 0.5, fActHz: 0, airspeedMps: 0, liftForeN: 0, liftHindN: 0,
     theta: [0, 0, 0, 0], abd: [0, 0], bend: [0, 0, 0, 0],
   };
   private readonly curTheta = [0, 0, 0, 0];
@@ -2424,7 +2551,7 @@ export class DragonflyScene {
   private readonly curBend = [0, 0, 0, 0];
   private readonly curServoHealth = [1, 1, 1, 1];
   private readonly curKin: WingKinematicsInput = {
-    t: 0, psiF: 0, psiH: Math.PI * 0.5, fActHz: 0, airspeedMps: 0,
+    t: 0, psiF: 0, psiH: Math.PI * 0.5, fActHz: 0, airspeedMps: 0, liftForeN: 0, liftHindN: 0,
     thetaActDeg: this.curTheta,
     abdActDeg: this.curAbd,
     servoHealth: this.curServoHealth,
@@ -2438,6 +2565,9 @@ export class DragonflyScene {
   private lastYawRad = 0;
   private readonly smoothTarget = new THREE.Vector3(0, 2.0, 0);
   private readonly craftForward = new THREE.Vector3(0, 0, 1);
+  private readonly fpvForward = new THREE.Vector3(0, 0, 1);
+  private readonly fpvBodyUp = new THREE.Vector3(0, 1, 0);
+  private readonly fpvUp = new THREE.Vector3(0, 1, 0);
   private readonly headWorld = new THREE.Vector3();
   private readonly lookWorld = new THREE.Vector3();
   private readonly desPos = new THREE.Vector3();
@@ -2460,6 +2590,7 @@ export class DragonflyScene {
   private readonly handlePointerDown: (ev: PointerEvent) => void;
   private readonly handlePointerMove: (ev: PointerEvent) => void;
   private readonly handlePointerUp: (ev: PointerEvent) => void;
+  private readonly handleWindowPointerUp: () => void;
   private readonly handlePointerCancel: () => void;
   private readonly handleWheel: (ev: WheelEvent) => void;
   private readonly handleDblClick: () => void;
@@ -2496,7 +2627,8 @@ export class DragonflyScene {
     this.controls.enableDamping = true;
     this.controls.enablePan = false;
     this.controls.dampingFactor = 0.075;
-    this.controls.maxPolarAngle = Math.PI * 0.492;
+    // Allow underside ventral inspection while clamping camera height above floor in render()
+    this.controls.maxPolarAngle = Math.PI * 0.62;
     this.controls.minDistance = 0.42;
     this.controls.maxDistance = 26.0;
     this.controls.target.set(0, 2.0, 0);
@@ -2511,10 +2643,12 @@ export class DragonflyScene {
         this.onOrbitStateChange?.(true);
       }
       this.transitionActive = false;
+      this.sceneDirty = true;
     };
 
     // Direct click in Waypoint mode OR Shift+Click in Auto mode (never detaches chase follow on stationary click!)
     this.handlePointerDown = (ev: PointerEvent) => {
+      this.sceneDirty = true;
       if (ev.button === 0) {
         this.orbitDragStart = { x: ev.clientX, y: ev.clientY };
       } else {
@@ -2536,14 +2670,19 @@ export class DragonflyScene {
       }
     };
     this.handleWheel = (ev: WheelEvent) => {
+      this.sceneDirty = true;
       if (this.cameraMode === 'chase' && !this.userOrbiting) {
-        // Zoom cleanly in chase mode without detaching auto-follow
+        // Zoom cleanly in chase mode without detaching auto-follow (OrbitControls.enableZoom is disabled in auto-chase)
         const factor = ev.deltaY > 0 ? 1.08 : 0.925;
         this.chaseDist = THREE.MathUtils.clamp(this.chaseDist * factor, 0.85, 12.0);
         this.transitionActive = false;
       }
     };
     this.handlePointerCancel = () => {
+      this.orbitDragStart = null;
+      this.shiftDownPos = null;
+    };
+    this.handleWindowPointerUp = () => {
       this.orbitDragStart = null;
       this.shiftDownPos = null;
     };
@@ -2576,6 +2715,7 @@ export class DragonflyScene {
         // Visual sonar ping feedback on floor shader
         this.arena.floorUniforms.uPingPos.value.set(wx, wz);
         this.arena.floorUniforms.uPingAge.value = 0.0;
+        this.sceneDirty = true;
         this.onGroundWaypointClick([wx, alt, wz]);
       }
     };
@@ -2599,7 +2739,10 @@ export class DragonflyScene {
       for (const tex of this.textures.all) {
         tex.needsUpdate = true;
       }
+      this.flow.markTexturesDirty();
       this.shadowNeedsUpdate = true;
+      this.shadowForceImmediate = true;
+      this.sceneDirty = true;
       this.lastViewportW = 0;
       this.resize();
     };
@@ -2607,6 +2750,8 @@ export class DragonflyScene {
     canvas.addEventListener('pointermove', this.handlePointerMove);
     canvas.addEventListener('pointerup', this.handlePointerUp);
     canvas.addEventListener('pointercancel', this.handlePointerCancel);
+    window.addEventListener('pointerup', this.handleWindowPointerUp);
+    window.addEventListener('pointercancel', this.handleWindowPointerUp);
     canvas.addEventListener('wheel', this.handleWheel, { passive: true });
     canvas.addEventListener('dblclick', this.handleDblClick);
     canvas.addEventListener('webglcontextlost', this.handleContextLost);
@@ -2647,16 +2792,22 @@ export class DragonflyScene {
     const len = points?.length ?? 0;
     let sig = '';
     if (len >= 2) {
-      const p0 = points[0];
-      const pm = points[len >> 1];
-      const pn = points[len - 1];
-      sig = `${len}:${p0[0]},${p0[1]},${p0[2]}|${pm[0]},${pm[1]},${pm[2]}|${pn[0]},${pn[1]},${pn[2]}`;
+      // Sample up to 7 evenly distributed checkpoints so intermediate path edits never collide
+      const parts: string[] = [String(len)];
+      const nChecks = Math.min(7, len);
+      for (let k = 0; k < nChecks; k++) {
+        const idx = nChecks === 1 ? 0 : Math.round((k * (len - 1)) / (nChecks - 1));
+        const p = points[idx];
+        parts.push(`${p[0]},${p[1]},${p[2]}`);
+      }
+      sig = parts.join('|');
     }
     if (sig === this.lastRefPathSig) {
       this.arena.refPathLine.visible = this.showRefPath && len >= 2;
       return;
     }
     this.lastRefPathSig = sig;
+    this.sceneDirty = true;
 
     this.arena.refPathLine.geometry.dispose();
     if (len < 2) {
@@ -2679,6 +2830,7 @@ export class DragonflyScene {
   }
 
   public setGhostTrail(points: [number, number, number][] | null): void {
+    this.sceneDirty = true;
     this.arena.ghostLine.geometry.dispose();
     if (!points || points.length < 2) {
       this.arena.ghostLine.geometry = new THREE.BufferGeometry();
@@ -2728,12 +2880,111 @@ export class DragonflyScene {
     this.trailCount = 0;
     this.flatTrailView.count = 0;
     this.trailDirty = true;
+    this.sceneDirty = true;
     this.ribbonActive.length = 0;
     this.flow.clearFlightTrail();
     this.flow.resetVortexTrails();
   }
 
+  private clearKinematicBuffer(): void {
+    this.kinHead = 0;
+    this.kinCount = 0;
+    this.lastKinPushT = -1;
+  }
+
+  /**
+   * Ingest every incoming 100 Hz WS frame into a zero-GC 16-slot timestamp ring buffer
+   * so 60/120/144 Hz display renders resample uniformly at (now - 18 ms) with ZERO 3:2 stutter.
+   */
+  public pushKinematicSample(frame: SimFrame, wallMs = performance.now()): void {
+    if (!frame.running || frame.flight_phase === 'CRASHED') return;
+    if (this.kinCount > 0) {
+      const prevSlot = this.kinRing[(this.kinHead - 1 + KIN_BUF_CAP) % KIN_BUF_CAP];
+      if (frame.t === prevSlot.t) return;
+      const dist = Math.hypot(
+        frame.pos[0] - prevSlot.pos.x,
+        frame.pos[1] - prevSlot.pos.y,
+        frame.pos[2] - prevSlot.pos.z,
+      );
+      if (frame.t < prevSlot.t - 0.05 || dist > 1.25) {
+        this.clearKinematicBuffer();
+      }
+    }
+
+    const slot = this.kinRing[this.kinHead];
+    const hasPrev = this.kinCount > 0;
+    const prevSlot = hasPrev ? this.kinRing[(this.kinHead - 1 + KIN_BUF_CAP) % KIN_BUF_CAP] : null;
+    const dtSim = prevSlot ? THREE.MathUtils.clamp(frame.t - prevSlot.t, 0.001, 0.12) : 0.01;
+
+    slot.wallMs = prevSlot ? Math.max(wallMs, prevSlot.wallMs + 0.5) : wallMs;
+    slot.t = frame.t;
+    slot.pos.set(frame.pos[0], frame.pos[1], frame.pos[2]);
+    const [qw, qx, qy, qz] = frame.quat;
+    slot.quat.set(qx, qy, qz, qw).normalize();
+    if (prevSlot) {
+      slot.psiF = unwrapWingPhase(prevSlot.psiF, frame.psi_f, frame.f_act_hz, dtSim);
+      slot.psiH = unwrapWingPhase(prevSlot.psiH, frame.psi_h, frame.f_act_hz, dtSim);
+    } else {
+      slot.psiF = frame.psi_f;
+      slot.psiH = frame.psi_h;
+    }
+    slot.fActHz = frame.f_act_hz;
+    slot.airspeedMps = frame.telemetry.airspeed_mps;
+    slot.liftForeN = frame.telemetry.lift_fore_N;
+    slot.liftHindN = frame.telemetry.lift_hind_N;
+    const gePct = frame.physics?.ground_effect_pct ?? 0;
+    slot.geNorm = THREE.MathUtils.clamp((gePct - 1.2) / 22.0, 0, 1);
+    const wb = frame.structural?.wing_bend_deg;
+    for (let i = 0; i < 4; i++) {
+      slot.theta[i] = frame.theta_act_deg[i] ?? 0;
+      slot.bend[i] = wb?.[i] ?? 0;
+    }
+    slot.abd[0] = frame.abd_act_deg[0] ?? 0;
+    slot.abd[1] = frame.abd_act_deg[1] ?? 0;
+
+    this.kinHead = (this.kinHead + 1) % KIN_BUF_CAP;
+    if (this.kinCount < KIN_BUF_CAP) this.kinCount += 1;
+    this.lastKinPushT = frame.t;
+  }
+
+  private checkShadowDirtyFromCurrentRig(): boolean {
+    const p = this.rig.craftRoot.position;
+    const q = this.rig.craftRoot.quaternion;
+    const s = this.lastShadowSnap;
+    let dirty = !this.hasShadowSnap;
+    const eps = 1e-4;
+    if (
+      dirty ||
+      Math.abs(s[0] - p.x) > eps ||
+      Math.abs(s[1] - p.y) > eps ||
+      Math.abs(s[2] - p.z) > eps ||
+      Math.abs(s[3] - q.x) > eps ||
+      Math.abs(s[4] - q.y) > eps ||
+      Math.abs(s[5] - q.z) > eps ||
+      Math.abs(s[6] - q.w) > eps ||
+      Math.abs(s[7] - this.curKin.psiF) > 1e-3 ||
+      Math.abs(s[8] - this.curKin.psiH) > 1e-3 ||
+      Math.abs(s[9] - this.curAbd[0]) > 1e-2 ||
+      Math.abs(s[10] - this.curAbd[1]) > 1e-2 ||
+      Math.abs(s[11] - this.curTheta[0]) > 1e-2 ||
+      Math.abs(s[12] - this.curTheta[1]) > 1e-2 ||
+      Math.abs(s[13] - this.curTheta[2]) > 1e-2 ||
+      Math.abs(s[14] - this.curTheta[3]) > 1e-2
+    ) {
+      dirty = true;
+      s[0] = p.x; s[1] = p.y; s[2] = p.z;
+      s[3] = q.x; s[4] = q.y; s[5] = q.z; s[6] = q.w;
+      s[7] = this.curKin.psiF; s[8] = this.curKin.psiH;
+      s[9] = this.curAbd[0]; s[10] = this.curAbd[1];
+      s[11] = this.curTheta[0]; s[12] = this.curTheta[1];
+      s[13] = this.curTheta[2]; s[14] = this.curTheta[3];
+      this.hasShadowSnap = true;
+    }
+    return dirty;
+  }
+
   public updateFromFrame(frame: SimFrame, isReplay = false): void {
+    this.isSimRunning = !isReplay && frame.running && frame.flight_phase !== 'CRASHED';
     if (frame.ref_path) {
       this.setReferencePath(frame.ref_path);
     }
@@ -2755,20 +3006,26 @@ export class DragonflyScene {
     if (didReset) {
       // Clear both flight trail & vortex ribbons so resets never draw a straight streak across the arena
       this.clearTrails();
+      this.clearKinematicBuffer();
     }
     this.lastCraftPos.set(px, py, pz);
     this.hasLastCraftPos = true;
 
-    // 2) Full Kinematic Sub-Frame Interpolation (Pose + Wing Phase + Pitch + Abdomen)
+    // 2) Full Kinematic Sub-Frame Interpolation (18 ms timestamp-buffered OR fallback pairwise interpolation)
     const nowWall = performance.now();
     const sh = frame.servo_health;
     for (let i = 0; i < 4; i++) this.curServoHealth[i] = sh[i] ?? 1;
     this.curKin.strips = frame.strips;
     this.curKin.showCpMap = this.showCpMap;
+    this.curGeNorm = THREE.MathUtils.clamp(((frame.physics?.ground_effect_pct ?? 0) - 1.2) / 22.0, 0, 1);
 
     const wb = frame.structural?.wing_bend_deg;
     if (!didReset && !isReplay && this.hasInitialFrame && frame.running && simStepped) {
-      // Snapshot current rendered pose & kinematics as interpolation origin (zero backward jump)
+      // Ensure latest frame is present in timestamp jitter ring even if caller didn't invoke pushKinematicSample
+      if (frame.t !== this.lastKinPushT) {
+        this.pushKinematicSample(frame, nowWall);
+      }
+      // Also update fallback endpoints using forward-aware wing phase unwrapping (V-P1-02)
       this.prevPosePos.copy(this.rig.craftRoot.position);
       this.prevPoseQuat.copy(this.rig.craftRoot.quaternion);
       this.prevKin.t = this.curKin.t;
@@ -2776,6 +3033,8 @@ export class DragonflyScene {
       this.prevKin.psiH = this.curKin.psiH;
       this.prevKin.fActHz = this.curKin.fActHz;
       this.prevKin.airspeedMps = this.curKin.airspeedMps;
+      this.prevKin.liftForeN = this.curKin.liftForeN ?? 0;
+      this.prevKin.liftHindN = this.curKin.liftHindN ?? 0;
       for (let i = 0; i < 4; i++) {
         this.prevKin.theta[i] = this.curTheta[i];
         this.prevKin.bend[i] = this.curBend[i];
@@ -2783,15 +3042,16 @@ export class DragonflyScene {
       this.prevKin.abd[0] = this.curAbd[0];
       this.prevKin.abd[1] = this.curAbd[1];
 
-      // Set target pose & 2*pi-unwrapped kinematic endpoints (wings deformed once in render(), not twice!)
       const [qw, qx, qy, qz] = frame.quat;
       this.targetPosePos.set(px, py, pz);
-      this.targetPoseQuat.set(qx, qy, qz, qw);
+      this.targetPoseQuat.set(qx, qy, qz, qw).normalize();
       this.targetKin.t = frame.t;
-      this.targetKin.psiF = unwrapAngleNear(this.prevKin.psiF, frame.psi_f);
-      this.targetKin.psiH = unwrapAngleNear(this.prevKin.psiH, frame.psi_h);
+      this.targetKin.psiF = unwrapWingPhase(this.prevKin.psiF, frame.psi_f, frame.f_act_hz, simDt);
+      this.targetKin.psiH = unwrapWingPhase(this.prevKin.psiH, frame.psi_h, frame.f_act_hz, simDt);
       this.targetKin.fActHz = frame.f_act_hz;
       this.targetKin.airspeedMps = frame.telemetry.airspeed_mps;
+      this.targetKin.liftForeN = frame.telemetry.lift_fore_N;
+      this.targetKin.liftHindN = frame.telemetry.lift_hind_N;
       for (let i = 0; i < 4; i++) {
         this.targetKin.theta[i] = frame.theta_act_deg[i] ?? 0;
         this.targetKin.bend[i] = wb?.[i] ?? 0;
@@ -2804,7 +3064,12 @@ export class DragonflyScene {
       this.poseElapsedS = 0;
       this.poseInterpActive = true;
       this.shadowNeedsUpdate = true;
+      this.sceneDirty = true;
+      this.lastFrameWallMs = nowWall;
     } else {
+      if (!frame.running || isReplay || didReset) {
+        this.clearKinematicBuffer();
+      }
       this.rig.updateFromFrame(frame, this.showCpMap);
       this.prevPosePos.copy(this.rig.craftRoot.position);
       this.targetPosePos.copy(this.rig.craftRoot.position);
@@ -2815,6 +3080,8 @@ export class DragonflyScene {
       this.prevKin.psiH = this.targetKin.psiH = this.curKin.psiH = frame.psi_h;
       this.prevKin.fActHz = this.targetKin.fActHz = this.curKin.fActHz = frame.f_act_hz;
       this.prevKin.airspeedMps = this.targetKin.airspeedMps = this.curKin.airspeedMps = frame.telemetry.airspeed_mps;
+      this.prevKin.liftForeN = this.targetKin.liftForeN = this.curKin.liftForeN = frame.telemetry.lift_fore_N;
+      this.prevKin.liftHindN = this.targetKin.liftHindN = this.curKin.liftHindN = frame.telemetry.lift_hind_N;
       for (let i = 0; i < 4; i++) {
         const th = frame.theta_act_deg[i] ?? 0;
         const bn = wb?.[i] ?? 0;
@@ -2824,12 +3091,18 @@ export class DragonflyScene {
       this.prevKin.abd[0] = this.targetKin.abd[0] = this.curAbd[0] = frame.abd_act_deg[0] ?? 0;
       this.prevKin.abd[1] = this.targetKin.abd[1] = this.curAbd[1] = frame.abd_act_deg[1] ?? 0;
       this.poseInterpActive = false;
-      if (simStepped || didReset || isReplay) {
+
+      // Pose/kinematics dirty check catches paused trigger_stall & paused replay exit cleanly (V-P1-04)
+      const rigChanged = this.checkShadowDirtyFromCurrentRig();
+      if (rigChanged || simStepped || didReset || isReplay) {
         this.shadowNeedsUpdate = true;
         this.shadowForceImmediate = true;
+        this.sceneDirty = true;
+      }
+      if (simStepped) {
+        this.lastFrameWallMs = nowWall;
       }
     }
-    this.lastFrameWallMs = nowWall;
     this.arena.floorUniforms.uOrigin.value.set(
       this.rig.craftRoot.position.x,
       this.rig.craftRoot.position.z,
@@ -2844,15 +3117,17 @@ export class DragonflyScene {
       this.lastYawRad = frame.euler_deg[2] * DEG2RAD;
     }
 
-    // Snap camera cleanly on first frame or sim reset/teleport
+    // Snap camera cleanly on first frame (including ground-start altitude!) or sim reset/teleport
     if (!this.hasInitialFrame || didReset) {
       this.camDelta.subVectors(this.targetPosePos, this.smoothTarget);
       this.smoothTarget.copy(this.targetPosePos);
       this.controls.target.copy(this.smoothTarget);
-      if (this.hasInitialFrame) {
-        this.camera.position.add(this.camDelta);
-      }
+      this.camera.position.add(this.camDelta);
+      this.camera.position.y = Math.max(0.45, this.camera.position.y);
+      this.smoothChaseYaw = this.lastYawRad;
+      this.chaseYawInit = true;
       this.hasInitialFrame = true;
+      this.sceneDirty = true;
     }
 
     // 4) Target Waypoint Beacon, Ground Reticle, Drop-Line & Ground Effect Cushion
@@ -2894,10 +3169,12 @@ export class DragonflyScene {
     const trailOptsChanged =
       this.trailColorMode !== this.lastTrailColorMode || this.showTrails !== this.lastShowTrails;
     const camShiftedForTrail = this.camera.position.distanceToSquared(this.lastBillboardCamPos) > 0.0025;
+    let didRebuildTrailBillboard = !this.showTrails;
     if (trailMoved || didReset || trailOptsChanged || this.trailDirty || (this.showTrails && camShiftedForTrail)) {
       this.lastTrailColorMode = this.trailColorMode;
       this.lastShowTrails = this.showTrails;
       this.trailDirty = false;
+      this.sceneDirty = true;
       if (this.showTrails) {
         this.ribbonActive.length = 0;
         const sampleCount = this.trailCount;
@@ -2917,13 +3194,16 @@ export class DragonflyScene {
           writeScalarColor(norm, slot.color);
           this.ribbonActive.push(slot);
         }
-        this.flow.updateFlightTrailRibbon(this.camera, this.ribbonActive, true);
+        const needGroundTrack = trailMoved || didReset || trailOptsChanged;
+        this.flow.updateFlightTrailRibbon(this.camera, this.ribbonActive, true, needGroundTrack);
+        didRebuildTrailBillboard = true;
       } else {
-        this.flow.updateFlightTrailRibbon(this.camera, this.ribbonActive, false);
+        this.flow.updateFlightTrailRibbon(this.camera, this.ribbonActive, false, false);
+        didRebuildTrailBillboard = true;
       }
     }
 
-    // 7) Thermal Column, Wing Force Vectors, Vortex Ribbons & Wind Streamlines
+    // 7) Thermal Column, Wing Force Vectors (data cached; applied in render() after interpolation!), Vortex & Wind
     const advanceFlow = !isReplay && (frame.running || simStepped);
     this.flow.updateThermal(
       Boolean(frame.physics?.thermal_on),
@@ -2951,21 +3231,18 @@ export class DragonflyScene {
         this.wingThrusts[w] = thrust;
         this.wingStalled[w] = stCnt >= 3;
       }
-      this.flow.updateWingVectors(
-        true,
-        this.rig.wingVectorOrigins,
-        this.wingLifts,
-        this.wingThrusts,
-        this.wingStalled,
-        this.rig.craftRoot.quaternion,
-      );
+      this.hasVectorData = true;
     } else {
+      this.hasVectorData = false;
+    }
+    // Non-interpolated frames update vectors immediately; interpolated frames re-sync in render() after rig update!
+    if (!this.poseInterpActive) {
       this.flow.updateWingVectors(
-        false,
+        this.showVectors && this.hasVectorData,
         this.rig.wingVectorOrigins,
-        this.zero4,
-        this.zero4,
-        this.false4,
+        this.hasVectorData ? this.wingLifts : this.zero4,
+        this.hasVectorData ? this.wingThrusts : this.zero4,
+        this.hasVectorData ? this.wingStalled : this.false4,
         this.rig.craftRoot.quaternion,
       );
     }
@@ -2996,8 +3273,11 @@ export class DragonflyScene {
       );
     }
 
-    this.billboardsFreshThisFrame = true;
-    this.lastBillboardCamPos.copy(this.camera.position);
+    // V-P1-03: Only mark billboards fresh & advance lastBillboardCamPos when trail billboard actually rebuilt!
+    if (didRebuildTrailBillboard) {
+      this.billboardsFreshThisFrame = true;
+      this.lastBillboardCamPos.copy(this.camera.position);
+    }
     if (!isReplay) this.lastSimT = frame.t;
   }
 
@@ -3060,16 +3340,28 @@ export class DragonflyScene {
     this.smoothTarget.lerp(this.rig.craftRoot.position, targetLerp);
 
     if (this.cameraMode === 'fpv') {
-      // Horizon-stabilized optical-head FPV (mimicking real dragonfly ocellar gaze stabilization)
+      // Horizon-stabilized optical-head FPV with gimbal-safe up vector (no 180 deg flip at vertical pitch)
       this.rig.craftRoot.updateMatrixWorld();
       this.headWorld.set(0, 0.052 * VIS_SCALE, 0.215 * VIS_SCALE).applyMatrix4(this.rig.craftRoot.matrixWorld);
       this.lookWorld.set(0, 0.025 * VIS_SCALE, 2.4).applyMatrix4(this.rig.craftRoot.matrixWorld);
-      this.camera.up.set(0, 1, 0);
+      this.fpvForward.set(0, 0, 1).applyQuaternion(this.rig.craftRoot.quaternion).normalize();
+      this.fpvBodyUp.set(0, 1, 0).applyQuaternion(this.rig.craftRoot.quaternion).normalize();
+      const poleBlend = THREE.MathUtils.smoothstep(Math.abs(this.fpvForward.y), 0.78, 0.96);
+      this.fpvUp.copy(this.worldUp).lerp(this.fpvBodyUp, poleBlend);
+      // Gram-Schmidt orthogonalize up against gaze direction
+      const proj = this.fpvUp.dot(this.fpvForward);
+      this.fpvUp.addScaledVector(this.fpvForward, -proj);
+      if (this.fpvUp.lengthSq() < 1e-6) this.fpvUp.copy(this.fpvBodyUp);
+      else this.fpvUp.normalize();
+
+      this.camera.up.copy(this.fpvUp);
       this.camera.position.copy(this.headWorld);
       this.controls.target.copy(this.lookWorld);
       this.controls.enabled = false;
     } else {
       this.controls.enabled = true;
+      // Disable OrbitControls wheel zoom during auto-chase so chaseDist zoom never fights OrbitControls
+      this.controls.enableZoom = !(this.cameraMode === 'chase' && !this.userOrbiting);
       this.camera.up.set(0, 1, 0);
 
       if (this.transitionActive) {
@@ -3090,15 +3382,25 @@ export class DragonflyScene {
         this.controls.target.copy(this.smoothTarget);
         if (p >= 1) this.transitionActive = false;
       } else if (this.cameraMode === 'chase' && !this.userOrbiting) {
-        const distBack = this.chaseDist;
+        // Spherical yaw + radius interpolation orbits smoothly around the craft (zero 180 deg thorax clipping!)
+        const camLerp = 1 - Math.exp(-5.4 * dt);
+        if (!this.chaseYawInit) {
+          this.smoothChaseYaw = this.lastYawRad;
+          this.smoothChaseDist = this.chaseDist;
+          this.chaseYawInit = true;
+        } else {
+          const unwrappedTargetYaw = unwrapAngleNear(this.smoothChaseYaw, this.lastYawRad);
+          this.smoothChaseYaw += (unwrappedTargetYaw - this.smoothChaseYaw) * camLerp;
+          this.smoothChaseDist += (this.chaseDist - this.smoothChaseDist) * Math.min(1, camLerp * 1.4);
+        }
+        const distBack = this.smoothChaseDist;
         const heightOff = Math.max(0.42, distBack * 0.35);
         this.desPos.set(
-          this.smoothTarget.x - Math.sin(this.lastYawRad) * distBack,
+          this.smoothTarget.x - Math.sin(this.smoothChaseYaw) * distBack,
           Math.max(0.55, this.smoothTarget.y + heightOff),
-          this.smoothTarget.z - Math.cos(this.lastYawRad) * distBack,
+          this.smoothTarget.z - Math.cos(this.smoothChaseYaw) * distBack,
         );
-        const camLerp = 1 - Math.exp(-5.4 * dt);
-        this.camera.position.lerp(this.desPos, camLerp);
+        this.camera.position.copy(this.desPos);
         this.controls.target.copy(this.smoothTarget);
       } else {
         this.camDelta.subVectors(this.smoothTarget, this.controls.target);
@@ -3131,6 +3433,7 @@ export class DragonflyScene {
   }
 
   public setCameraPreset(preset: CameraPreset): void {
+    this.sceneDirty = true;
     const leavingFpv = this.cameraMode === 'fpv' && preset !== 'fpv';
     this.cameraMode = preset;
     if (this.userOrbiting) {
@@ -3151,6 +3454,9 @@ export class DragonflyScene {
     if (preset === 'chase') {
       this.transitionActive = false;
       this.chaseDist = 2.38;
+      this.smoothChaseDist = 2.38;
+      this.smoothChaseYaw = this.lastYawRad;
+      this.chaseYawInit = true;
       if (leavingFpv) {
         // Jump cleanly behind tail when exiting FPV rather than zooming out from inside the head
         const distBack = this.chaseDist;
@@ -3215,6 +3521,65 @@ export class DragonflyScene {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
+    this.sceneDirty = true;
+  }
+
+  /** Sample the 18 ms timestamp jitter buffer cleanly (returns true if rig was updated from buffer). */
+  private sampleKinematicJitterBuffer(nowMs: number): boolean {
+    if (!this.isSimRunning || this.kinCount < 2) return false;
+    const renderT = nowMs - RENDER_DELAY_MS;
+    const oldestIdx = (this.kinHead - this.kinCount + KIN_BUF_CAP) % KIN_BUF_CAP;
+    const newestIdx = (this.kinHead - 1 + KIN_BUF_CAP) % KIN_BUF_CAP;
+    const oldest = this.kinRing[oldestIdx];
+    const newest = this.kinRing[newestIdx];
+
+    let slotA = oldest;
+    let slotB = newest;
+    let alpha = 1.0;
+
+    if (renderT <= oldest.wallMs) {
+      slotA = oldest;
+      slotB = oldest;
+      alpha = 0.0;
+    } else if (renderT >= newest.wallMs) {
+      slotA = newest;
+      slotB = newest;
+      alpha = 1.0;
+    } else {
+      // Find bracketing pair [slotA, slotB] spanning renderT
+      for (let k = 0; k < this.kinCount - 1; k++) {
+        const a = this.kinRing[(oldestIdx + k) % KIN_BUF_CAP];
+        const b = this.kinRing[(oldestIdx + k + 1) % KIN_BUF_CAP];
+        if (renderT >= a.wallMs && renderT <= b.wallMs) {
+          slotA = a;
+          slotB = b;
+          const span = Math.max(0.1, b.wallMs - a.wallMs);
+          alpha = THREE.MathUtils.clamp((renderT - a.wallMs) / span, 0, 1);
+          break;
+        }
+      }
+    }
+
+    this.rig.craftRoot.position.lerpVectors(slotA.pos, slotB.pos, alpha);
+    this.rig.craftRoot.quaternion.slerpQuaternions(slotA.quat, slotB.quat, alpha);
+    this.rig.craftRoot.updateMatrixWorld(true);
+
+    this.curKin.t = slotA.t + (slotB.t - slotA.t) * alpha;
+    this.curKin.psiF = slotA.psiF + (slotB.psiF - slotA.psiF) * alpha;
+    this.curKin.psiH = slotA.psiH + (slotB.psiH - slotA.psiH) * alpha;
+    this.curKin.fActHz = slotA.fActHz + (slotB.fActHz - slotA.fActHz) * alpha;
+    this.curKin.airspeedMps = slotA.airspeedMps + (slotB.airspeedMps - slotA.airspeedMps) * alpha;
+    this.curKin.liftForeN = slotA.liftForeN + (slotB.liftForeN - slotA.liftForeN) * alpha;
+    this.curKin.liftHindN = slotA.liftHindN + (slotB.liftHindN - slotA.liftHindN) * alpha;
+    this.curGeNorm = slotA.geNorm + (slotB.geNorm - slotA.geNorm) * alpha;
+    for (let i = 0; i < 4; i++) {
+      this.curTheta[i] = slotA.theta[i] + (slotB.theta[i] - slotA.theta[i]) * alpha;
+      this.curBend[i] = slotA.bend[i] + (slotB.bend[i] - slotA.bend[i]) * alpha;
+    }
+    this.curAbd[0] = slotA.abd[0] + (slotB.abd[0] - slotA.abd[0]) * alpha;
+    this.curAbd[1] = slotA.abd[1] + (slotB.abd[1] - slotA.abd[1]) * alpha;
+    this.rig.updateKinematics(this.curKin);
+    return true;
   }
 
   public render(): void {
@@ -3222,10 +3587,20 @@ export class DragonflyScene {
     const now = performance.now();
     const dt = THREE.MathUtils.clamp((now - this.lastRenderMs) * 0.001, 0.001, 0.05);
     this.lastRenderMs = now;
-    this.ambientTime += dt;
 
-    // Smooth 60/120/144 Hz full-kinematic interpolation (pose + 2*pi-unwrapped wings + pitch + abdomen)
-    if (this.poseInterpActive) {
+    // Detect overlay toggle changes immediately even when paused
+    const overlaySig = `${this.showVectors ? 1 : 0}${this.showWind ? 1 : 0}${this.showVortex ? 1 : 0}${this.showCpMap ? 1 : 0}${this.showTrails ? 1 : 0}${this.showRefPath ? 1 : 0}:${this.trailColorMode}`;
+    if (overlaySig !== this.lastOverlaySig) {
+      this.lastOverlaySig = overlaySig;
+      this.sceneDirty = true;
+    }
+
+    // 1) Full-kinematic sub-frame interpolation (18 ms timestamp jitter buffer -> uniform 60/120/144 Hz motion)
+    let interpolatedThisFrame = false;
+    if (this.sampleKinematicJitterBuffer(now)) {
+      interpolatedThisFrame = true;
+      this.shadowNeedsUpdate = true;
+    } else if (this.poseInterpActive) {
       this.poseElapsedS += dt;
       const alpha = Math.min(1, this.poseElapsedS / Math.max(0.008, this.frameIntervalS));
       this.rig.craftRoot.position.lerpVectors(this.prevPosePos, this.targetPosePos, alpha);
@@ -3237,6 +3612,8 @@ export class DragonflyScene {
       this.curKin.psiH = this.prevKin.psiH + (this.targetKin.psiH - this.prevKin.psiH) * alpha;
       this.curKin.fActHz = this.prevKin.fActHz + (this.targetKin.fActHz - this.prevKin.fActHz) * alpha;
       this.curKin.airspeedMps = this.prevKin.airspeedMps + (this.targetKin.airspeedMps - this.prevKin.airspeedMps) * alpha;
+      this.curKin.liftForeN = this.prevKin.liftForeN + (this.targetKin.liftForeN - this.prevKin.liftForeN) * alpha;
+      this.curKin.liftHindN = this.prevKin.liftHindN + (this.targetKin.liftHindN - this.prevKin.liftHindN) * alpha;
       for (let i = 0; i < 4; i++) {
         this.curTheta[i] = this.prevKin.theta[i] + (this.targetKin.theta[i] - this.prevKin.theta[i]) * alpha;
         this.curBend[i] = this.prevKin.bend[i] + (this.targetKin.bend[i] - this.prevKin.bend[i]) * alpha;
@@ -3244,55 +3621,116 @@ export class DragonflyScene {
       this.curAbd[0] = this.prevKin.abd[0] + (this.targetKin.abd[0] - this.prevKin.abd[0]) * alpha;
       this.curAbd[1] = this.prevKin.abd[1] + (this.targetKin.abd[1] - this.prevKin.abd[1]) * alpha;
       this.rig.updateKinematics(this.curKin);
+      interpolatedThisFrame = true;
+      this.shadowNeedsUpdate = true;
+      if (alpha >= 1) this.poseInterpActive = false;
+    }
 
-      // Keep spatial guides & floor spotlight locked to interpolated craft root (zero lead/lag detachment)
+    if (interpolatedThisFrame) {
+      // V-P1-01: Sync force vectors, vortex heads & spatial guides AFTER interpolated rig kinematics (zero 1-frame lag!)
       const cx = this.rig.craftRoot.position.x;
       const cy = this.rig.craftRoot.position.y;
       const cz = this.rig.craftRoot.position.z;
       this.arena.floorUniforms.uOrigin.value.set(cx, cz);
       this.arena.floorFootprint.position.set(cx, 0.015, cz);
+      this.arena.floorFootprint.scale.setScalar(THREE.MathUtils.clamp(0.75 + cy * 0.10, 0.75, 1.45));
+
+      const geNorm = this.curGeNorm;
+      this.arena.geDisk.visible = geNorm > 0.01;
       if (this.arena.geDisk.visible) {
         this.arena.geDisk.position.set(cx, 0.012, cz);
+        this.arena.geDisk.scale.setScalar(0.78 + geNorm * 0.45);
+        this.arena.geUniforms.uIntensity.value = geNorm;
       }
-      if (this.arena.plumbLine.visible) {
+
+      const topY = cy - 0.14;
+      const showPlumb = topY > 0.08;
+      this.arena.plumbLine.visible = showPlumb;
+      if (showPlumb) {
         const plumbArr = this.arena.plumbGeo.attributes.position.array as Float32Array;
-        plumbArr[0] = cx; plumbArr[1] = Math.max(0.02, cy - 0.14); plumbArr[2] = cz;
+        plumbArr[0] = cx; plumbArr[1] = topY; plumbArr[2] = cz;
         plumbArr[3] = cx; plumbArr[4] = 0.015; plumbArr[5] = cz;
         this.arena.plumbGeo.attributes.position.needsUpdate = true;
+        this.arena.plumbUniforms.uOpacity.value = 0.36 * THREE.MathUtils.smoothstep(cy, 0.16, 0.45);
       }
-      this.shadowNeedsUpdate = true;
-      if (alpha >= 1) this.poseInterpActive = false;
+
+      if (this.showVectors) {
+        this.flow.updateWingVectors(
+          this.hasVectorData,
+          this.rig.wingVectorOrigins,
+          this.hasVectorData ? this.wingLifts : this.zero4,
+          this.hasVectorData ? this.wingThrusts : this.zero4,
+          this.hasVectorData ? this.wingStalled : this.false4,
+          this.rig.craftRoot.quaternion,
+        );
+      }
+      if (this.showVortex) {
+        this.flow.syncVortexHeads(this.camera, this.rig.wingTipWorlds);
+      }
+      this.sceneDirty = true;
     }
 
     // Sync overlay visibility immediately even while physics is paused
     this.flow.vortexGroup.visible = this.showVortex;
     this.flow.trailGroup.visible = this.showTrails;
-    this.flow.vectorGroup.visible = this.showVectors;
+    this.flow.vectorGroup.visible = this.showVectors && this.hasVectorData;
     if (!this.showWind) this.flow.windGroup.visible = false;
     this.arena.refPathLine.visible =
       this.showRefPath && (this.arena.refPathLine.geometry.attributes.position?.count ?? 0) >= 2;
 
-    // Frame-rate-independent subtle ambient animations
-    if (this.arena.targetMarker.visible) {
-      this.arena.targetOuterRing.rotation.z = this.ambientTime * 0.65;
-      this.arena.targetInnerRing.rotation.z = -this.ambientTime * 1.15;
-      this.arena.targetCore.rotation.y = this.ambientTime * 1.4;
-      this.arena.targetCore.position.y = Math.sin(this.ambientTime * 3.2) * 0.016;
-    }
-    if (this.arena.geDisk.visible) {
-      this.arena.geUniforms.uTime.value = this.ambientTime;
-    }
-    if (this.arena.floorUniforms.uPingAge.value < 1.0) {
-      this.arena.floorUniforms.uPingAge.value += dt;
+    // Frame-rate-independent subtle ambient animations (pause cleanly when simulation is paused!)
+    const pingActive = this.arena.floorUniforms.uPingAge.value < 1.0;
+    if (this.isSimRunning || pingActive) {
+      this.ambientTime += dt;
+      if (this.isSimRunning && this.arena.targetMarker.visible) {
+        this.arena.targetOuterRing.rotation.z = this.ambientTime * 0.65;
+        this.arena.targetInnerRing.rotation.z = -this.ambientTime * 1.15;
+        this.arena.targetCore.rotation.y = this.ambientTime * 1.4;
+        this.arena.targetCore.position.y = Math.sin(this.ambientTime * 3.2) * 0.016;
+      }
+      if (this.isSimRunning && this.arena.geDisk.visible) {
+        this.arena.geUniforms.uTime.value = this.ambientTime;
+      }
+      if (pingActive) {
+        this.arena.floorUniforms.uPingAge.value += dt;
+        this.sceneDirty = true;
+      }
     }
 
     this.updateCameraAndShadow(dt);
 
     if (this.cameraMode !== 'fpv') {
       this.controls.update(dt);
+      // Keep camera safely above the test-bay floor even when inspecting underside (maxPolarAngle > pi/2)
+      if (this.camera.position.y < 0.08) {
+        this.camera.position.y = 0.08;
+      }
     } else {
       this.camera.lookAt(this.controls.target);
     }
+
+    const camMoved =
+      this.camera.position.distanceToSquared(this.lastCamPos) > 1e-8 ||
+      Math.abs(this.camera.quaternion.dot(this.lastCamQuat)) < 0.9999999;
+
+    // V-P1-04: Skip WebGL render completely when paused, camera stationary, no transition/ping, and nothing dirty!
+    const needRender =
+      this.isSimRunning ||
+      interpolatedThisFrame ||
+      this.transitionActive ||
+      pingActive ||
+      camMoved ||
+      this.sceneDirty ||
+      this.shadowNeedsUpdate;
+
+    if (!needRender) {
+      this.billboardsFreshThisFrame = false;
+      return;
+    }
+
+    this.lastCamPos.copy(this.camera.position);
+    this.lastCamQuat.copy(this.camera.quaternion);
+    this.sceneDirty = false;
 
     // Keep camera-facing trail/vortex/wind billboards aligned when orbiting (avoid duplicate same-frame rebuild)
     if (!this.billboardsFreshThisFrame && this.camera.position.distanceToSquared(this.lastBillboardCamPos) > 0.0025) {
@@ -3318,6 +3756,8 @@ export class DragonflyScene {
     this.canvas.removeEventListener('pointermove', this.handlePointerMove);
     this.canvas.removeEventListener('pointerup', this.handlePointerUp);
     this.canvas.removeEventListener('pointercancel', this.handlePointerCancel);
+    window.removeEventListener('pointerup', this.handleWindowPointerUp);
+    window.removeEventListener('pointercancel', this.handleWindowPointerUp);
     this.canvas.removeEventListener('wheel', this.handleWheel);
     this.canvas.removeEventListener('dblclick', this.handleDblClick);
     this.canvas.removeEventListener('webglcontextlost', this.handleContextLost);

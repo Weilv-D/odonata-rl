@@ -51,7 +51,7 @@ D:\WORKSPACE\Flydragon
 │   │                                  #   offline auxiliary physical estimator, CUDA Graph compilation
 │   ├── sysid/bench_sysid.py           # Wing-root servo FOPDT & 12-point tethered load-cell SysID
 │   ├── api/server.py                  # FastAPI + WebSocket real-time station, live policy hot-swap
-│   └── tests/                         # 39 unit, physics, SBUS/CRSF, classical, RL & console tests
+│   └── tests/                         # Full backend unit, physics, Rust parity, SBUS/CRSF, RL & WS tests
 ├── frontend/                          # Vite + TypeScript + Three.js Console V3 flight-test station
 │   ├── public/                        # Multi-res favicon.ico & vector favicon.svg
 │   └── src/
@@ -120,11 +120,11 @@ D:\WORKSPACE\Flydragon
 ## 4. Testing, Build & Full Reproducibility
 
 ```powershell
-# 1. Run all 39 backend unit, physics, SBUS/CRSF, classical, RL & Console V3 WebSocket tests
-.\.venv\Scripts\python.exe -m pytest backend/tests -v
+# 1. Run full backend & trajectory planner pytest verification suite
+.\.venv\Scripts\python.exe -m pytest backend/tests tests -v
 
-# 2. Rebuild frontend production bundle (Vite + TypeScript + Three.js)
-cd frontend; npm run build; cd ..
+# 2. Run frontend strict typecheck, Vitest suite & production bundle build (Vite + TypeScript + Three.js)
+cd frontend; npm run typecheck; npm test; npm run build; cd ..
 
 # 3. Reproduce physics calibration, tests, figures & LaTeX PDF (add -RunFullRL to retrain all 7 ablation runs)
 .\experiments\reproduce_all.ps1

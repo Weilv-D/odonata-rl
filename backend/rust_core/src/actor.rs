@@ -114,7 +114,12 @@ impl RustGruActor {
                 "actor dimensions must all be > 0",
             ));
         }
-        let obs_dim = frame_dim * history_len;
+        let mul = |a: usize, b: usize, ctx: &str| -> PyResult<usize> {
+            a.checked_mul(b).ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(format!("dimension overflow in {ctx}"))
+            })
+        };
+        let obs_dim = mul(frame_dim, history_len, "obs_dim")?;
         let ah_h1 = ah0_b.len();
         let ah_h2 = ah1_b.len();
         if ah_h1 == 0 || ah_h2 == 0 {
@@ -122,20 +127,24 @@ impl RustGruActor {
                 "actor_head hidden widths must be > 0",
             ));
         }
+        let gate_h = mul(3, hidden_size, "3*hidden_size")?;
+        let ah0_in = frame_dim.checked_add(latent_dim).ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err("dimension overflow in frame_dim+latent_dim")
+        })?;
         for (name, len, exp) in [
             ("rms_mean", rms_mean.len(), obs_dim),
             ("rms_var", rms_var.len(), obs_dim),
-            ("w_ih", w_ih.len(), 3 * hidden_size * frame_dim),
-            ("w_hh", w_hh.len(), 3 * hidden_size * hidden_size),
-            ("b_ih", b_ih.len(), 3 * hidden_size),
-            ("b_hh", b_hh.len(), 3 * hidden_size),
-            ("lp_w", lp_w.len(), latent_dim * hidden_size),
+            ("w_ih", w_ih.len(), mul(gate_h, frame_dim, "w_ih")?),
+            ("w_hh", w_hh.len(), mul(gate_h, hidden_size, "w_hh")?),
+            ("b_ih", b_ih.len(), gate_h),
+            ("b_hh", b_hh.len(), gate_h),
+            ("lp_w", lp_w.len(), mul(latent_dim, hidden_size, "lp_w")?),
             ("lp_b", lp_b.len(), latent_dim),
-            ("est_w", est_w.len(), est_dim * latent_dim),
+            ("est_w", est_w.len(), mul(est_dim, latent_dim, "est_w")?),
             ("est_b", est_b.len(), est_dim),
-            ("ah0_w", ah0_w.len(), ah_h1 * (frame_dim + latent_dim)),
-            ("ah1_w", ah1_w.len(), ah_h2 * ah_h1),
-            ("ah2_w", ah2_w.len(), action_dim * ah_h2),
+            ("ah0_w", ah0_w.len(), mul(ah_h1, ah0_in, "ah0_w")?),
+            ("ah1_w", ah1_w.len(), mul(ah_h2, ah_h1, "ah1_w")?),
+            ("ah2_w", ah2_w.len(), mul(action_dim, ah_h2, "ah2_w")?),
             ("ah2_b", ah2_b.len(), action_dim),
         ] {
             if len != exp {

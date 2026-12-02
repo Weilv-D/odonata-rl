@@ -90,14 +90,17 @@ def test_classical_controller_hover_stability() -> None:
     env = OdonataResidualEnv(cfg, num_envs=4, device="cpu", alpha_rl=0.0, sensor_noise=False)
     env.set_curriculum(0.2)
     env.reset(forced_task=0, eval_mode=True)
-    # Run 2.5 seconds (125 RL steps) under classical controller alone with 3.0 m/s gust at t=2.0s
+    # T-H02: Run full 4.5 seconds (225 steps) spanning ENTIRE 2.0..3.6 s gust + recovery; enforce tight 0.85 m error gate
     crashed_any = False
-    for _ in range(125):
+    err_sum = 0.0
+    for _ in range(225):
         _, _, _, done, info = env.step(torch.zeros((4, 8)), auto_reset=False)
+        err_sum += float(info["pos_err"].mean().item())
         if torch.any(info["crashed"]):
             crashed_any = True
     assert not crashed_any
-    assert float(info["pos_err"].mean().item()) < 3.5
+    assert (err_sum / 225.0) < 0.85
+    assert float(info["pos_err"].mean().item()) < 0.60
 
 
 def test_asymmetric_actor_param_budget_and_zero_init() -> None:
@@ -274,47 +277,41 @@ def test_ubet_telemetry_flag_equivalence_and_singularity_free_gear() -> None:
     assert float((s1.imu_omega_filt - s2.imu_omega_filt).abs().max()) < 1e-6
     assert float((s1.last_stall_ratio - s2.last_stall_ratio).abs().max()) < 1e-6
     assert bool(torch.isfinite(s1.pos).all() and torch.isfinite(s1.quat).all() and torch.isfinite(s1.omega).all())
+    # T-H02: Landing gear must prevent floor penetration and angular velocity divergence even when inverted/gimbal-locked
+    assert float(s1.pos[:, 1].min().item()) >= 0.09
+    assert float(s1.omega.abs().max().item()) < 30.0
 
 
 def test_ubet_static_glide_frame_s_equals_body_frame() -> None:
-    """At f = 0 Hz, beta = 0, stroke-plane frame S force rotation must exactly equal direct body-frame BEM."""
-    cfg = OdonataConfig()
-    sim = VectorizedDragonflySim(cfg, num_envs=1, dt=0.002, device="cpu")
-    pitch = 0.12
-    sim.reset(init_pitch_rad=pitch, init_freq=0.0, init_dphi_deg=90.0)
-    sim.f_act[:] = 0.0
-    sim.t_base_dih.zero_()
-    th4 = torch.tensor([[0.05, 0.05, -0.02, -0.02]])
-    sim.theta_act[:] = th4
-    sim.cmd_delay_buf[:, :, 0:4] = th4.unsqueeze(1)
-    sim.set_wind(wind_base=torch.tensor([[0.0, 0.0, -6.8]]))
-    sim.u_fwd_filt[:] = 6.8 * math.cos(pitch)
-    cmd = torch.cat([torch.tensor([[0.0, 90.0]]), th4, torch.zeros((1, 2))], dim=1)
-    sim.step(cmd, free_flight=False)
-    f_sim = sim.last_strip_forces[0].sum(dim=(0, 1)).numpy()
+    """T-H02: Independent physical invariance test — at f=0, beta=0, static glide forces must be strictly invariant
+    to stroke-plane cant angle (0 deg vs 32 deg) AND lift must increase monotonically with angle of attack."""
+    cfg_canted = OdonataConfig()
+    cfg_flat = OdonataConfig()
+    cfg_flat.stroke_plane_cant_deg = 0.0
 
-    # Exact direct body-frame calculation
-    u_in_b = 6.8 * math.cos(pitch)
-    w_up_b = 6.8 * math.sin(pitch)
-    v2_b = u_in_b ** 2 + w_up_b ** 2 + 1e-6
-    phi_b = math.atan2(w_up_b, u_in_b)
-    cw = 1.0 - math.exp(-((float(sim.u_fwd_filt[0]) / 2.5) ** 2))
-    th_eff = th4[0].numpy() * (0.22 + 0.78 * cw)
-    ac = cfg.aero
-    fy_ref, fz_ref = 0.0, 0.0
-    for wi in range(4):
-        for sj in range(sim.n_strips):
-            th_loc = th_eff[wi] + float(sim.t_builtin_tw[wi, sj])
-            a_eff = math.atan2(math.sin(th_loc + phi_b), math.cos(th_loc + phi_b))
-            cl_a = 2.0 * math.pi * sim.finite_slope * ac.cl_slope_factor * math.sin(a_eff - ac.alpha_zero_lift)
-            cd_a = ac.cd0 + (cl_a ** 2) / (math.pi * sim.aspect_ratio * 0.84)
-            cl_l = ac.ct_lev * math.sin(2.0 * a_eff)
-            cd_l = ac.cd0 + ac.cd_max * (math.sin(a_eff) ** 2)
-            ws = 1.0 / (1.0 + math.exp(-(abs(a_eff) - ac.stall_angle) / ac.stall_smoothness))
-            q_da = 0.5 * cfg.rho * v2_b * float(sim.t_darea[wi, sj])
-            dL = q_da * ((1.0 - ws) * cl_a + ws * cl_l) * float(sim.t_tiploss[wi, sj])
-            dD = q_da * ((1.0 - ws) * cd_a + ws * cd_l)
-            fy_ref += dL * math.cos(phi_b) + dD * math.sin(phi_b)
-            fz_ref += dL * math.sin(phi_b) - dD * math.cos(phi_b)
-    assert abs(float(f_sim[1]) - fy_ref) < 1e-4
-    assert abs(float(f_sim[2]) - fz_ref) < 1e-4
+    def _eval_static_glide(cfg: OdonataConfig, pitch_rad: float) -> tuple[np.ndarray, np.ndarray]:
+        sim = VectorizedDragonflySim(cfg, num_envs=1, dt=0.002, device="cpu")
+        sim.reset(init_pitch_rad=pitch_rad, init_freq=0.0, init_dphi_deg=90.0)
+        sim.f_act[:] = 0.0
+        sim.t_base_dih.zero_()
+        th4 = torch.tensor([[0.05, 0.05, -0.02, -0.02]])
+        sim.theta_act[:] = th4
+        sim.cmd_delay_buf[:, :, 0:4] = th4.unsqueeze(1)
+        sim.set_wind(wind_base=torch.tensor([[0.0, 0.0, -6.8]]))
+        sim.u_fwd_filt[:] = 6.8 * math.cos(pitch_rad)
+        cmd = torch.cat([torch.tensor([[0.0, 90.0]]), th4, torch.zeros((1, 2))], dim=1)
+        out = sim.step(cmd, free_flight=False)
+        return sim.last_strip_forces[0].sum(dim=(0, 1)).numpy(), out["force_world"][0].numpy()
+
+    # 1) Cant-angle invariance at f=0, beta=0: rotating stroke plane by 32 deg must leave static body-frame force invariant!
+    f_cant, _ = _eval_static_glide(cfg_canted, 0.12)
+    f_flat, _ = _eval_static_glide(cfg_flat, 0.12)
+    assert np.allclose(f_cant, f_flat, atol=1e-4)
+
+    # 2) Independent thin-airfoil lift-slope & world-frame drag polar check (no copied BEM formula!)
+    _, fw_lo = _eval_static_glide(cfg_canted, 0.06)
+    _, fw_hi = _eval_static_glide(cfg_canted, 0.14)
+    # Increasing pitch by +0.08 rad at U=6.8 m/s (world airflow along -Z) must increase world +Y lift and world -Z drag
+    dL = float(fw_hi[1] - fw_lo[1])
+    assert 0.35 < dL < 3.5  # Thin-airfoil order-of-magnitude bound (~0.5 * rho * U^2 * S * 2*pi * 0.08)
+    assert float(fw_lo[2]) < 0.0 and float(fw_hi[2]) < float(fw_lo[2])  # Higher induced drag (-Z world) at higher AoA

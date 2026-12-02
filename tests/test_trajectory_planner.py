@@ -76,8 +76,15 @@ def test_closed_patrol_spline_passes_waypoints_and_obeys_friction_circle():
 
 
 def test_open_clamped_spline_starts_and_stops_cleanly_at_hover():
-    lim = AnisotropicLimits()
-    wps = [[0.0, 2.0, 0.0], [3.0, 2.6, 3.0], [6.0, 2.2, 1.0], [5.0, 1.8, -3.0]]
+    lim = AnisotropicLimits(
+        v_max_powered=3.2,
+        v_climb_max=1.1,
+        v_descent_max=0.6,
+        a_horiz_max=2.5,
+        a_climb_max=1.5,
+        a_descent_max=1.0,
+    )
+    wps = [[0.0, 2.0, 0.0], [3.0, 3.8, 3.0], [6.0, 1.8, 1.0], [5.0, 2.6, -3.0]]
     traj = SmoothSplineTrajectory(wps, closed=False, limits=lim, v_start=0.0, v_end=0.0)
 
     p0, v0, _, _ = traj.evaluate(0.0)
@@ -88,11 +95,16 @@ def test_open_clamped_spline_starts_and_stops_cleanly_at_hover():
     assert np.linalg.norm(vf) < 1e-3
     assert np.linalg.norm(af) < 1e-3
 
-    # Must pass near every intermediate waypoint
+    # Must pass near every intermediate waypoint AND strictly respect vertical/horizontal acceleration limits (B-P1-04 & T-H06)
     ts = np.linspace(0.0, traj.duration, 300)
-    pts = np.array([traj.evaluate(float(t))[0] for t in ts])
+    evals = [traj.evaluate(float(t)) for t in ts]
+    pts = np.array([e[0] for e in evals])
+    accs = np.array([e[2] for e in evals])
     for wp in wps:
         assert float(np.min(np.linalg.norm(pts - np.asarray(wp), axis=1))) < 0.08
+    assert float(np.max(accs[:, 1])) <= lim.a_climb_max * 1.15
+    assert float(np.max(-accs[:, 1])) <= lim.a_descent_max * 1.15
+    assert float(np.max(np.hypot(accs[:, 0], accs[:, 2]))) <= lim.a_horiz_max * 1.15
 
 
 def test_virtual_time_lag_guard_chain_rule_and_yaw_singularity_protection():
@@ -142,21 +154,34 @@ def test_stadium_envelope_exact_velocity_consistency():
 
 
 def test_closed_loop_ground_takeoff_to_waypoint_patrol_no_crash():
-    """Directly reproduces user's second CSV failure (ground takeoff -> waypoint patrol at alpha_RL=1.0)."""
+    """T-H06 FIX: Full 8.0 s (800 frames at 100 Hz) seeded closed-loop takeoff -> waypoint patrol regression."""
+    import torch
+
+    torch.manual_seed(42)
     sess = LiveDigitalTwinSession()
     sess.handle_message({"type": "set_params", "alpha_rl": 1.0, "infinite_battery": True})
     sess.handle_message({"type": "reset", "ground_start": True})
     sess.handle_message({"type": "set_patrol", "enabled": True})
 
     errs, rolls, hspds, pwrs = [], [], [], []
-    for _ in range(400):  # 8.0 s covers full takeoff + smooth transition + patrol legs
+    reached_flying = False
+    dist_traveled = 0.0
+    prev_pos = None
+    for _ in range(800):  # Exact 8.0 s at 100 Hz covers takeoff + smooth transition + patrol cruise legs
         p = sess.step_and_pack()
         assert p["flight_phase"] != "CRASHED", f"Crashed at t={p['t']}: {p['crash_reason']}"
+        if p["flight_phase"] == "FLYING":
+            reached_flying = True
+        if prev_pos is not None:
+            dist_traveled += math.dist(prev_pos, p["pos"])
+        prev_pos = list(p["pos"])
         errs.append(p["telemetry"]["pos_err_m"])
         rolls.append(abs(p["euler_deg"][1]))
         hspds.append(math.hypot(p["vel"][0], p["vel"][2]))
         pwrs.append(p["telemetry"]["power_W"])
 
+    assert reached_flying
+    assert dist_traveled > 5.0  # Actually flew patrol cruise legs (not stuck in takeoff)
     assert float(np.mean(errs)) < 0.45
     assert float(np.max(rolls)) < 45.0
     assert float(np.max(hspds)) < 4.8
@@ -164,13 +189,16 @@ def test_closed_loop_ground_takeoff_to_waypoint_patrol_no_crash():
 
 
 def test_high_speed_entry_rth_bounded_duration():
-    """P0-01 regression guard: high initial speed v0 > v_max must NOT cause >500s flyaway duration."""
+    """P0-01 & T-H06 regression guard: high initial speed v0 > v_max has bounded duration, overshoot & entry accel."""
     lim = AnisotropicLimits(v_max_powered=3.0, v_climb_max=1.1, v_descent_max=0.6, a_horiz_max=2.5)
     traj = MinimumJerkTrajectory([0.0, 2.0, 0.0], [4.5, 0.0, 0.0], [0.0, 2.0, 0.0], limits=lim)
     assert 1.5 < traj.duration < 25.0
     ts = np.linspace(0.0, traj.duration, 150)
-    pts = np.array([traj.evaluate(float(t))[0] for t in ts])
+    evals = [traj.evaluate(float(t)) for t in ts]
+    pts = np.array([e[0] for e in evals])
+    accs = np.array([e[2] for e in evals])
     assert float(np.max(np.linalg.norm(pts[:, [0, 2]], axis=1))) < 20.0
+    assert float(np.max(np.hypot(accs[:, 0], accs[:, 2]))) <= lim.a_horiz_max * 1.15
     pf, vf, af = traj.evaluate(traj.duration)
     assert np.linalg.norm(pf - np.array([0.0, 2.0, 0.0])) < 1e-3
     assert np.linalg.norm(vf) < 1e-3

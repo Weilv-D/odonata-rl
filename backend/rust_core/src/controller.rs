@@ -251,7 +251,15 @@ impl RustClassicalController {
                 "n_u and n_f must be >= 2",
             ));
         }
-        let nf_grid = _n_u * n_f;
+        let nf_grid = _n_u.checked_mul(n_f).ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err("n_u * n_f overflow")
+        })?;
+        let b_grid_exp = nf_grid.checked_mul(30).ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err("b_grid size overflow")
+        })?;
+        let y0_grid_exp = nf_grid.checked_mul(5).ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err("y0_grid size overflow")
+        })?;
         for (name, len, exp) in [
             ("u_grid", u_grid.len(), _n_u),
             ("f_grid", f_grid.len(), n_f),
@@ -263,8 +271,8 @@ impl RustClassicalController {
             ("coll_grid", coll_grid.len(), nf_grid),
             ("dp_grid", dp_grid.len(), nf_grid),
             ("pitch_grid", pitch_grid.len(), nf_grid),
-            ("b_grid", b_grid.len(), nf_grid * 30),
-            ("y0_grid", y0_grid.len(), nf_grid * 5),
+            ("b_grid", b_grid.len(), b_grid_exp),
+            ("y0_grid", y0_grid.len(), y0_grid_exp),
             ("slope_d_l_df", slope_d_l_df.len(), nf_grid),
             ("slope_d_t_df", slope_d_t_df.len(), nf_grid),
             ("slope_d_m_df", slope_d_m_df.len(), nf_grid),
@@ -279,9 +287,31 @@ impl RustClassicalController {
                 )));
             }
         }
+        if !u_grid.iter().all(|v| v.is_finite()) || !u_grid.windows(2).all(|w| w[1] > w[0]) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "u_grid must be finite and strictly ascending",
+            ));
+        }
+        if !f_grid.iter().all(|v| v.is_finite()) || !f_grid.windows(2).all(|w| w[1] > w[0]) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "f_grid must be finite and strictly ascending",
+            ));
+        }
         if glide_scalars.len() < 10 || ctrl_params.len() < 55 {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "glide_scalars (>=10) or ctrl_params (>=55) length insufficient",
+            ));
+        }
+        if !(ctrl_params[0].is_finite() && ctrl_params[0] > 0.0)
+            || !(ctrl_params[1].is_finite() && ctrl_params[1] > 0.0)
+            || !inertia.iter().all(|&v| v.is_finite() && v > 0.0)
+            || !(ctrl_params[25].is_finite() && ctrl_params[25] > 0.0) // kd_pitch
+            || !(ctrl_params[27].is_finite() && ctrl_params[27] > 0.0) // kd_roll
+            || !(ctrl_params[29].is_finite() && ctrl_params[29] > 0.0) // kd_yaw
+            || !(ctrl_params[42].is_finite() && ctrl_params[42] > 0.0) // notch_q
+        {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "control_dt, mass, inertia, kd_*, and notch_q must be finite and > 0",
             ));
         }
         let mut b_glide = [[0.0f32; 6]; 5];
@@ -860,10 +890,10 @@ impl RustClassicalController {
         (cmd, trim_out)
     }
 
-    #[pyo3(signature = (quat, omega, throttle_unit, pitch_stick, roll_stick, yaw_stick, dphi_deg, glide=false, disarmed=false, vel=None))]
+    #[pyo3(signature = (quat, omega, throttle_unit, pitch_stick, roll_stick, yaw_stick, dphi_deg, glide=false, disarmed=false, vel=None, update_latch=true, flap_freq=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn compute_stabilize_rc_action(
-        &self,
+        &mut self,
         quat: [f32; 4],
         omega: [f32; 3],
         throttle_unit: f32,
@@ -874,6 +904,8 @@ impl RustClassicalController {
         glide: bool,
         disarmed: bool,
         vel: Option<[f32; 3]>,
+        update_latch: bool,
+        flap_freq: Option<f32>,
     ) -> ([f32; 8], [f32; 8]) {
         if disarmed {
             let mut out = [0.0f32; 8];
@@ -885,19 +917,24 @@ impl RustClassicalController {
         let sp = pitch_up.sin();
         let cr = roll_right.cos();
         let sr = roll_right.sin();
-        let rates = euler_rates_from_omega(omega, pitch_up, roll_right);
-        let (pitch_rate, yaw_rate, roll_rate) = (rates[0], rates[1], rates[2]);
+        let raw_rates = euler_rates_from_omega(omega, pitch_up, roll_right);
 
         let f_cmd = if glide {
             0.0
         } else {
             clampf(throttle_unit * self.freq_max, 0.0, self.freq_max)
         };
+        let is_glide = glide || f_cmd < 0.25;
+        let f_for_notch = flap_freq.unwrap_or(if is_glide { 0.0 } else { f_cmd });
+        let filt_rates = self.filter_rates(raw_rates, update_latch, f_for_notch);
+        let (pitch_rate, yaw_rate, roll_rate) = (filt_rates[0], filt_rates[1], filt_rates[2]);
+        if update_latch {
+            self.f_notch = if is_glide { 0.0 } else { f_cmd };
+        }
         let u_h = match vel {
             Some(v) => (v[0] * yaw_left.sin() + v[2] * yaw_left.cos()).max(0.0),
             None => 0.0,
         };
-        let is_glide = glide || f_cmd < 0.25;
         let (f_lo, f_hi) = self.freq_bounds(u_h);
         let (mut coll_t, mut dp_trim, mut pitch_t) =
             self.lookup_trim(u_h, clampf(f_cmd, f_lo, f_hi));

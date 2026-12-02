@@ -13,7 +13,13 @@ import torch
 from backend.aero.config import OdonataConfig, DEG2RAD
 from backend.aero.ubet_sim import VectorizedDragonflySim, euler_to_quat_yxz
 from backend.control.base_model import IdentifiedPlant
-from backend.control.classical_controller import ClassicalDragonflyController, FlightGoal, _solve_spd4
+from backend.control.classical_controller import (
+    ClassicalDragonflyController,
+    FlightGoal,
+    _solve_spd2,
+    _solve_spd3,
+    _solve_spd4,
+)
 from backend.rl.env import OdonataResidualEnv
 from backend.rl.ppo import load_policy_checkpoint
 
@@ -181,7 +187,7 @@ def test_glide_pitch_allocation_is_lift_neutral_in_the_plant() -> None:
     base4 = np.array(trim4)
     theta = np.stack([base4, base4 + du[0, 0:4].numpy(), base4 + equal.numpy()])
     fw, tau = _tether(cfg, [6.8] * 3, [mdl.glide_pitch] * 3, [0.0] * 3, theta, 800)
-    assert tau[1, 0] - tau[0, 0] == pytest.approx(-0.02, abs=0.01)
+    assert tau[1, 0] - tau[0, 0] == pytest.approx(-0.02, abs=0.004)
     assert abs(fw[1, 1] - fw[0, 1]) < 0.03          # allocation keeps the glide lift
     assert fw[2, 1] - fw[0, 1] < -0.04              # equal fore/hind differential of the same moment loses lift
 
@@ -201,7 +207,12 @@ def test_allocation_residual_pass_redistributes_around_a_clipped_servo() -> None
     assert float(du[0, 0]) <= 1e-6
     assert abs(float(out[0, 3]) - 0.03) < 0.1 * 0.03
 
-    # Attitude-prioritized allocation (yaw_abd_only=True): huge lift demand must NEVER starve roll/pitch
+    # Production default (yaw_abd_only=True): pass-2 redistributes around clipped FL servo AND preserves roll/pitch under lift saturation
+    du_clip_prod = ctrl._allocate(plant.B, y, lo, hi_clip, yaw_abd_only=True)
+    out_clip_prod = torch.bmm(plant.B, du_clip_prod.unsqueeze(-1)).squeeze(-1)
+    assert float(du_clip_prod[0, 0]) <= 1e-6
+    assert abs(float(out_clip_prod[0, 3]) - 0.03) < 0.1 * 0.03
+
     y_sat = torch.tensor([[6.0, -0.02, 0.01, -0.05]])
     du_p = ctrl._allocate(plant.B, y_sat, -ctrl._lim6.unsqueeze(0), ctrl._lim6.unsqueeze(0), yaw_abd_only=True)
     out_p = torch.bmm(plant.B, du_p.unsqueeze(-1)).squeeze(-1)[0]
@@ -223,6 +234,14 @@ def test_integrators_reset_per_env_and_follow_alpha() -> None:
     assert float(i_v[0, 1]) > 0.05 and float(i_v[1, 1]) > 0.05
     assert float(i_v[2].abs().max()) == 0.0        # alpha = 1: integrator rate is zero
     assert float(ctrl._integ_pitch[2]) == 0.0
+
+    # T-H01: Switching a non-zero integrator from alpha=0 -> alpha=1 (integ_scale=0) must decay exponentially by t_relax!
+    iv0_before = float(i_v[0, 1].item())
+    ctrl.compute_action(pos, vel, quat, om, goal, integ_scale=torch.zeros(3))
+    iv0_after = float(ctrl._integ_v[0, 1].item())
+    expected_decay = math.exp(-ctrl.control_dt / ctrl.t_relax)
+    assert iv0_after == pytest.approx(iv0_before * expected_decay, rel=1e-2)
+
     ctrl.reset(torch.tensor([1]))
     assert float(i_v[1].abs().max()) == 0.0 and float(ctrl._integ_pitch[1]) == 0.0
     assert float(i_v[0, 1]) > 0.05                 # other environments untouched
@@ -308,12 +327,14 @@ def test_notch_filter_attenuates_flapping_frequency_and_bypasses_in_glide() -> N
 
 def test_inline_cholesky_matches_linalg_solve_and_yaw_cap_guards_singularity() -> None:
     torch.manual_seed(0)
-    A = torch.randn(16, 4, 6)
-    G = torch.bmm(A, A.transpose(1, 2)) + 0.05 * torch.eye(4).unsqueeze(0)
-    rhs = torch.randn(16, 4)
-    x_chol = _solve_spd4(G, rhs)
-    x_ref = torch.linalg.solve(G, rhs.unsqueeze(-1)).squeeze(-1)
-    assert torch.allclose(x_chol, x_ref, atol=1e-5, rtol=1e-4)
+    # Test all 3 production Cholesky solvers: _solve_spd2, _solve_spd3 (yaw_abd_only=True), and _solve_spd4
+    for n_dim, fn in [(2, _solve_spd2), (3, _solve_spd3), (4, _solve_spd4)]:
+        A = torch.randn(16, n_dim, 6)
+        G = torch.bmm(A, A.transpose(1, 2)) + 0.05 * torch.eye(n_dim).unsqueeze(0)
+        rhs = torch.randn(16, n_dim)
+        x_chol = fn(G, rhs)
+        x_ref = torch.linalg.solve(G, rhs.unsqueeze(-1)).squeeze(-1)
+        assert torch.allclose(x_chol, x_ref, atol=1e-5, rtol=1e-4)
 
     ctrl = ClassicalDragonflyController(_calibrated_cfg(), device="cpu")
     # Near U = 0.8 m/s roll-yaw collinearity singularity, large yaw demand is capped within wing budget
@@ -322,6 +343,12 @@ def test_inline_cholesky_matches_linalg_solve_and_yaw_cap_guards_singularity() -
     assert float(tau_capped.abs()[0]) < 0.04
     du = ctrl._allocate(plant.B, torch.tensor([[0.0, 0.0, float(tau_capped[0]), 0.0]]), -ctrl._lim6.unsqueeze(0), ctrl._lim6.unsqueeze(0))
     assert float(du[0, 0:4].abs().max()) <= ctrl.yaw_wing_budget_rad + 0.02
+
+    # B-P2-04: _sync_gain_tensors() must increment _gain_version so compiled CUDA graphs never hold stale gains
+    v0 = ctrl._gain_version
+    ctrl.kp_pos = (4.0, 6.0, 4.0)
+    ctrl._sync_gain_tensors()
+    assert ctrl._gain_version == v0 + 1
 
 
 def test_pure_residual_alpha_zero_and_glide_freq_mask() -> None:
@@ -372,29 +399,36 @@ def test_checkpoint_from_another_base_is_rejected(tmp_path: Path) -> None:
         load_policy_checkpoint(p, device="cpu")
 
 
-def test_partial_state_ids_preserves_last_trim_and_compiled_path() -> None:
-    """Partial env.reset(env_ids=slice) must update last_trim in-place without shrinking (B, 8) or breaking CUDA Graphs."""
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
-    B = 96
-    env = OdonataResidualEnv(OdonataConfig(), num_envs=B, device=dev, alpha_rl=0.0, sensor_noise=False)
-    if dev == "cuda":
-        env.sim._use_compile = True
-        env.base_ctrl._use_compile = True
+def test_partial_state_ids_preserves_last_trim_shape() -> None:
+    """Partial env.reset(env_ids=slice) must update last_trim in-place without shrinking (B, 8)."""
+    B = 32
+    env = OdonataResidualEnv(OdonataConfig(), num_envs=B, device="cpu", alpha_rl=0.0, sensor_noise=False)
     env.reset(forced_task=0, eval_mode=True)
-    act = torch.zeros((B, 8), device=dev)
+    act = torch.zeros((B, 8), device="cpu")
     env.step(act, auto_reset=False)
     assert env.base_ctrl.last_trim.shape == (B, 8)
-
-    # Partial reset on a 12-env subset (triggers compute_action with state_ids of length 12)
-    subset = torch.arange(0, 12, device=dev)
+    subset = torch.arange(0, 8, device="cpu")
     env.reset(env_ids=subset, forced_task=1, eval_mode=True)
     assert env.base_ctrl.last_trim.shape == (B, 8)
-
-    # Next full-batch step must keep compiled path intact (no silent fallback to eager!)
     env.step(act, auto_reset=False)
     assert env.base_ctrl.last_trim.shape == (B, 8)
-    if dev == "cuda":
-        assert env.sim._use_compile is True
-        assert env.base_ctrl._use_compile is True
-        assert env.sim._compile_mode_active == "cudagraphs"
-        assert env.base_ctrl._compile_mode_active == "cudagraphs"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for CUDA Graph compilation test")
+def test_partial_state_ids_preserves_cuda_graphs() -> None:
+    """T-H01: Explicit CUDA-only test (never silently skipped-as-PASS on CPU) verifying CUDA Graph persistence."""
+    B = 96
+    env = OdonataResidualEnv(OdonataConfig(), num_envs=B, device="cuda", alpha_rl=0.0, sensor_noise=False)
+    env.sim._use_compile = True
+    env.base_ctrl._use_compile = True
+    env.reset(forced_task=0, eval_mode=True)
+    act = torch.zeros((B, 8), device="cuda")
+    env.step(act, auto_reset=False)
+    subset = torch.arange(0, 12, device="cuda")
+    env.reset(env_ids=subset, forced_task=1, eval_mode=True)
+    env.step(act, auto_reset=False)
+    assert env.base_ctrl.last_trim.shape == (B, 8)
+    assert env.sim._use_compile is True
+    assert env.base_ctrl._use_compile is True
+    assert env.sim._compile_mode_active == "cudagraphs"
+    assert env.base_ctrl._compile_mode_active == "cudagraphs"

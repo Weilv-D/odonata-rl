@@ -197,6 +197,7 @@ class ClassicalDragonflyController:
         self._lim6 = torch.tensor([psm] * 4 + [apm, aym], dtype=torch.float32, device=dev)
         self._w_range = self._lim6 * self._lim6
         self._inertia = torch.tensor(cfg.inertia, dtype=torch.float32, device=dev)
+        self._gain_version: int = 0
         self._sync_gain_tensors()
         self._eye2 = torch.eye(2, dtype=torch.float32, device=dev)
         self._eye3 = torch.eye(3, dtype=torch.float32, device=dev)
@@ -229,7 +230,7 @@ class ClassicalDragonflyController:
         self._use_compile: bool = self.device.type == "cuda" and (num_envs is None or int(num_envs) >= 256)
         self._compile_force_mode: Optional[str] = None
         self._compile_mode_active: str = "eager"
-        self._compiled_action_kernels: Dict[Tuple[int, bool, bool, bool, bool, bool], Callable] = {}
+        self._compiled_action_kernels: Dict[tuple, Callable] = {}
         if num_envs is not None:
             self._ensure_state(int(num_envs), self.device)
 
@@ -239,6 +240,7 @@ class ClassicalDragonflyController:
         self._a_lo = torch.tensor([self.a_lo], dtype=torch.float32, device=dev)
         self._a_hi = torch.tensor([self.a_hi], dtype=torch.float32, device=dev)
         self._i_v_max = torch.tensor([self.i_v_max], dtype=torch.float32, device=dev)
+        self._gain_version += 1
 
     # ------------------------------------------------------------------ state
     def _ensure_state(self, b: int, dev: torch.device) -> None:
@@ -426,7 +428,16 @@ class ClassicalDragonflyController:
         use_vel_lpf: bool,
     ) -> Optional[Callable]:
         """Lazily build and compile a pure-functional CUDA Graph kernel for the 50 Hz base controller."""
-        key = (b, has_lookahead, enable_notch, enable_anti_windup, yaw_abd_only, use_vel_lpf)
+        key = (
+            b,
+            has_lookahead,
+            enable_notch,
+            enable_anti_windup,
+            yaw_abd_only,
+            use_vel_lpf,
+            round(float(self.control_dt), 6),
+            self._gain_version,
+        )
         cached = self._compiled_action_kernels.get(key)
         if cached is not None:
             return cached
@@ -540,10 +551,13 @@ class ClassicalDragonflyController:
             u_s = torch.where(fresh, u_h, sched_u_prev + (u_h - sched_u_prev) * min(1.0, dt / self.t_sched))
             c = mdl.cruise_blend(u_s)
             h = 1.0 - c
-            f_opt = mdl.interp_u(mdl.f_opt, u_s)
-            coll_opt = mdl.interp_u(mdl.coll_opt, u_s)
-            pitch_opt = mdl.interp_u(mdl.pitch_opt, u_s)
-            sched = mdl.sample(u_s, f_opt, w_g)
+            u_seg = mdl.segment_u(u_s)
+            f_bounds = mdl.freq_bounds(u_s, u_seg=u_seg)
+            f_lo, f_hi = f_bounds
+            f_opt = mdl.interp_u_seg(mdl.f_opt, u_seg[0], u_seg[1])
+            coll_opt = mdl.interp_u_seg(mdl.coll_opt, u_seg[0], u_seg[1])
+            pitch_opt = mdl.interp_u_seg(mdl.pitch_opt, u_seg[0], u_seg[1])
+            sched = mdl.sample(u_s, f_opt, w_g, u_seg=u_seg, f_bounds=f_bounds)
             dLdf = sched.dLdf.clamp(min=0.02)
             dTdf = sched.dTdf.clamp(min=0.02)
 
@@ -562,7 +576,6 @@ class ClassicalDragonflyController:
 
             f_y, f_z = m * a_up, m * a_fwd
             df_dem = h * f_y / dLdf + c * f_z / dTdf
-            f_lo, f_hi = mdl.freq_bounds(u_s)
             f_max_lim = torch.clamp(f_hi, max=float(self.cfg.freq_max))
             f_flap_0 = torch.clamp(f_opt + df_dem, f_lo, f_max_lim)
             y_L_est = f_y - (1.0 - w_g) * h * (f_flap_0 - f_opt) * dLdf
@@ -576,9 +589,9 @@ class ClassicalDragonflyController:
             clipped = df_dem_tot.abs() > 1e-6
             served = torch.where(clipped, df / torch.where(clipped, df_dem_tot, torch.ones_like(df_dem_tot)), torch.ones_like(df_dem_tot))
 
-            plant = mdl.sample(u_s, f_flap, w_g)
+            plant = mdl.sample(u_s, f_flap, w_g, u_seg=u_seg, f_bounds=f_bounds)
             dFdp = plant.dFdp.clamp(max=-0.3)
-            coll_g, dp_t, pitch_g = mdl.lookup_trim(u_s, f_flap)
+            coll_g, dp_t, pitch_g = mdl.lookup_trim(u_s, f_flap, u_seg=u_seg, f_bounds=f_bounds)
             pitch_fix = -plant.dTdc * (coll_opt - coll_g) / dFdp
             coll_f = h * coll_opt + c * coll_g
             pitch_f = h * (pitch_g + pitch_fix) + c * pitch_opt
@@ -874,10 +887,13 @@ class ClassicalDragonflyController:
             u_s = u_h
         c = mdl.cruise_blend(u_s)
         h = 1.0 - c
-        f_opt = mdl.interp_u(mdl.f_opt, u_s)
-        coll_opt = mdl.interp_u(mdl.coll_opt, u_s)
-        pitch_opt = mdl.interp_u(mdl.pitch_opt, u_s)
-        sched = mdl.sample(u_s, f_opt, w_g)
+        u_seg = mdl.segment_u(u_s)
+        f_bounds = mdl.freq_bounds(u_s, u_seg=u_seg)
+        f_lo, f_hi = f_bounds
+        f_opt = mdl.interp_u_seg(mdl.f_opt, u_seg[0], u_seg[1])
+        coll_opt = mdl.interp_u_seg(mdl.coll_opt, u_seg[0], u_seg[1])
+        pitch_opt = mdl.interp_u_seg(mdl.pitch_opt, u_seg[0], u_seg[1])
+        sched = mdl.sample(u_s, f_opt, w_g, u_seg=u_seg, f_bounds=f_bounds)
         dLdf = sched.dLdf.clamp(min=0.02)
         dTdf = sched.dTdf.clamp(min=0.02)
 
@@ -904,7 +920,6 @@ class ClassicalDragonflyController:
         # 5) Flap frequency: lift in hover, forward force in cruise, with collective-margin lift assist
         f_y, f_z = m * a_up, m * a_fwd
         df_dem = h * f_y / dLdf + c * f_z / dTdf
-        f_lo, f_hi = mdl.freq_bounds(u_s)
         f_max_lim = torch.minimum(f_hi, f_hi.new_tensor(self.cfg.freq_max))
         f_flap_0 = torch.clamp(f_opt + df_dem, f_lo, f_max_lim)
         # Spill excess positive lift into flap frequency before wing collective consumes attitude margin
@@ -921,9 +936,9 @@ class ClassicalDragonflyController:
         served = torch.where(clipped, df / torch.where(clipped, df_dem_tot, torch.ones_like(df_dem_tot)), torch.ones_like(df_dem_tot))
 
         # 6) Identified trim & effectiveness at current operating point
-        plant = mdl.sample(u_s, f_flap, w_g)
+        plant = mdl.sample(u_s, f_flap, w_g, u_seg=u_seg, f_bounds=f_bounds)
         dFdp = plant.dFdp.clamp(max=-0.3)
-        coll_g, dp_t, pitch_g = mdl.lookup_trim(u_s, f_flap)
+        coll_g, dp_t, pitch_g = mdl.lookup_trim(u_s, f_flap, u_seg=u_seg, f_bounds=f_bounds)
         pitch_fix = -plant.dTdc * (coll_opt - coll_g) / dFdp
         coll_f = h * coll_opt + c * coll_g
         pitch_f = h * (pitch_g + pitch_fix) + c * pitch_opt
@@ -1057,8 +1072,10 @@ class ClassicalDragonflyController:
         glide: bool = False,
         disarmed: bool = False,
         vel: Optional[torch.Tensor] = None,
+        update_latch: bool = True,
+        flap_freq: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Direct RC STABILIZE / GLIDE attitude controller sharing the unified sensing & model tables."""
+        """Direct RC STABILIZE / GLIDE attitude controller sharing the unified sensing, notch & model tables."""
         dev = quat.device
         b = quat.shape[0]
         mdl = self.model
@@ -1068,22 +1085,37 @@ class ClassicalDragonflyController:
             out[:, 1] = max(0.0, min(180.0, dphi_deg))
             return out
 
+        rows = torch.arange(b, device=dev)
         pitch_up, roll_right, yaw_left = quat_to_euler_yxz(quat)
         cp, sp = torch.cos(pitch_up), torch.sin(pitch_up)
         cr, sr = torch.cos(roll_right), torch.sin(roll_right)
-        pitch_rate, yaw_rate, roll_rate = self._euler_rates_from_omega(omega, pitch_up, roll_right)
+        pr_raw, yr_raw, rr_raw = self._euler_rates_from_omega(omega, pitch_up, roll_right)
+        raw_rates = torch.stack([pr_raw, yr_raw, rr_raw], dim=-1)
 
         f_cmd = torch.zeros((b,), dtype=torch.float32, device=dev) if glide else torch.full(
             (b,), max(0.0, min(self.cfg.freq_max, throttle_unit * self.cfg.freq_max)), dtype=torch.float32, device=dev
         )
+        is_glide_mask = (f_cmd < 0.25) if (not glide) else torch.ones((b,), dtype=torch.bool, device=dev)
+        f_for_notch = (
+            torch.where(is_glide_mask, torch.zeros_like(f_cmd), f_cmd)
+            if flap_freq is None
+            else flap_freq.to(dev).reshape(b)
+        )
+        filt_rates = self._filter_rates(raw_rates, rows, update_latch, f_for_notch)
+        pitch_rate, yaw_rate, roll_rate = filt_rates.unbind(-1)
+        if update_latch:
+            self._f_notch[rows] = torch.where(is_glide_mask, torch.zeros_like(f_cmd), f_cmd)
         if vel is None:
             u_h = torch.zeros((b,), dtype=torch.float32, device=dev)
         else:
             cy, sy = torch.cos(yaw_left), torch.sin(yaw_left)
             u_h = torch.clamp(vel[:, 0] * sy + vel[:, 2] * cy, min=0.0)
-        is_glide_mask = (f_cmd < 0.25) if (not glide) else torch.ones((b,), dtype=torch.bool, device=dev)
-        f_lo, f_hi = mdl.freq_bounds(u_h)
-        coll_t, dp_trim, pitch_t = mdl.lookup_trim(u_h, torch.minimum(torch.maximum(f_cmd, f_lo), f_hi))
+        u_seg = mdl.segment_u(u_h)
+        f_bounds = mdl.freq_bounds(u_h, u_seg=u_seg)
+        f_lo, f_hi = f_bounds
+        coll_t, dp_trim, pitch_t = mdl.lookup_trim(
+            u_h, torch.minimum(torch.maximum(f_cmd, f_lo), f_hi), u_seg=u_seg, f_bounds=f_bounds
+        )
         coll_t = torch.where(is_glide_mask, torch.full_like(coll_t, mdl.glide_coll), coll_t)
         dp_trim = torch.where(is_glide_mask, torch.full_like(dp_trim, mdl.glide_dp), dp_trim)
         pitch_t = torch.where(is_glide_mask, torch.full_like(pitch_t, mdl.glide_pitch), pitch_t)
