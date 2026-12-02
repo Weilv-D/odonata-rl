@@ -432,3 +432,11 @@ def test_partial_state_ids_preserves_cuda_graphs() -> None:
     assert env.base_ctrl._use_compile is True
     assert env.sim._compile_mode_active == "cudagraphs"
     assert env.base_ctrl._compile_mode_active == "cudagraphs"
+
+    # B-P1-04: Compiled CUDA Graph _step_compiled_fast() must track last_impact_vy & last_wing_stalled identically to eager step()
+    sim_e = env.sim
+    sim_e.reset(init_pos=torch.tensor([[0.0, 0.13, 0.0]] * B, device="cuda"), init_freq=0.0)
+    sim_e.vel[:, 1] = -4.0
+    sim_e.step(torch.zeros((B, 8), device="cuda"), free_flight=True, compute_telemetry=False, update_battery=False)
+    assert float(sim_e.last_impact_vy.min().item()) < -3.0
+    assert sim_e.last_wing_stalled.shape == (B, 4)

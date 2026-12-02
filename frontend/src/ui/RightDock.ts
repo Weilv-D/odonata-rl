@@ -95,6 +95,7 @@ export class RightDock {
 
   // Tab 2 refs
   private rdBattInf!: HTMLInputElement;
+  private battInfGuardUntil = 0;
   private afSoc!: HTMLElement;
   private afSocBar!: HTMLElement;
   private afVolt!: HTMLElement;
@@ -528,7 +529,10 @@ export class RightDock {
       this.sound.click(true);
     });
 
+    this.rdBattInf.addEventListener('click', () => this.rdBattInf.blur());
     this.rdBattInf.addEventListener('change', () => {
+      this.battInfGuardUntil = performance.now() + 260;
+      this.rdBattInf.blur();
       this.client.setInfiniteBattery(this.rdBattInf.checked);
       this.store.addLog('info', 'SYS', this.rdBattInf.checked ? '已切换至无限电量台架模式' : '已恢复 2S LiPo 真实耗电与低电迫降保护');
       this.store.showToast(this.rdBattInf.checked ? '已开启无限电量模式' : '已恢复真实电池耗电', 'info');
@@ -553,8 +557,10 @@ export class RightDock {
       this.sound.click();
     });
     this.q('#lab-replay-spd').addEventListener('change', (ev) => {
-      this.store.setReplaySpeed(Number((ev.target as HTMLSelectElement).value));
+      const sel = ev.target as HTMLSelectElement;
+      this.store.setReplaySpeed(Number(sel.value));
       this.sound.click();
+      sel.blur();
     });
     this.q('#lab-rec-clear').addEventListener('click', () => {
       this.store.clearRecording();
@@ -892,7 +898,9 @@ export class RightDock {
       // Tab 2: Powertrain (unified battery thresholds with TopBar & infinite-battery bench presentation)
       const pw = f.powertrain;
       const infBatt = Boolean(f.session?.infinite_battery);
-      this.rdBattInf.checked = infBatt;
+      if (performance.now() >= this.battInfGuardUntil) {
+        this.rdBattInf.checked = infBatt;
+      }
       setText(this.afSoc, infBatt ? '∞ (100%)' : `${pw.soc_pct.toFixed(1)}%`);
       const socNorm = infBatt ? 1.0 : Math.max(0, Math.min(1, pw.soc_pct / 100));
       this.setTransform(this.afSocBar, `scaleX(${socNorm.toFixed(3)})`);

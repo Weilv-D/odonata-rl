@@ -76,6 +76,52 @@ def test_rust_ubet_physics_parity() -> None:
     assert (sim_py.last_strip_forces - sim_rs.last_strip_forces).abs().max().item() < 1e-5
     assert sim_py.last_wing_stalled[0].tolist() == sim_rs.last_wing_stalled[0].tolist()
 
+    # T-H03: Tethered wind-tunnel (free_flight=False) numerical parity
+    sim_py_t = VectorizedDragonflySim(cfg, num_envs=1, dt=0.002, device="cpu")
+    sim_rs_t = VectorizedDragonflySim(cfg, num_envs=1, dt=0.002, device="cpu")
+    bridge_t = FastSimBridge(sim_rs_t)
+    from backend.aero.ubet_sim import euler_to_quat_yxz
+
+    q_teth = euler_to_quat_yxz(torch.tensor([0.34]), torch.tensor([0.08]), torch.tensor([0.0]))
+    sim_py_t.pos[0] = torch.tensor([0.0, 1.8, 0.0])
+    sim_py_t.quat[:] = q_teth
+    sim_py_t.vel.zero_()
+    sim_py_t.omega.zero_()
+    sim_py_t.set_wind(wind_base=torch.tensor([[0.0, 0.0, -6.0]]), turb_sigma=torch.tensor([0.0]))
+    sim_py_t.u_fwd_filt[0] = 6.0 * math.cos(0.34)
+    bridge_t.set_tethered_state([0.0, 1.8, 0.0], q_teth[0].tolist(), airspeed=6.0, body_pitch_rad=0.34)
+    cmd_t = torch.tensor([[11.0, 90.0, 0.16, 0.16, -0.04, -0.04, 0.02, -0.02]], dtype=torch.float32)
+    for i in range(40):
+        sim_py_t.step(cmd_t, free_flight=False, compute_telemetry=(i == 39), update_battery=False)
+    bridge_t.step_n(cmd_t[0].tolist(), 40, free_flight=False, compute_telemetry_last=True, update_battery=False, include_strips=True)
+    assert (sim_py_t.last_force_body - sim_rs_t.last_force_body).abs().max().item() < 1e-4
+    assert (sim_py_t.last_torque_body - sim_rs_t.last_torque_body).abs().max().item() < 1e-4
+    assert abs(sim_py_t.last_lift_total.item() - sim_rs_t.last_lift_total.item()) < 1e-4
+    assert (sim_py_t.last_strip_forces - sim_rs_t.last_strip_forces).abs().max().item() < 1e-4
+
+    # T-H03 & B-P1-03: Rust vs Python sanitize_nan_state() exact parity across pos, IMU, DR, faults & stalls
+    for s in (sim_py_t, sim_rs_t):
+        s.pos[0] = torch.tensor([float("nan"), float("nan"), float("inf")])
+        s.imu_accel_filt[0] = torch.tensor([float("nan"), float("nan"), float("nan")])
+        s.mass_scale[0] = float("nan")
+        s.aero_scale[0] = float("inf")
+        s.servo_health[0, 2] = float("nan")
+        s.last_wing_stalled[0] = True
+        s.last_strip_stalled[0] = True
+    bridge_t.sync_from_py()
+    sim_py_t.sanitize_nan_state()
+    bridge_t.rsim.sanitize_nan_state()
+    bridge_t.sync_to_py(include_strips=True)
+    assert (sim_py_t.pos - sim_rs_t.pos).abs().max().item() < 1e-6
+    assert abs(float(sim_rs_t.pos[0, 1].item()) - 1.5) < 1e-6
+    assert (sim_py_t.imu_accel_filt - sim_rs_t.imu_accel_filt).abs().max().item() < 1e-5
+    assert abs(float(sim_rs_t.imu_accel_filt[0, 1].item()) - cfg.gravity) < 1e-4
+    assert abs(float(sim_py_t.mass_scale[0].item()) - 1.0) < 1e-6
+    assert abs(float(sim_py_t.aero_scale[0].item()) - 1.0) < 1e-6
+    assert not any(sim_py_t.last_wing_stalled[0].tolist())
+    assert not any(sim_rs_t.last_wing_stalled[0].tolist())
+    assert not bool(sim_rs_t.last_strip_stalled[0].any().item())
+
 
 def test_rust_classical_controller_parity() -> None:
     cfg = OdonataConfig()
@@ -109,7 +155,7 @@ def test_rust_classical_controller_parity() -> None:
     assert max_err < 1e-4
 
     # Comprehensive Stabilize RC parity: normal, glide (f_cmd<0.25), yaw_abd_only at high bank, barrier pitch/roll, disarmed
-    from backend.aero.ubet_sim import euler_to_quat_yxz
+    from backend.aero.ubet_sim import euler_to_quat_yxz, quat_to_euler_yxz
 
     rc_cases = [
         (0.0, 0.25, 0.15, 0.65, 0.2, -0.15, 0.3, 95.0, False, False, False),
@@ -118,13 +164,19 @@ def test_rust_classical_controller_parity() -> None:
         (0.1, 0.78, -0.82, 0.80, -0.5, 0.6, 0.5, 160.0, False, False, False),  # envelope pitch/roll barriers
         (0.0, 0.10, 0.00, 0.50, 0.2, 0.2, 0.2, 180.0, False, True, False),     # disarmed
     ]
+    barrier_u_py = None
     for yaw_r, pitch_r, roll_r, thr, rc_p, rc_r, rc_y, dphi, glide, disarm, yaw_abd in rc_cases:
         ctrl_py.reset()
         ctrl_rs.reset()
         ctrl_py.yaw_abd_only = yaw_abd
         ctrl_rs.yaw_abd_only = yaw_abd
         case_bridge = FastControllerBridge(ctrl_rs)
-        q_c = euler_to_quat_yxz(torch.tensor([yaw_r]), torch.tensor([pitch_r]), torch.tensor([roll_r]))
+        # T-C02 FIX: euler_to_quat_yxz signature is (pitch_up, roll_right, yaw_left) — verify roundtrip!
+        q_c = euler_to_quat_yxz(torch.tensor([pitch_r]), torch.tensor([roll_r]), torch.tensor([yaw_r]))
+        p_chk, r_chk, y_chk = quat_to_euler_yxz(q_c)
+        assert abs(float(p_chk[0].item()) - pitch_r) < 1e-5
+        assert abs(float(r_chk[0].item()) - roll_r) < 1e-5
+        assert abs(float(y_chk[0].item()) - yaw_r) < 1e-5
         v_c = torch.tensor([[0.5, -0.2, 4.5 if glide else 1.8]])
         ff_c = torch.tensor([0.0 if (glide or disarm) else 12.5])
         # Step 6 sequential ticks with oscillating gyro rates to verify notch-filter parity too (B-P1-05)
@@ -138,6 +190,21 @@ def test_rust_classical_controller_parity() -> None:
                 q_c, w_c, thr, rc_p, rc_r, rc_y, dphi, glide=glide, disarmed=disarm, vel=v_c, flap_freq=ff_c
             )
             assert (u_rc_py - u_rc_rs).abs().max().item() < 1e-4
+            if abs(pitch_r - 0.78) < 1e-3 and k == 0:
+                barrier_u_py = u_rc_py.clone()
+
+    # Confirm Case 4 pitch barrier (0.78 rad > pitch_barrier_hi=0.72) genuinely adds nose-down authority vs 0.60 rad
+    assert barrier_u_py is not None
+    ctrl_py.reset()
+    q_lo = euler_to_quat_yxz(torch.tensor([0.60]), torch.tensor([-0.82]), torch.tensor([0.1]))
+    w_b0 = torch.tensor([[0.4, -0.5, 0.3]])
+    u_no_bar = ctrl_py.compute_stabilize_rc_action(
+        q_lo, w_b0, 0.80, -0.5, 0.6, 0.5, 160.0,
+        glide=False, disarmed=False, vel=torch.tensor([[0.5, -0.2, 1.8]]), flap_freq=torch.tensor([12.5]),
+    )
+    fore_minus_hind_bar = float((barrier_u_py[0, 2] + barrier_u_py[0, 3]) - (barrier_u_py[0, 4] + barrier_u_py[0, 5]))
+    fore_minus_hind_lo = float((u_no_bar[0, 2] + u_no_bar[0, 3]) - (u_no_bar[0, 4] + u_no_bar[0, 5]))
+    assert fore_minus_hind_bar < fore_minus_hind_lo - 0.05
 
 
 def test_rust_gru_actor_and_sensor_frame_parity() -> None:
@@ -180,19 +247,30 @@ def test_rust_gru_actor_and_sensor_frame_parity() -> None:
         assert (a_py[0] - torch.tensor(a_rs)).abs().max().item() < 1e-5
         assert (e_py[0] - torch.tensor(e_rs)).abs().max().item() < 1e-5
 
+
+def _find_compatible_gru_checkpoint() -> dict | None:
     pols = discover_policies()
-    gru_entry = next((p for p in pols if p["compatible"] and p["encoder"] == "gru" and p["path"]), None)
-    if gru_entry is not None:
-        policy = load_policy_checkpoint(Path(gru_entry["path"]), device=torch.device("cpu"))
-        r_actor = build_rust_gru_actor(policy)
-        assert r_actor is not None
-        torch.manual_seed(99)
-        for _ in range(15):
-            obs = torch.randn(1, policy.actor_obs_dim)
-            a_py, e_py = policy.act_deterministic_with_est(obs)
-            a_rs, e_rs = r_actor.act_deterministic_with_est(obs[0].tolist())
-            assert (a_py[0] - torch.tensor(a_rs)).abs().max().item() < 1e-5
-            assert (e_py[0] - torch.tensor(e_rs)).abs().max().item() < 1e-5
+    return next((p for p in pols if p["compatible"] and p["encoder"] == "gru" and p["path"]), None)
+
+
+@pytest.mark.skipif(
+    _find_compatible_gru_checkpoint() is None,
+    reason="No compatible trained GRU checkpoint found on disk",
+)
+def test_rust_gru_actor_real_checkpoint_parity() -> None:
+    """T-H02 FIX: Explicit skipif when checkpoints are absent (never silently absorbed as PASS)."""
+    gru_entry = _find_compatible_gru_checkpoint()
+    assert gru_entry is not None
+    policy = load_policy_checkpoint(Path(gru_entry["path"]), device=torch.device("cpu"))
+    r_actor = build_rust_gru_actor(policy)
+    assert r_actor is not None
+    torch.manual_seed(99)
+    for _ in range(15):
+        obs = torch.randn(1, policy.actor_obs_dim)
+        a_py, e_py = policy.act_deterministic_with_est(obs)
+        a_rs, e_rs = r_actor.act_deterministic_with_est(obs[0].tolist())
+        assert (a_py[0] - torch.tensor(a_rs)).abs().max().item() < 1e-5
+        assert (e_py[0] - torch.tensor(e_rs)).abs().max().item() < 1e-5
 
 
 def test_rust_fast_bridge_midflight_mutations_and_rebind() -> None:
@@ -341,49 +419,41 @@ def test_rust_input_validation_raises_value_error() -> None:
         float(ctrl_py.roll_barrier_rad), float(ctrl_py.pitch_barrier_hi), float(ctrl_py.pitch_barrier_lo),
         float(ctrl_py.glide_blend_tau),
     ]
-    bad_u_grid = mdl.u_grid.detach().cpu().reshape(-1).tolist()
-    bad_u_grid[1] = bad_u_grid[0]  # non-ascending!
+    # B-P1-03 & T-H03: RustUbetSim rejects zero mass_nom, zero inertia, zero batt_cap_mah, zero wake denom
+    valid_scalars = [1.0] * 47
+    for bad_idx in (11, 13, 23, 46):
+        sc_bad = list(valid_scalars)
+        sc_bad[bad_idx] = 0.0
+        with pytest.raises(ValueError):
+            odonata_fast.RustUbetSim(
+                8, 0.002, 1, 16,
+                [0.1]*32, [0.05]*32, [0.01]*32, [0.01]*32, [0.0]*32, [0.0]*32,
+                [0.0]*32, [0.0]*32, [0.0]*32, [0.5]*16,
+                [1.0]*4, [0.0]*4, [0.0]*4, [0.0]*4, [0.0]*4, [0.5]*4, [0.01]*4, [0.1]*4,
+                sc_bad, [1e-3, 2e-3, 1e-3], [0.01]*3, [0.01]*3, [1.0, 0.0, 0.0, 0.0, 0.0], 42,
+            )
     with pytest.raises(ValueError):
-        odonata_fast.RustClassicalController(
-            int(mdl.n_u), int(mdl.n_f), bad_u_grid,
-            mdl.f_grid.detach().cpu().reshape(-1).tolist(),
-            mdl.f_lo.detach().cpu().reshape(-1).tolist(),
-            mdl.f_hi.detach().cpu().reshape(-1).tolist(),
-            mdl.f_opt.detach().cpu().reshape(-1).tolist(),
-            mdl.coll_opt.detach().cpu().reshape(-1).tolist(),
-            mdl.dp_opt.detach().cpu().reshape(-1).tolist(),
-            mdl.pitch_opt.detach().cpu().reshape(-1).tolist(),
-            mdl.coll_grid.detach().cpu().reshape(-1).tolist(),
-            mdl.dp_grid.detach().cpu().reshape(-1).tolist(),
-            mdl.pitch_grid.detach().cpu().reshape(-1).tolist(),
-            mdl.B_grid.detach().cpu().reshape(-1).tolist(),
-            mdl.y0_grid.detach().cpu().reshape(-1).tolist(),
-            sg["dLift_df"].detach().cpu().reshape(-1).tolist(),
-            sg["dThrust_df"].detach().cpu().reshape(-1).tolist(),
-            sg["dPitchMoment_df"].detach().cpu().reshape(-1).tolist(),
-            sg["dLift_dpitch"].detach().cpu().reshape(-1).tolist(),
-            sg["dFwd_dpitch"].detach().cpu().reshape(-1).tolist(),
-            sg["dPitchMoment_dpitch"].detach().cpu().reshape(-1).tolist(),
-            mdl.B_glide.detach().cpu().reshape(-1).tolist(),
-            [float(x) for x in mdl.y0_glide.detach().cpu().tolist()],
-            glide_scalars, ctrl_params_valid,
-            [True, True, True],
-            [float(x) for x in ctrl_py._inertia.detach().cpu().tolist()],
-            [float(x) for x in ctrl_py._lim6.detach().cpu().tolist()],
-            [float(x) for x in ctrl_py._row_scale.detach().cpu().tolist()],
+        odonata_fast.RustUbetSim(
+            8, 0.002, 1, 16,
+            [0.1]*32, [0.05]*32, [0.01]*32, [0.01]*32, [0.0]*32, [0.0]*32,
+            [0.0]*32, [0.0]*32, [0.0]*32, [0.5]*16,
+            [1.0]*4, [0.0]*4, [0.0]*4, [0.0]*4, [0.0]*4, [0.5]*4, [0.01]*4, [0.1]*4,
+            valid_scalars, [1e-3, 0.0, 1e-3], [0.01]*3, [0.01]*3, [1.0, 0.0, 0.0, 0.0, 0.0], 42,
         )
-    bad_ctrl_params = list(ctrl_params_valid)
-    bad_ctrl_params[0] = 0.0  # control_dt <= 0!
-    with pytest.raises(ValueError):
-        odonata_fast.RustClassicalController(
+
+    # RustClassicalController constructor validation (B-P1-01 & T-H03):
+    # - coll_lift_assist_rad == 0.0 (index 42) is VALID and MUST succeed!
+    # - kd_yaw == 0 (index 31), notch_q == 0 (index 43), t_int == 0 (index 20), bad dp_opt len, equal dphi blend MUST raise ValueError!
+    def _make_rctrl(u_g=None, dp_o=None, gs_v=None, cp_v=None):
+        return odonata_fast.RustClassicalController(
             int(mdl.n_u), int(mdl.n_f),
-            mdl.u_grid.detach().cpu().reshape(-1).tolist(),
+            u_g if u_g is not None else mdl.u_grid.detach().cpu().reshape(-1).tolist(),
             mdl.f_grid.detach().cpu().reshape(-1).tolist(),
             mdl.f_lo.detach().cpu().reshape(-1).tolist(),
             mdl.f_hi.detach().cpu().reshape(-1).tolist(),
             mdl.f_opt.detach().cpu().reshape(-1).tolist(),
             mdl.coll_opt.detach().cpu().reshape(-1).tolist(),
-            mdl.dp_opt.detach().cpu().reshape(-1).tolist(),
+            dp_o if dp_o is not None else mdl.dp_opt.detach().cpu().reshape(-1).tolist(),
             mdl.pitch_opt.detach().cpu().reshape(-1).tolist(),
             mdl.coll_grid.detach().cpu().reshape(-1).tolist(),
             mdl.dp_grid.detach().cpu().reshape(-1).tolist(),
@@ -398,14 +468,36 @@ def test_rust_input_validation_raises_value_error() -> None:
             sg["dPitchMoment_dpitch"].detach().cpu().reshape(-1).tolist(),
             mdl.B_glide.detach().cpu().reshape(-1).tolist(),
             [float(x) for x in mdl.y0_glide.detach().cpu().tolist()],
-            glide_scalars, bad_ctrl_params,
+            gs_v if gs_v is not None else glide_scalars,
+            cp_v if cp_v is not None else ctrl_params_valid,
             [True, True, True],
             [float(x) for x in ctrl_py._inertia.detach().cpu().tolist()],
             [float(x) for x in ctrl_py._lim6.detach().cpu().tolist()],
             [float(x) for x in ctrl_py._row_scale.detach().cpu().tolist()],
         )
 
-    # Bad RustGruActor weight dimension must raise ValueError
+    # Valid zero coll_lift_assist_rad (index 42) must succeed (fails if B-P1-01 off-by-two bug returns!)
+    ok_zero_assist = list(ctrl_params_valid)
+    ok_zero_assist[42] = 0.0
+    assert _make_rctrl(cp_v=ok_zero_assist) is not None
+
+    bad_u_grid = mdl.u_grid.detach().cpu().reshape(-1).tolist()
+    bad_u_grid[1] = bad_u_grid[0]  # non-ascending!
+    with pytest.raises(ValueError):
+        _make_rctrl(u_g=bad_u_grid)
+    with pytest.raises(ValueError):
+        _make_rctrl(dp_o=[0.0])  # short dp_opt
+    bad_gs = list(glide_scalars)
+    bad_gs[9] = bad_gs[8]  # dphi_blend_end == dphi_blend_start -> div-by-zero
+    with pytest.raises(ValueError):
+        _make_rctrl(gs_v=bad_gs)
+    for bad_cp_idx in (0, 1, 20, 21, 25, 27, 29, 31, 37, 38, 43, 54):
+        bad_cp = list(ctrl_params_valid)
+        bad_cp[bad_cp_idx] = 0.0
+        with pytest.raises(ValueError):
+            _make_rctrl(cp_v=bad_cp)
+
+    # Bad RustGruActor weight dimension & negative rms_var must raise ValueError
     with pytest.raises(ValueError):
         odonata_fast.RustGruActor(
             41, 20, 64, 32, 8, 8, False,
@@ -414,6 +506,15 @@ def test_rust_input_validation_raises_value_error() -> None:
             [0.0], [0.0], [0.0], [0.0],
             [0.0], [0.0], [0.0], [0.0],
             [0.0], [0.0],
+        )
+    with pytest.raises(ValueError):
+        odonata_fast.RustGruActor(
+            2, 1, 2, 2, 2, 2, False,
+            [0.0, 0.0], [-0.5, 1.0],  # negative rms_var!
+            [0.0]*12, [0.0]*12, [0.0]*6, [0.0]*6,
+            [0.0]*4, [0.0]*2, [0.0]*4, [0.0]*2,
+            [0.0]*8, [0.0]*2, [0.0]*4, [0.0]*2,
+            [0.0]*4, [0.0]*2,
         )
 
 

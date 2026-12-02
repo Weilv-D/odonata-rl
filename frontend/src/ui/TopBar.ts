@@ -149,6 +149,7 @@ export class TopBar {
     this.selScale.addEventListener('change', () => {
       this.client.setTimeScale(Number(this.selScale.value));
       this.sound.click();
+      this.selScale.blur();
     });
     this.btnSfx.addEventListener('click', () => this.cb.onToggleSfx());
     this.btnZen.addEventListener('click', () => this.cb.onToggleZen());

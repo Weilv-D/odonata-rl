@@ -32,16 +32,28 @@ if (-not $needsBuild) {
     }
 }
 
-# Check whether native Rust extension (odonata_fast) is missing or older than backend/rust_core sources
+# Check whether native Rust extension binary (odonata_fast) is missing or older than backend/rust_core sources
 $rustCoreDir = ".\backend\rust_core"
 if (Test-Path "$rustCoreDir\Cargo.toml") {
     $rustSources = @()
     if (Test-Path "$rustCoreDir\src") {
         $rustSources += Get-ChildItem -Path "$rustCoreDir\src" -Recurse -File
     }
-    $rustSources += Get-Item "$rustCoreDir\Cargo.toml"
+    foreach ($manifest in @("$rustCoreDir\Cargo.toml", "$rustCoreDir\Cargo.lock")) {
+        if (Test-Path $manifest) {
+            $rustSources += Get-Item $manifest
+        }
+    }
     $latestRust = ($rustSources | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).LastWriteTimeUtc
-    $extPath = & $PY -c "import odonata_fast; print(odonata_fast.__file__)" 2>$null
+    $extPath = ""
+    try {
+        $probe = & $PY -c "import odonata_fast as m; sub = getattr(m, 'odonata_fast', m); print(getattr(sub, '__file__', '') or '')" 2>$null
+        if ($LASTEXITCODE -eq 0 -and $probe) {
+            $extPath = ($probe | Select-Object -First 1).Trim()
+        }
+    } catch {
+        $extPath = ""
+    }
     $rustNeedsBuild = $ForceBuild -or (-not $extPath) -or (-not (Test-Path $extPath)) -or ((Get-Item $extPath).LastWriteTimeUtc -lt $latestRust)
     if ($rustNeedsBuild) {
         $maturinExe = ".\.venv\Scripts\maturin.exe"
@@ -79,8 +91,9 @@ $url = "http://127.0.0.1:$Port"
 Write-Host "Starting ODONATA-M200 Digital Twin & 8-CH RC Console at $url" -ForegroundColor Green
 Write-Host "Press Ctrl+C to stop." -ForegroundColor DarkGray
 
+$browserJob = $null
 if (-not $NoBrowser) {
-    Start-Job -ScriptBlock {
+    $browserJob = Start-Job -ScriptBlock {
         param($u)
         $health = "$u/api/health"
         for ($i = 0; $i -lt 40; $i++) {
@@ -95,7 +108,14 @@ if (-not $NoBrowser) {
                 # Server still starting
             }
         }
-    } -ArgumentList $url | Out-Null
+    } -ArgumentList $url
 }
 
-& $PY -m uvicorn backend.api.server:app --host 127.0.0.1 --port $Port
+try {
+    & $PY -m uvicorn backend.api.server:app --host 127.0.0.1 --port $Port
+} finally {
+    if ($null -ne $browserJob) {
+        Stop-Job $browserJob -ErrorAction SilentlyContinue | Out-Null
+        Remove-Job $browserJob -Force -ErrorAction SilentlyContinue | Out-Null
+    }
+}

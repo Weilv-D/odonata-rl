@@ -279,14 +279,15 @@ def test_session_safety_and_edge_cases() -> None:
     decoded2 = orjson.loads(orjson.dumps(f_nan2))
     _assert_no_unexpected_nulls(decoded2, "frame2")
 
-    # Tethered wind-tunnel aero force NaN overflow is also caught by finiteness guard (B-P0-03)
+    # T-H01 FIX: Tethered wind-tunnel NaN overflow caught end-to-end via step_and_pack() (no private helper call!)
     sess_wt_nan = LiveDigitalTwinSession()
     sess_wt_nan.handle_message({"type": "set_manual_preset", "preset": "hover"})
     sess_wt_nan.step_and_pack()
-    sess_wt_nan.env.sim.last_force_body[0, 1] = float("nan")
-    sess_wt_nan._check_crash_and_battery()
-    assert sess_wt_nan.flight_phase == "CRASHED"
-    _assert_no_unexpected_nulls(orjson.loads(orjson.dumps(sess_wt_nan.step_and_pack())), "wt_nan")
+    sess_wt_nan.env.sim.aero_scale[0] = float("nan")
+    f_wt_nan = sess_wt_nan.step_and_pack()
+    assert f_wt_nan["flight_phase"] == "CRASHED"
+    assert "NaN" in f_wt_nan["crash_reason"]
+    _assert_no_unexpected_nulls(orjson.loads(orjson.dumps(f_wt_nan)), "wt_nan")
 
 
 def test_discover_policies_rejects_nonpositive_obs_dim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -485,15 +486,18 @@ def test_alpha_override_reasons_lifecycle_stall_and_rc_hardware_guard() -> None:
             break
     assert "LANDING" in phases_seen and "IDLE" in phases_seen
 
-    # RC CH8 rth near home also transitions cleanly into LANDING -> IDLE
+    # T-H05 FIX: RC CH8 rth near home transitions cleanly into LANDING -> IDLE with active heartbeat (NOT Failsafe!)
     sess.handle_message({"type": "set_params", "primary_mode": "rc"})
     sess.handle_message({"type": "reset", "task_id": 0})
     sess.env.sim.pos[0] = torch.tensor([0.1, 0.25, 0.1])
     sess.env.sim.vel[0] = torch.tensor([0.0, 0.0, 0.0])
     sess._patch_fast_sim()
     sess.handle_message({"type": "rc_input", "arm_state": "rth", "flight_mode": "pos_hold"})
-    for _ in range(250):
+    for step_i in range(250):
+        if step_i % 10 == 0:
+            sess.handle_message({"type": "rc_heartbeat"})
         fr_rc = sess.step_and_pack()
+        assert fr_rc["rc"]["failsafe"] is False
         if fr_rc["flight_phase"] == "IDLE":
             break
     assert fr_rc["flight_phase"] == "IDLE"
@@ -544,3 +548,105 @@ def test_alpha_override_reasons_lifecycle_stall_and_rc_hardware_guard() -> None:
     assert abs(sess.alpha_rl - 0.3) < 1e-4
     sess.handle_message({"type": "rc_input", "alpha_switch": 1.0, "alpha_switch_explicit": True, "source": "virtual"})
     assert abs(sess.alpha_rl - 1.0) < 1e-4
+
+    # B-P2-05: NaN alpha_switch in RCState.update_from_normalized must safely clamp to 1000 us (never 2000!)
+    from backend.control.rc_protocol import RCState
+
+    rc_nan = RCState()
+    rc_nan.update_from_normalized(alpha_switch=float("nan"))
+    assert rc_nan.pwm[5] == 1000
+
+    # B-P2-01: Swapping battery or enabling infinite_battery during low-batt auto-LANDING restores FLYING,
+    # whereas manual LANDING (not triggered by low battery) stays LANDING!
+    sess_lb = LiveDigitalTwinSession()
+    sess_lb.handle_message({"type": "reset", "task_id": 0})
+    cap_lb = float(sess_lb.env.sim.batt_cap_mah)
+    sess_lb.env.sim.batt_mah_used[0] = 0.99 * cap_lb
+    sess_lb.env.sim.batt_soc[0] = 0.01
+    sess_lb._patch_fast_sim()
+    f_lb = sess_lb.step_and_pack()
+    assert f_lb["flight_phase"] == "LANDING"
+    assert f_lb["session"]["low_batt_landing"] is True
+    sess_lb.handle_message({"type": "reset_battery"})
+    f_recov = sess_lb.step_and_pack()
+    assert f_recov["flight_phase"] == "FLYING"
+    assert f_recov["session"]["low_batt_landing"] is False
+
+    # Manual landing + reset_battery must NOT cancel user's manual landing
+    sess_lb.handle_message({"type": "flight_action", "action": "land"})
+    sess_lb.step_and_pack()
+    assert sess_lb.flight_phase == "LANDING"
+    sess_lb.handle_message({"type": "reset_battery"})
+    assert sess_lb.flight_phase == "LANDING"
+
+    # B-P2-02: set_params(run_mode="timed") from manual wind-tunnel / rc must cleanly enter autonomous free flight
+    sess_tm = LiveDigitalTwinSession()
+    sess_tm.handle_message({"type": "set_manual_preset", "preset": "cruise"})
+    assert sess_tm.control_mode == "manual" and sess_tm.free_flight is False
+    sess_tm.handle_message({"type": "set_params", "run_mode": "timed"})
+    assert sess_tm.run_mode == "timed"
+    assert sess_tm.free_flight is True
+    assert sess_tm.control_mode in ("residual_rl", "classical")
+
+
+def test_ws_async_policy_hotswap_nonblocking_and_generation_safe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """B-P1-02 & T-G02: Slow off-lock policy load MUST NOT block emergency_kill in _receiver(),
+    and a stale slow policy load finishing after select_policy('classical') MUST NOT overwrite classical."""
+    import threading
+    import time
+
+    import backend.api.server as srv
+
+    load_started = threading.Event()
+    release_load = threading.Event()
+    orig_prepare = LiveDigitalTwinSession.prepare_policy_load
+
+    def _slow_prepare(self: LiveDigitalTwinSession, pid: str, force_refresh: bool = False):
+        if pid == "run:slow_mock":
+            load_started.set()
+            release_load.wait(timeout=5.0)
+            return {
+                "pid": "run:slow_mock",
+                "auto": False,
+                "catalog": self.available_policies,
+                "entry": {"id": "run:slow_mock", "label": "Slow Mock", "base_mode": "residual"},
+                "policy": self.policy,
+                "fast_actor": self._fast_actor,
+                "error": "",
+            }
+        return orig_prepare(self, pid, force_refresh=force_refresh)
+
+    monkeypatch.setattr(LiveDigitalTwinSession, "prepare_policy_load", _slow_prepare)
+    client = TestClient(srv.app)
+    with client.websocket_connect("/ws/sim") as ws:
+        ws.receive_json()
+        # 1) Start a blocked slow policy load in background worker thread
+        ws.send_json({"type": "select_policy", "policy_id": "run:slow_mock"})
+        assert load_started.wait(timeout=3.0), "Background policy load did not start"
+
+        # 2) While policy load is blocked, send emergency_kill -> MUST be processed IMMEDIATELY (non-blocking _receiver!)
+        ws.send_json({"type": "flight_action", "action": "emergency_kill"})
+        saw_kill = False
+        for _ in range(30):
+            f = ws.receive_json()
+            if f.get("alpha_override_reason") == "EMERGENCY_KILL":
+                saw_kill = True
+                break
+        assert saw_kill, "emergency_kill was blocked while background policy load was in flight!"
+
+        # 3) Switch to classical while run:slow_mock is STILL blocked, then release slow load -> classical MUST win!
+        ws.send_json({"type": "select_policy", "policy_id": "classical"})
+        saw_classical = False
+        for _ in range(30):
+            f = ws.receive_json()
+            if f.get("policy_id") == "classical":
+                saw_classical = True
+                break
+        assert saw_classical
+        release_load.set()
+        time.sleep(0.08)
+        ws.send_json({"type": "set_params", "alpha_rl": 0.0})
+        latest = ws.receive_json()
+        for _ in range(5):
+            latest = ws.receive_json()
+        assert latest["policy_id"] == "classical", f"Stale slow policy overwrote classical: {latest['policy_id']}"

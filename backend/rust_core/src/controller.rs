@@ -267,6 +267,7 @@ impl RustClassicalController {
             ("f_hi", f_hi.len(), _n_u),
             ("f_opt", f_opt.len(), _n_u),
             ("coll_opt", coll_opt.len(), _n_u),
+            ("dp_opt", _dp_opt.len(), _n_u),
             ("pitch_opt", pitch_opt.len(), _n_u),
             ("coll_grid", coll_grid.len(), nf_grid),
             ("dp_grid", dp_grid.len(), nf_grid),
@@ -302,16 +303,44 @@ impl RustClassicalController {
                 "glide_scalars (>=10) or ctrl_params (>=55) length insufficient",
             ));
         }
-        if !(ctrl_params[0].is_finite() && ctrl_params[0] > 0.0)
-            || !(ctrl_params[1].is_finite() && ctrl_params[1] > 0.0)
-            || !inertia.iter().all(|&v| v.is_finite() && v > 0.0)
-            || !(ctrl_params[25].is_finite() && ctrl_params[25] > 0.0) // kd_pitch
-            || !(ctrl_params[27].is_finite() && ctrl_params[27] > 0.0) // kd_roll
-            || !(ctrl_params[29].is_finite() && ctrl_params[29] > 0.0) // kd_yaw
-            || !(ctrl_params[42].is_finite() && ctrl_params[42] > 0.0) // notch_q
+        let is_pos = |v: f32| v.is_finite() && v > 0.0;
+        let positive_divisors = [
+            ("control_dt", ctrl_params[0]),
+            ("mass", ctrl_params[1]),
+            ("t_int", ctrl_params[20]),
+            ("t_track", ctrl_params[21]),
+            ("t_relax", ctrl_params[25]),
+            ("kd_pitch", ctrl_params[27]),
+            ("kd_roll", ctrl_params[29]),
+            ("kd_yaw", ctrl_params[31]),
+            ("t_int_pitch", ctrl_params[37]),
+            ("t_track_pitch", ctrl_params[38]),
+            ("notch_q", ctrl_params[43]),
+            ("glide_blend_tau", ctrl_params[54]),
+        ];
+        for (name, val) in positive_divisors {
+            if !is_pos(val) {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "{name} must be finite and > 0, got {val}"
+                )));
+            }
+        }
+        if !inertia.iter().all(|&v| is_pos(v)) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "inertia components must all be finite and > 0",
+            ));
+        }
+        if !(ctrl_params[42].is_finite() && ctrl_params[42] >= 0.0) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "coll_lift_assist_rad must be finite and >= 0",
+            ));
+        }
+        if !(glide_scalars[8].is_finite()
+            && glide_scalars[9].is_finite()
+            && glide_scalars[9] > glide_scalars[8])
         {
             return Err(pyo3::exceptions::PyValueError::new_err(
-                "control_dt, mass, inertia, kd_*, and notch_q must be finite and > 0",
+                "dphi_blend_end must be finite and > dphi_blend_start",
             ));
         }
         let mut b_glide = [[0.0f32; 6]; 5];
@@ -1134,13 +1163,13 @@ impl RustClassicalController {
         let om_wu = 1.0 - wu;
         let om_wf = 1.0 - wf;
         let om_wg = 1.0 - glide_w;
-        for r in 0..5 {
-            for c in 0..6 {
+        for (r, (b_row, glide_row)) in b_full.iter_mut().zip(self.b_glide.iter()).enumerate() {
+            for (c, (cell, &g_cell)) in b_row.iter_mut().zip(glide_row.iter()).enumerate() {
                 let off = r * 6 + c;
                 let lo = self.b_grid[base_00 + off] * om_wf + self.b_grid[base_01 + off] * wf;
                 let hi = self.b_grid[base_10 + off] * om_wf + self.b_grid[base_11 + off] * wf;
                 let val = lo * om_wu + hi * wu;
-                b_full[r][c] = val * om_wg + self.b_glide[r][c] * glide_w;
+                *cell = val * om_wg + g_cell * glide_w;
             }
         }
 
@@ -1149,10 +1178,10 @@ impl RustClassicalController {
         let y0_10 = ((iu + 1) * nf + jf) * 5;
         let y0_11 = ((iu + 1) * nf + jf + 1) * 5;
         let mut y0 = [0.0f32; 5];
-        for r in 0..5 {
+        for (r, (y_out, &yg)) in y0.iter_mut().zip(self.y0_glide.iter()).enumerate() {
             let lo = self.y0_grid[y0_00 + r] * om_wf + self.y0_grid[y0_01 + r] * wf;
             let hi = self.y0_grid[y0_10 + r] * om_wf + self.y0_grid[y0_11 + r] * wf;
-            y0[r] = (lo * om_wu + hi * wu) * om_wg + self.y0_glide[r] * glide_w;
+            *y_out = (lo * om_wu + hi * wu) * om_wg + yg * glide_w;
         }
 
         let d_l_df = self.bilinear_1(&self.slope_d_l_df, iu, wu, jf, wf) * om_wg;

@@ -389,6 +389,29 @@ impl RustUbetSim {
                 "scalars must have at least 46 elements",
             ));
         }
+        let batt_cap_mah = if scalars.len() > 46 { scalars[46] } else { 450.0 };
+        for (name, val) in [
+            ("mass_nom", scalars[11]),
+            ("feather_freq_ref", scalars[13]),
+            ("stall_smoothness", scalars[23]),
+            ("batt_cap_mah", batt_cap_mah),
+        ] {
+            if !(val.is_finite() && val > 0.0) {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "{name} must be finite and > 0, got {val}"
+                )));
+            }
+        }
+        if !inertia_vec.iter().all(|&v| v.is_finite() && v > 0.0) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "inertia_vec components must all be finite and > 0",
+            ));
+        }
+        if !t_fore_wake_denom.iter().all(|&v| v.is_finite() && v > 0.0) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "t_fore_wake_denom entries must all be finite and > 0",
+            ));
+        }
         Ok(Self {
             n_strips,
             dt,
@@ -804,6 +827,7 @@ impl RustUbetSim {
             }
         };
         clean3(&mut self.pos, [0.0, 1.5, 0.0]);
+        self.pos[1] = clampf(self.pos[1], 0.10, 50.0);
         clean3(&mut self.vel, [0.0; 3]);
         if !self.quat.iter().all(|v| v.is_finite())
             || (self.quat[0] * self.quat[0]
@@ -840,7 +864,16 @@ impl RustUbetSim {
         clean3(&mut self.wind_base, [0.0; 3]);
         clean3(&mut self.wind_turb, [0.0; 3]);
         clean3(&mut self.wind_gust, [0.0; 3]);
-        self.turb_sigma = clean(self.turb_sigma, 0.0);
+        self.turb_sigma = clean(self.turb_sigma, 0.0).max(0.0);
+        self.mass_scale = clampf(clean(self.mass_scale, 1.0), 0.1, 10.0);
+        self.aero_scale = clampf(clean(self.aero_scale, 1.0), 0.1, 10.0);
+        self.wake_scale = clampf(clean(self.wake_scale, 1.0), 0.0, 10.0);
+        self.cg_offset_z = clean(self.cg_offset_z, 0.0);
+        self.servo_tau_scale = clampf(clean(self.servo_tau_scale, 1.0), 0.1, 10.0);
+        for k in 0..4 {
+            self.servo_health[k] = clampf(clean(self.servo_health[k], 1.0), 0.0, 1.0);
+            self.servo_stuck_val[k] = clean(self.servo_stuck_val[k], 0.0);
+        }
         clean3(&mut self.imu_omega_filt, [0.0; 3]);
         clean3(&mut self.imu_accel_filt, [0.0, self.gravity, 0.0]);
         clean3(&mut self.imu_w_x1, [0.0; 3]);
@@ -873,9 +906,11 @@ impl RustUbetSim {
         clean4(&mut self.last_wing_bend_deg, [0.0; 4]);
         self.last_root_load_pct = clean(self.last_root_load_pct, 0.0);
         for w in 0..4 {
+            self.last_wing_stalled[w] = false;
             for j in 0..self.n_strips {
                 clean3(&mut self.last_strip_forces[w][j], [0.0; 3]);
                 self.last_strip_aoa_deg[w][j] = clean(self.last_strip_aoa_deg[w][j], 0.0);
+                self.last_strip_stalled[w][j] = false;
             }
         }
         self.batt_soc = clampf(clean(self.batt_soc, 1.0), 0.0, 1.0);
@@ -1056,8 +1091,8 @@ impl RustUbetSim {
         self.f_act += (f_cmd - self.f_act) * self.k_motor;
         let tau_servo = (self.servo_tau * self.servo_tau_scale).max(0.005);
         let k_servo = 1.0 - (-dt / tau_servo).exp();
-        for w in 0..4 {
-            let eff_th = self.servo_health[w] * delayed_6[w]
+        for (w, &d_th) in delayed_6.iter().enumerate().take(4) {
+            let eff_th = self.servo_health[w] * d_th
                 + (1.0 - self.servo_health[w]) * self.servo_stuck_val[w];
             self.theta_act[w] += (eff_th - self.theta_act[w]) * k_servo;
         }
@@ -1283,6 +1318,7 @@ impl RustUbetSim {
             let mut root_twist = 0.0f32;
             let mut wing_stalled = false;
 
+            #[allow(clippy::needless_range_loop)]
             for j in 0..ns {
                 let r = self.t_r[w][j];
                 let r_sin_b = r * sin_b;
@@ -1575,9 +1611,14 @@ impl RustUbetSim {
                 (f_total_b[2] + f_gear_b[2]) * inv_mass,
             ];
 
-            for k in 0..3 {
-                self.vel[k] += accel_w[k] * dt;
-                self.pos[k] += self.vel[k] * dt;
+            for ((p, v), &a) in self
+                .pos
+                .iter_mut()
+                .zip(self.vel.iter_mut())
+                .zip(accel_w.iter())
+            {
+                *v += a * dt;
+                *p += *v * dt;
             }
             if self.pos[1] > 0.18 {
                 self.last_impact_vy = 0.0;

@@ -18,10 +18,17 @@ export default defineConfig(({ mode }) => {
 
   return {
     build: {
+      chunkSizeWarningLimit: 560,
       rollupOptions: {
         output: {
-          manualChunks: {
-            three: ['three'],
+          manualChunks(id) {
+            if (id.includes('node_modules/three/examples/')) {
+              return 'three-addons';
+            }
+            if (id.includes('node_modules/three/')) {
+              return 'three';
+            }
+            return undefined;
           },
         },
       },

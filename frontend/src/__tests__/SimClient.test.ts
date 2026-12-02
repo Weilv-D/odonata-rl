@@ -1,7 +1,14 @@
+import * as THREE from 'three';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { ConsoleStore } from '../state/ConsoleStore';
 import { SimClient } from '../net/SimClient';
-import { unwrapAngleNear, unwrapWingPhase } from '../scene/DragonflyScene';
+import {
+  KinematicJitterBuffer,
+  computeAdaptiveJitterDelayMs,
+  computeNonPoseVisualSig,
+  unwrapAngleNear,
+  unwrapWingPhase,
+} from '../scene/DragonflyScene';
 import { makeMockFrame } from './mockFrame';
 
 class MockWebSocket {
@@ -166,5 +173,105 @@ describe('SimClient WebSocket integration, delta rehydration, watchdog & phase u
     const trueFast = prev + twoPi * 16.0 * 0.07;
     const unwrappedFast = unwrapWingPhase(prev, trueFast % twoPi, 16.0, 0.07);
     expect(unwrappedFast).toBeCloseTo(trueFast, 4);
+  });
+
+  it('queues refreshPolicies(?refresh=1) when called while initial fetchPolicies is still in flight (F-P2-03)', async () => {
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((res) => {
+      releaseFirst = res;
+    });
+    const reqUrls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        reqUrls.push(url);
+        if (url === '/api/policies') {
+          await firstGate;
+          return { ok: true, status: 200, json: async () => ({ policies: [{ id: 'classical', label: 'Classical', compatible: true }] }) };
+        }
+        if (url === '/api/policies?refresh=1') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              policies: [
+                { id: 'classical', label: 'Classical', compatible: true },
+                { id: 'run:fresh', label: 'Fresh', compatible: true },
+              ],
+            }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({ bounds: {} }) };
+      }),
+    );
+
+    const store = new ConsoleStore();
+    const client = new SimClient(store);
+    client.connect();
+    MockWebSocket.instances[0].triggerOpen();
+    expect(reqUrls).toContain('/api/policies');
+
+    // User clicks refresh while initial /api/policies is still pending -> MUST NOT be dropped!
+    client.refreshPolicies();
+    releaseFirst();
+    await vi.waitFor(() => expect(reqUrls).toContain('/api/policies?refresh=1'));
+    await vi.waitFor(() => expect(store.policies.some((p) => p.id === 'run:fresh')).toBe(true));
+    client.dispose();
+  });
+
+  it('adapts KinematicJitterBuffer delay across 100Hz / 50Hz / 0.05x slow-mo and detects paused visual edits (V-P1-01/V-P1-02)', () => {
+    // V-P1-02: Adaptive delay bounds
+    expect(computeAdaptiveJitterDelayMs(10)).toBe(18);
+    expect(computeAdaptiveJitterDelayMs(20)).toBeCloseTo(31, 1);
+    expect(computeAdaptiveJitterDelayMs(200)).toBe(85);
+
+    const outPos = new THREE.Vector3();
+    const outQuat = new THREE.Quaternion();
+    const outKin = { t: 0, psiF: 0, psiH: 0, fActHz: 0, airspeedMps: 0 };
+    const outTheta = [0, 0, 0, 0];
+    const outAbd = [0, 0];
+    const outBend = [0, 0, 0, 0];
+
+    // 50 Hz stream (20 ms step intervals): adaptive delay (~31 ms) guarantees smooth bracketed interpolation with zero underrun!
+    const buf50 = new KinematicJitterBuffer();
+    for (let k = 0; k < 12; k++) {
+      buf50.push(makeMockFrame({ t: k * 0.02, pos: [k * 0.1, 2.0, 0] }), 1000 + k * 20);
+    }
+    expect(buf50.effectiveDelayMs).toBeGreaterThan(24);
+    const res50 = buf50.sample(1000 + 11 * 20 + 5, outPos, outQuat, outKin, outTheta, outAbd, outBend);
+    expect(res50.sampled).toBe(true);
+    expect(res50.underrun).toBe(false);
+    // Smoothly interpolated strictly between earlier samples, NOT snapped to newest (1.1)
+    expect(outPos.x).toBeGreaterThan(0.85);
+    expect(outPos.x).toBeLessThan(1.06);
+
+    // 0.05x slow-mo (sim advances every 100 ms wall time): adaptive delay widens up to <= 85 ms and smoothly interpolates
+    const bufSlow = new KinematicJitterBuffer();
+    for (let k = 0; k < 10; k++) {
+      bufSlow.push(makeMockFrame({ t: k * 0.01, pos: [k * 0.05, 2.0, 0] }), 2000 + k * 100);
+    }
+    expect(bufSlow.effectiveDelayMs).toBeGreaterThan(60);
+    expect(bufSlow.effectiveDelayMs).toBeLessThanOrEqual(85);
+    const resSlow = bufSlow.sample(2000 + 9 * 100 + 20, outPos, outQuat, outKin, outTheta, outAbd, outBend);
+    expect(resSlow.sampled).toBe(true);
+    expect(resSlow.underrun).toBe(false);
+    expect(outPos.x).toBeGreaterThan(0.39);
+    expect(outPos.x).toBeLessThan(0.45);
+
+    // V-P1-01: computeNonPoseVisualSig detects paused waypoint (including middle wp) / phase / fault / target / wind edits
+    const base = makeMockFrame({ t: 5.0, running: false });
+    const sigBase = computeNonPoseVisualSig(base, true, true, true, true);
+    expect(computeNonPoseVisualSig(base, true, true, true, true)).toBe(sigBase);
+    expect(computeNonPoseVisualSig(makeMockFrame({ t: 5.0, running: false, flight_phase: 'CRASHED' }), true, true, true, true)).not.toBe(sigBase);
+    expect(computeNonPoseVisualSig(makeMockFrame({ t: 5.0, running: false, target_pos: [1.5, 2.5, -1.0] }), true, true, true, true)).not.toBe(sigBase);
+    expect(computeNonPoseVisualSig(makeMockFrame({ t: 5.0, running: false, servo_health: [0.3, 1, 1, 1] }), true, true, true, true)).not.toBe(sigBase);
+    expect(computeNonPoseVisualSig(makeMockFrame({ t: 5.0, running: false, wind_world: [2.5, 0, -1.0] }), true, true, true, true)).not.toBe(sigBase);
+    const wpMidA = makeMockFrame({ t: 5.0, running: false });
+    wpMidA.session.waypoints = [[0, 2, 0], [2, 2, 2], [4, 2, 0]];
+    const wpMidB = makeMockFrame({ t: 5.0, running: false });
+    wpMidB.session.waypoints = [[0, 2, 0], [3, 2, 2], [4, 2, 0]];
+    expect(computeNonPoseVisualSig(wpMidA, true, true, true, true)).not.toBe(computeNonPoseVisualSig(wpMidB, true, true, true, true));
+    expect(computeNonPoseVisualSig(base, true, true, false, true)).not.toBe(sigBase);
   });
 });

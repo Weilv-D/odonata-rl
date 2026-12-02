@@ -31,6 +31,7 @@ export class SimClient {
 
   // Request deduplication guards
   private policiesInFlight = false;
+  private pendingPolicyForceRefresh = false;
   private expInFlight = false;
   private configInFlight = false;
 
@@ -202,6 +203,7 @@ export class SimClient {
       this.ws.close();
       this.ws = null;
     }
+    this.pendingPolicyForceRefresh = false;
   }
 
   public send(payload: Record<string, unknown>, silentOffline = false): boolean {
@@ -394,7 +396,10 @@ export class SimClient {
   }
 
   public async fetchPolicies(forceRefresh = false): Promise<void> {
-    if (this.policiesInFlight) return;
+    if (this.policiesInFlight) {
+      if (forceRefresh) this.pendingPolicyForceRefresh = true;
+      return;
+    }
     this.policiesInFlight = true;
     try {
       const url = forceRefresh ? '/api/policies?refresh=1' : '/api/policies';
@@ -409,6 +414,10 @@ export class SimClient {
       this.store.addLog('warn', 'SYS', '策略列表拉取超时或网络异常');
     } finally {
       this.policiesInFlight = false;
+      if (this.pendingPolicyForceRefresh && !this.disposed) {
+        this.pendingPolicyForceRefresh = false;
+        void this.fetchPolicies(true);
+      }
     }
   }
 

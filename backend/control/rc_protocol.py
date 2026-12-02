@@ -162,8 +162,9 @@ class RCState:
     ) -> None:
         fm = flight_mode if flight_mode in ("pos_hold", "stabilize", "glide") else self.flight_submode
         arm = arm_state if arm_state in ("kill", "armed", "rth") else self.arm_state
+        alpha_safe = clamp(alpha_switch, 0.0, 1.0) if math.isfinite(alpha_switch) else 0.0
         ch5 = 1000 if fm == "pos_hold" else (1500 if fm == "stabilize" else 2000)
-        ch6 = 1000 if alpha_switch < 0.25 else (1500 if alpha_switch < 0.75 else 2000)
+        ch6 = 1000 if alpha_safe < 0.25 else (1500 if alpha_safe < 0.75 else 2000)
         ch7 = unit_to_pwm(clamp(dphi_deg, 0.0, 180.0) / 180.0)
         ch8 = 1000 if arm == "kill" else (1500 if arm == "armed" else 2000)
         self.pwm = [

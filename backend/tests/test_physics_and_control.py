@@ -283,11 +283,12 @@ def test_ubet_telemetry_flag_equivalence_and_singularity_free_gear() -> None:
 
 
 def test_ubet_static_glide_frame_s_equals_body_frame() -> None:
-    """T-H02: Independent physical invariance test — at f=0, beta=0, static glide forces must be strictly invariant
-    to stroke-plane cant angle (0 deg vs 32 deg) AND lift must increase monotonically with angle of attack."""
+    """T-C03 FIX: Independent physical invariance test — at f=0, beta=0, static glide forces must be strictly invariant
+    to stroke-plane cant angle (0 rad vs 32 deg) AND lift must increase monotonically with angle of attack."""
     cfg_canted = OdonataConfig()
-    cfg_flat = OdonataConfig()
-    cfg_flat.stroke_plane_cant_deg = 0.0
+    cfg_flat = OdonataConfig(stroke_plane_cant=0.0)
+    assert abs(cfg_canted.stroke_plane_cant - 32.0 * DEG2RAD) < 1e-6
+    assert abs(cfg_flat.stroke_plane_cant) < 1e-9
 
     def _eval_static_glide(cfg: OdonataConfig, pitch_rad: float) -> tuple[np.ndarray, np.ndarray]:
         sim = VectorizedDragonflySim(cfg, num_envs=1, dt=0.002, device="cpu")

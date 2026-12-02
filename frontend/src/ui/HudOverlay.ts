@@ -47,6 +47,7 @@ export class HudOverlay {
 
   public allowRadarClick = true;
   public requireShiftForRadarClick = false;
+  public waypointBounds: { xz: [number, number]; y: [number, number] } = { xz: [-20, 20], y: [0.5, 9.0] };
   public getWaypointAltM: () => number = () => 2.2;
   public onRadarWaypointClick?: (pos: [number, number, number], append: boolean) => void;
   public onRadarRangeChange?: (rangeM: number) => void;
@@ -132,9 +133,11 @@ export class HudOverlay {
       if (this.requireShiftForRadarClick && !ev.shiftKey) return;
       const world = this.clientToWorld(ev.clientX, ev.clientY);
       if (!world) return;
-      const wx = Math.max(-18, Math.min(18, Math.round(world[0] * 10) / 10));
-      const wz = Math.max(-18, Math.min(18, Math.round(world[1] * 10) / 10));
-      const wy = Math.max(0.6, Math.min(8.5, Math.round(this.getWaypointAltM() * 10) / 10));
+      const [xzLo, xzHi] = this.waypointBounds.xz;
+      const [yLo, yHi] = this.waypointBounds.y;
+      const wx = Math.max(xzLo, Math.min(xzHi, Math.round(world[0] * 10) / 10));
+      const wz = Math.max(xzLo, Math.min(xzHi, Math.round(world[1] * 10) / 10));
+      const wy = Math.max(yLo, Math.min(yHi, Math.round(this.getWaypointAltM() * 10) / 10));
       this.clickPing = { wx, wz, startedAt: performance.now() };
       const forceAppend = !this.requireShiftForRadarClick && ev.shiftKey;
       this.onRadarWaypointClick([wx, wy, wz], forceAppend);

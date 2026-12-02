@@ -2427,6 +2427,227 @@ interface KinematicBufferSlot {
 
 const KIN_BUF_CAP = 16;
 const RENDER_DELAY_MS = 18;
+const MAX_ADAPTIVE_DELAY_MS = 85;
+
+/** Compute adaptive jitter-buffer delay from observed stepped arrival interval (18 ms @ 100 Hz, widens for 50 Hz / slow-mo). */
+export function computeAdaptiveJitterDelayMs(emaStepWallMs: number): number {
+  return THREE.MathUtils.clamp(emaStepWallMs * 1.55, RENDER_DELAY_MS, MAX_ADAPTIVE_DELAY_MS);
+}
+
+/** Compact non-pose visual signature used to wake paused 3D rendering on thermal/waypoint/fault/vector/Cp/wind edits. */
+export function computeNonPoseVisualSig(
+  frame: SimFrame,
+  showVectors: boolean,
+  hasVectorData: boolean,
+  showCpMap: boolean,
+  showWind: boolean,
+): string {
+  const ph = frame.physics;
+  const thOn = ph?.thermal_on ? 1 : 0;
+  const thC = ph?.thermal_center;
+  const thSig = thOn ? `${thC?.[0] ?? 0},${thC?.[1] ?? 0},${ph?.thermal_radius ?? 2.2}` : '0';
+  const tp = frame.target_pos;
+  const sh = frame.servo_health;
+  const wps = frame.session?.waypoints;
+  const wpN = wps?.length ?? 0;
+  let wpHash = 0;
+  if (wps && wpN > 0) {
+    for (let i = 0; i < wpN; i++) {
+      const w = wps[i];
+      wpHash += (i + 1) * (w[0] * 1.13 + w[1] * 2.71 + w[2] * 3.17);
+    }
+  }
+  let stripSig = `${frame.strips.length}`;
+  if ((showVectors || showCpMap) && frame.strips.length === 32) {
+    let fySum = 0;
+    let aoaSum = 0;
+    let stCnt = 0;
+    for (let i = 0; i < 32; i++) {
+      const sd = frame.strips[i];
+      fySum += sd.fy;
+      aoaSum += sd.aoa;
+      if (sd.st) stCnt += 1;
+    }
+    stripSig = `32:${fySum.toFixed(2)}:${aoaSum.toFixed(1)}:${stCnt}`;
+  }
+  const windSig = showWind
+    ? `${frame.wind_world[0].toFixed(2)},${frame.wind_world[1].toFixed(2)},${frame.wind_world[2].toFixed(2)}`
+    : '';
+  const gePct = ph?.ground_effect_pct ?? 0;
+  return `${frame.control_mode}|${frame.flight_phase}|${tp[0].toFixed(3)},${tp[1].toFixed(3)},${tp[2].toFixed(3)}|${thSig}|${wpN}:${frame.session?.waypoint_idx ?? 0}:${frame.session?.waypoint_patrol ? 1 : 0}:${wpHash.toFixed(2)}|${(sh[0] ?? 1).toFixed(2)},${(sh[1] ?? 1).toFixed(2)},${(sh[2] ?? 1).toFixed(2)},${(sh[3] ?? 1).toFixed(2)}|${hasVectorData ? 1 : 0}:${showCpMap ? 1 : 0}:${stripSig}|${windSig}|${gePct.toFixed(1)}`;
+}
+
+/** Zero-GC 16-slot adaptive timestamp jitter buffer for smooth 60/120/144 Hz resampling across 50/100 Hz & slow-mo. */
+export class KinematicJitterBuffer {
+  private readonly ring: KinematicBufferSlot[] = Array.from({ length: KIN_BUF_CAP }, () => ({
+    wallMs: 0,
+    t: 0,
+    pos: new THREE.Vector3(0, 2.0, 0),
+    quat: new THREE.Quaternion(),
+    psiF: 0,
+    psiH: Math.PI * 0.5,
+    fActHz: 0,
+    airspeedMps: 0,
+    liftForeN: 0,
+    liftHindN: 0,
+    geNorm: 0,
+    theta: [0, 0, 0, 0],
+    abd: [0, 0],
+    bend: [0, 0, 0, 0],
+  }));
+  private head = 0;
+  private count = 0;
+  private _lastPushT = -1;
+  private emaStepWallMs = 10.0;
+
+  public get length(): number {
+    return this.count;
+  }
+
+  public get lastPushT(): number {
+    return this._lastPushT;
+  }
+
+  public get effectiveDelayMs(): number {
+    return computeAdaptiveJitterDelayMs(this.emaStepWallMs);
+  }
+
+  public clear(): void {
+    this.head = 0;
+    this.count = 0;
+    this._lastPushT = -1;
+    this.emaStepWallMs = 10.0;
+  }
+
+  public push(frame: SimFrame, wallMs = performance.now()): void {
+    if (!frame.running || frame.flight_phase === 'CRASHED') return;
+    if (this.count > 0) {
+      const prevSlot = this.ring[(this.head - 1 + KIN_BUF_CAP) % KIN_BUF_CAP];
+      if (frame.t === prevSlot.t) return;
+      const dist = Math.hypot(
+        frame.pos[0] - prevSlot.pos.x,
+        frame.pos[1] - prevSlot.pos.y,
+        frame.pos[2] - prevSlot.pos.z,
+      );
+      if (frame.t < prevSlot.t - 0.05 || dist > 1.25) {
+        this.clear();
+      }
+    }
+
+    const slot = this.ring[this.head];
+    const prevSlot = this.count > 0 ? this.ring[(this.head - 1 + KIN_BUF_CAP) % KIN_BUF_CAP] : null;
+    const dtSim = prevSlot ? THREE.MathUtils.clamp(frame.t - prevSlot.t, 0.001, 0.12) : 0.01;
+
+    if (prevSlot) {
+      const rawWallDt = wallMs - prevSlot.wallMs;
+      if (rawWallDt >= 4.0 && rawWallDt <= 120.0) {
+        this.emaStepWallMs = this.emaStepWallMs * 0.78 + rawWallDt * 0.22;
+      }
+      slot.wallMs = Math.max(wallMs, prevSlot.wallMs + 0.5);
+    } else {
+      slot.wallMs = wallMs;
+    }
+    slot.t = frame.t;
+    slot.pos.set(frame.pos[0], frame.pos[1], frame.pos[2]);
+    const [qw, qx, qy, qz] = frame.quat;
+    slot.quat.set(qx, qy, qz, qw).normalize();
+    if (prevSlot) {
+      slot.psiF = unwrapWingPhase(prevSlot.psiF, frame.psi_f, frame.f_act_hz, dtSim);
+      slot.psiH = unwrapWingPhase(prevSlot.psiH, frame.psi_h, frame.f_act_hz, dtSim);
+    } else {
+      slot.psiF = frame.psi_f;
+      slot.psiH = frame.psi_h;
+    }
+    slot.fActHz = frame.f_act_hz;
+    slot.airspeedMps = frame.telemetry.airspeed_mps;
+    slot.liftForeN = frame.telemetry.lift_fore_N;
+    slot.liftHindN = frame.telemetry.lift_hind_N;
+    const gePct = frame.physics?.ground_effect_pct ?? 0;
+    slot.geNorm = THREE.MathUtils.clamp((gePct - 1.2) / 22.0, 0, 1);
+    const wb = frame.structural?.wing_bend_deg;
+    for (let i = 0; i < 4; i++) {
+      slot.theta[i] = frame.theta_act_deg[i] ?? 0;
+      slot.bend[i] = wb?.[i] ?? 0;
+    }
+    slot.abd[0] = frame.abd_act_deg[0] ?? 0;
+    slot.abd[1] = frame.abd_act_deg[1] ?? 0;
+
+    this.head = (this.head + 1) % KIN_BUF_CAP;
+    if (this.count < KIN_BUF_CAP) this.count += 1;
+    this._lastPushT = frame.t;
+  }
+
+  public sample(
+    nowMs: number,
+    outPos: THREE.Vector3,
+    outQuat: THREE.Quaternion,
+    outKin: {
+      t: number;
+      psiF: number;
+      psiH: number;
+      fActHz: number;
+      airspeedMps: number;
+      liftForeN?: number;
+      liftHindN?: number;
+    },
+    outTheta: number[],
+    outAbd: number[],
+    outBend: number[],
+  ): { sampled: boolean; geNorm: number; underrun: boolean } {
+    if (this.count < 2) return { sampled: false, geNorm: 0, underrun: false };
+    const renderT = nowMs - this.effectiveDelayMs;
+    const oldestIdx = (this.head - this.count + KIN_BUF_CAP) % KIN_BUF_CAP;
+    const newestIdx = (this.head - 1 + KIN_BUF_CAP) % KIN_BUF_CAP;
+    const oldest = this.ring[oldestIdx];
+    const newest = this.ring[newestIdx];
+
+    let slotA = oldest;
+    let slotB = newest;
+    let alpha = 1.0;
+    let underrun = false;
+
+    if (renderT <= oldest.wallMs) {
+      slotA = oldest;
+      slotB = oldest;
+      alpha = 0.0;
+    } else if (renderT >= newest.wallMs) {
+      slotA = newest;
+      slotB = newest;
+      alpha = 1.0;
+      underrun = true;
+    } else {
+      for (let k = 0; k < this.count - 1; k++) {
+        const a = this.ring[(oldestIdx + k) % KIN_BUF_CAP];
+        const b = this.ring[(oldestIdx + k + 1) % KIN_BUF_CAP];
+        if (renderT >= a.wallMs && renderT <= b.wallMs) {
+          slotA = a;
+          slotB = b;
+          const span = Math.max(0.1, b.wallMs - a.wallMs);
+          alpha = THREE.MathUtils.clamp((renderT - a.wallMs) / span, 0, 1);
+          break;
+        }
+      }
+    }
+
+    outPos.lerpVectors(slotA.pos, slotB.pos, alpha);
+    outQuat.slerpQuaternions(slotA.quat, slotB.quat, alpha);
+    outKin.t = slotA.t + (slotB.t - slotA.t) * alpha;
+    outKin.psiF = slotA.psiF + (slotB.psiF - slotA.psiF) * alpha;
+    outKin.psiH = slotA.psiH + (slotB.psiH - slotA.psiH) * alpha;
+    outKin.fActHz = slotA.fActHz + (slotB.fActHz - slotA.fActHz) * alpha;
+    outKin.airspeedMps = slotA.airspeedMps + (slotB.airspeedMps - slotA.airspeedMps) * alpha;
+    outKin.liftForeN = slotA.liftForeN + (slotB.liftForeN - slotA.liftForeN) * alpha;
+    outKin.liftHindN = slotA.liftHindN + (slotB.liftHindN - slotA.liftHindN) * alpha;
+    const geNorm = slotA.geNorm + (slotB.geNorm - slotA.geNorm) * alpha;
+    for (let i = 0; i < 4; i++) {
+      outTheta[i] = slotA.theta[i] + (slotB.theta[i] - slotA.theta[i]) * alpha;
+      outBend[i] = slotA.bend[i] + (slotB.bend[i] - slotA.bend[i]) * alpha;
+    }
+    outAbd[0] = slotA.abd[0] + (slotB.abd[0] - slotA.abd[0]) * alpha;
+    outAbd[1] = slotA.abd[1] + (slotB.abd[1] - slotA.abd[1]) * alpha;
+    return { sampled: true, geNorm, underrun };
+  }
+}
 
 export class DragonflyScene {
   private readonly renderer: THREE.WebGLRenderer;
@@ -2471,6 +2692,14 @@ export class DragonflyScene {
   private sceneDirty = true;
   private isSimRunning = true;
   private lastOverlaySig = '';
+  private lastVisualSig = '';
+  private pendingVortexStep: {
+    windWorld: [number, number, number];
+    flapHz: number;
+    isStall: boolean;
+    advance: boolean;
+    simDt: number;
+  } | null = null;
   private readonly lastCamPos = new THREE.Vector3(999, 999, 999);
   private readonly lastCamQuat = new THREE.Quaternion();
   private readonly lastShadowSnap = new Float64Array(15);
@@ -2487,6 +2716,7 @@ export class DragonflyScene {
   public cameraMode: CameraPreset = 'chase';
   public directWaypointClick = false;
   public blockGroundClick = false;
+  public waypointBounds: { xz: [number, number]; y: [number, number] } = { xz: [-20, 20], y: [0.5, 9.0] };
   public getWaypointAltM: () => number = () => 2.2;
   public onGroundWaypointClick?: (pos: [number, number, number]) => void;
   public onOrbitStateChange?: (userOrbiting: boolean) => void;
@@ -2504,33 +2734,15 @@ export class DragonflyScene {
   private readonly raycaster = new THREE.Raycaster();
   private readonly mouseNdc = new THREE.Vector2();
 
-  // Smooth Camera & 18 ms Timestamp-Buffered Kinematic Interpolation (zero 3:2 60/100 Hz stutter)
+  // Smooth Camera & Adaptive Timestamp-Buffered Kinematic Interpolation (zero 3:2 60/100 Hz or slow-mo stutter)
   private userOrbiting = false;
   private hasInitialFrame = false;
   private lastSimT = -1;
-  private lastKinPushT = -1;
   private lastFrameWallMs = performance.now();
   private frameIntervalS = 0.010;
   private poseElapsedS = 0;
   private poseInterpActive = false;
-  private readonly kinRing: KinematicBufferSlot[] = Array.from({ length: KIN_BUF_CAP }, () => ({
-    wallMs: 0,
-    t: 0,
-    pos: new THREE.Vector3(0, 2.0, 0),
-    quat: new THREE.Quaternion(),
-    psiF: 0,
-    psiH: Math.PI * 0.5,
-    fActHz: 0,
-    airspeedMps: 0,
-    liftForeN: 0,
-    liftHindN: 0,
-    geNorm: 0,
-    theta: [0, 0, 0, 0],
-    abd: [0, 0],
-    bend: [0, 0, 0, 0],
-  }));
-  private kinHead = 0;
-  private kinCount = 0;
+  private readonly kinBuf = new KinematicJitterBuffer();
   private curGeNorm = 0;
   private readonly prevPosePos = new THREE.Vector3(0, 2.0, 0);
   private readonly targetPosePos = new THREE.Vector3(0, 2.0, 0);
@@ -2708,9 +2920,11 @@ export class DragonflyScene {
       const hits = this.raycaster.intersectObject(this.arena.floorMesh);
       if (hits.length > 0) {
         const pt = hits[0].point;
-        const wx = Math.max(-18, Math.min(18, Math.round(pt.x * 10) / 10));
-        const wz = Math.max(-18, Math.min(18, Math.round(pt.z * 10) / 10));
-        const alt = Math.max(0.6, Math.min(8.5, Math.round(this.getWaypointAltM() * 10) / 10));
+        const [xzLo, xzHi] = this.waypointBounds.xz;
+        const [yLo, yHi] = this.waypointBounds.y;
+        const wx = Math.max(xzLo, Math.min(xzHi, Math.round(pt.x * 10) / 10));
+        const wz = Math.max(xzLo, Math.min(xzHi, Math.round(pt.z * 10) / 10));
+        const alt = Math.max(yLo, Math.min(yHi, Math.round(this.getWaypointAltM() * 10) / 10));
 
         // Visual sonar ping feedback on floor shader
         this.arena.floorUniforms.uPingPos.value.set(wx, wz);
@@ -2887,64 +3101,15 @@ export class DragonflyScene {
   }
 
   private clearKinematicBuffer(): void {
-    this.kinHead = 0;
-    this.kinCount = 0;
-    this.lastKinPushT = -1;
+    this.kinBuf.clear();
   }
 
   /**
-   * Ingest every incoming 100 Hz WS frame into a zero-GC 16-slot timestamp ring buffer
-   * so 60/120/144 Hz display renders resample uniformly at (now - 18 ms) with ZERO 3:2 stutter.
+   * Ingest every incoming WS frame into a zero-GC 16-slot adaptive timestamp ring buffer
+   * so 60/120/144 Hz display renders resample uniformly across 50/100 Hz & slow-mo with ZERO stutter.
    */
   public pushKinematicSample(frame: SimFrame, wallMs = performance.now()): void {
-    if (!frame.running || frame.flight_phase === 'CRASHED') return;
-    if (this.kinCount > 0) {
-      const prevSlot = this.kinRing[(this.kinHead - 1 + KIN_BUF_CAP) % KIN_BUF_CAP];
-      if (frame.t === prevSlot.t) return;
-      const dist = Math.hypot(
-        frame.pos[0] - prevSlot.pos.x,
-        frame.pos[1] - prevSlot.pos.y,
-        frame.pos[2] - prevSlot.pos.z,
-      );
-      if (frame.t < prevSlot.t - 0.05 || dist > 1.25) {
-        this.clearKinematicBuffer();
-      }
-    }
-
-    const slot = this.kinRing[this.kinHead];
-    const hasPrev = this.kinCount > 0;
-    const prevSlot = hasPrev ? this.kinRing[(this.kinHead - 1 + KIN_BUF_CAP) % KIN_BUF_CAP] : null;
-    const dtSim = prevSlot ? THREE.MathUtils.clamp(frame.t - prevSlot.t, 0.001, 0.12) : 0.01;
-
-    slot.wallMs = prevSlot ? Math.max(wallMs, prevSlot.wallMs + 0.5) : wallMs;
-    slot.t = frame.t;
-    slot.pos.set(frame.pos[0], frame.pos[1], frame.pos[2]);
-    const [qw, qx, qy, qz] = frame.quat;
-    slot.quat.set(qx, qy, qz, qw).normalize();
-    if (prevSlot) {
-      slot.psiF = unwrapWingPhase(prevSlot.psiF, frame.psi_f, frame.f_act_hz, dtSim);
-      slot.psiH = unwrapWingPhase(prevSlot.psiH, frame.psi_h, frame.f_act_hz, dtSim);
-    } else {
-      slot.psiF = frame.psi_f;
-      slot.psiH = frame.psi_h;
-    }
-    slot.fActHz = frame.f_act_hz;
-    slot.airspeedMps = frame.telemetry.airspeed_mps;
-    slot.liftForeN = frame.telemetry.lift_fore_N;
-    slot.liftHindN = frame.telemetry.lift_hind_N;
-    const gePct = frame.physics?.ground_effect_pct ?? 0;
-    slot.geNorm = THREE.MathUtils.clamp((gePct - 1.2) / 22.0, 0, 1);
-    const wb = frame.structural?.wing_bend_deg;
-    for (let i = 0; i < 4; i++) {
-      slot.theta[i] = frame.theta_act_deg[i] ?? 0;
-      slot.bend[i] = wb?.[i] ?? 0;
-    }
-    slot.abd[0] = frame.abd_act_deg[0] ?? 0;
-    slot.abd[1] = frame.abd_act_deg[1] ?? 0;
-
-    this.kinHead = (this.kinHead + 1) % KIN_BUF_CAP;
-    if (this.kinCount < KIN_BUF_CAP) this.kinCount += 1;
-    this.lastKinPushT = frame.t;
+    this.kinBuf.push(frame, wallMs);
   }
 
   private checkShadowDirtyFromCurrentRig(): boolean {
@@ -3022,7 +3187,7 @@ export class DragonflyScene {
     const wb = frame.structural?.wing_bend_deg;
     if (!didReset && !isReplay && this.hasInitialFrame && frame.running && simStepped) {
       // Ensure latest frame is present in timestamp jitter ring even if caller didn't invoke pushKinematicSample
-      if (frame.t !== this.lastKinPushT) {
+      if (frame.t !== this.kinBuf.lastPushT) {
         this.pushKinematicSample(frame, nowWall);
       }
       // Also update fallback endpoints using forward-aware wing phase unwrapping (V-P1-02)
@@ -3169,7 +3334,7 @@ export class DragonflyScene {
     const trailOptsChanged =
       this.trailColorMode !== this.lastTrailColorMode || this.showTrails !== this.lastShowTrails;
     const camShiftedForTrail = this.camera.position.distanceToSquared(this.lastBillboardCamPos) > 0.0025;
-    let didRebuildTrailBillboard = !this.showTrails;
+    let didRebuildTrailBillboard = false;
     if (trailMoved || didReset || trailOptsChanged || this.trailDirty || (this.showTrails && camShiftedForTrail)) {
       this.lastTrailColorMode = this.trailColorMode;
       this.lastShowTrails = this.showTrails;
@@ -3199,7 +3364,6 @@ export class DragonflyScene {
         didRebuildTrailBillboard = true;
       } else {
         this.flow.updateFlightTrailRibbon(this.camera, this.ribbonActive, false, false);
-        didRebuildTrailBillboard = true;
       }
     }
 
@@ -3247,19 +3411,36 @@ export class DragonflyScene {
       );
     }
 
+    let didRebuildVortexBillboard = false;
     this.flow.vortexGroup.visible = this.showVortex;
     if (this.showVortex) {
-      this.flow.updateVortexRibbons(
-        this.camera,
-        this.rig.wingTipWorlds,
-        frame.wind_world,
-        frame.f_act_hz,
-        frame.telemetry.stall_ratio > 0.22,
-        advanceFlow,
-        simDt,
-      );
+      if (this.poseInterpActive || this.isSimRunning) {
+        // V-P2-01: Defer vortex advance into render() post-interpolation so tail nodes never lag 1 frame and GPU buffers upload ONCE
+        this.pendingVortexStep = {
+          windWorld: frame.wind_world,
+          flapHz: frame.f_act_hz,
+          isStall: frame.telemetry.stall_ratio > 0.22,
+          advance: advanceFlow,
+          simDt,
+        };
+      } else {
+        this.pendingVortexStep = null;
+        this.flow.updateVortexRibbons(
+          this.camera,
+          this.rig.wingTipWorlds,
+          frame.wind_world,
+          frame.f_act_hz,
+          frame.telemetry.stall_ratio > 0.22,
+          advanceFlow,
+          simDt,
+        );
+        didRebuildVortexBillboard = true;
+      }
+    } else {
+      this.pendingVortexStep = null;
     }
 
+    let didRebuildWindBillboard = false;
     this.flow.windGroup.visible = this.showWind;
     if (this.showWind) {
       this.flow.updateWindStreamlines(
@@ -3271,10 +3452,24 @@ export class DragonflyScene {
         advanceFlow,
         simDt,
       );
+      didRebuildWindBillboard = true;
     }
 
-    // V-P1-03: Only mark billboards fresh & advance lastBillboardCamPos when trail billboard actually rebuilt!
-    if (didRebuildTrailBillboard) {
+    // V-P1-01: Catch non-pose visual updates while paused (thermal, waypoints, target_pos, servo fault halos, strips/Cp, wind)
+    const visualSig = computeNonPoseVisualSig(frame, this.showVectors, this.hasVectorData, this.showCpMap, this.showWind);
+    if (visualSig !== this.lastVisualSig) {
+      this.lastVisualSig = visualSig;
+      this.sceneDirty = true;
+    }
+
+    // V-P1-03: Only mark billboards fresh when ALL active billboard layers rebuilt against current camera
+    const anyVisibleBillboard = this.showTrails || this.showVortex || this.showWind;
+    const allVisibleRebuilt =
+      anyVisibleBillboard &&
+      (!this.showTrails || didRebuildTrailBillboard) &&
+      (!this.showVortex || didRebuildVortexBillboard) &&
+      (!this.showWind || didRebuildWindBillboard);
+    if (allVisibleRebuilt) {
       this.billboardsFreshThisFrame = true;
       this.lastBillboardCamPos.copy(this.camera.position);
     }
@@ -3524,60 +3719,21 @@ export class DragonflyScene {
     this.sceneDirty = true;
   }
 
-  /** Sample the 18 ms timestamp jitter buffer cleanly (returns true if rig was updated from buffer). */
+  /** Sample the adaptive timestamp jitter buffer cleanly (returns true if rig was updated from buffer). */
   private sampleKinematicJitterBuffer(nowMs: number): boolean {
-    if (!this.isSimRunning || this.kinCount < 2) return false;
-    const renderT = nowMs - RENDER_DELAY_MS;
-    const oldestIdx = (this.kinHead - this.kinCount + KIN_BUF_CAP) % KIN_BUF_CAP;
-    const newestIdx = (this.kinHead - 1 + KIN_BUF_CAP) % KIN_BUF_CAP;
-    const oldest = this.kinRing[oldestIdx];
-    const newest = this.kinRing[newestIdx];
-
-    let slotA = oldest;
-    let slotB = newest;
-    let alpha = 1.0;
-
-    if (renderT <= oldest.wallMs) {
-      slotA = oldest;
-      slotB = oldest;
-      alpha = 0.0;
-    } else if (renderT >= newest.wallMs) {
-      slotA = newest;
-      slotB = newest;
-      alpha = 1.0;
-    } else {
-      // Find bracketing pair [slotA, slotB] spanning renderT
-      for (let k = 0; k < this.kinCount - 1; k++) {
-        const a = this.kinRing[(oldestIdx + k) % KIN_BUF_CAP];
-        const b = this.kinRing[(oldestIdx + k + 1) % KIN_BUF_CAP];
-        if (renderT >= a.wallMs && renderT <= b.wallMs) {
-          slotA = a;
-          slotB = b;
-          const span = Math.max(0.1, b.wallMs - a.wallMs);
-          alpha = THREE.MathUtils.clamp((renderT - a.wallMs) / span, 0, 1);
-          break;
-        }
-      }
-    }
-
-    this.rig.craftRoot.position.lerpVectors(slotA.pos, slotB.pos, alpha);
-    this.rig.craftRoot.quaternion.slerpQuaternions(slotA.quat, slotB.quat, alpha);
+    if (!this.isSimRunning || this.kinBuf.length < 2) return false;
+    const res = this.kinBuf.sample(
+      nowMs,
+      this.rig.craftRoot.position,
+      this.rig.craftRoot.quaternion,
+      this.curKin,
+      this.curTheta,
+      this.curAbd,
+      this.curBend,
+    );
+    if (!res.sampled) return false;
+    this.curGeNorm = res.geNorm;
     this.rig.craftRoot.updateMatrixWorld(true);
-
-    this.curKin.t = slotA.t + (slotB.t - slotA.t) * alpha;
-    this.curKin.psiF = slotA.psiF + (slotB.psiF - slotA.psiF) * alpha;
-    this.curKin.psiH = slotA.psiH + (slotB.psiH - slotA.psiH) * alpha;
-    this.curKin.fActHz = slotA.fActHz + (slotB.fActHz - slotA.fActHz) * alpha;
-    this.curKin.airspeedMps = slotA.airspeedMps + (slotB.airspeedMps - slotA.airspeedMps) * alpha;
-    this.curKin.liftForeN = slotA.liftForeN + (slotB.liftForeN - slotA.liftForeN) * alpha;
-    this.curKin.liftHindN = slotA.liftHindN + (slotB.liftHindN - slotA.liftHindN) * alpha;
-    this.curGeNorm = slotA.geNorm + (slotB.geNorm - slotA.geNorm) * alpha;
-    for (let i = 0; i < 4; i++) {
-      this.curTheta[i] = slotA.theta[i] + (slotB.theta[i] - slotA.theta[i]) * alpha;
-      this.curBend[i] = slotA.bend[i] + (slotB.bend[i] - slotA.bend[i]) * alpha;
-    }
-    this.curAbd[0] = slotA.abd[0] + (slotB.abd[0] - slotA.abd[0]) * alpha;
-    this.curAbd[1] = slotA.abd[1] + (slotB.abd[1] - slotA.abd[1]) * alpha;
     this.rig.updateKinematics(this.curKin);
     return true;
   }
@@ -3588,11 +3744,15 @@ export class DragonflyScene {
     const dt = THREE.MathUtils.clamp((now - this.lastRenderMs) * 0.001, 0.001, 0.05);
     this.lastRenderMs = now;
 
-    // Detect overlay toggle changes immediately even when paused
+    // Detect overlay toggle changes immediately even when paused (and repaint Cp wing colors immediately!)
     const overlaySig = `${this.showVectors ? 1 : 0}${this.showWind ? 1 : 0}${this.showVortex ? 1 : 0}${this.showCpMap ? 1 : 0}${this.showTrails ? 1 : 0}${this.showRefPath ? 1 : 0}:${this.trailColorMode}`;
     if (overlaySig !== this.lastOverlaySig) {
       this.lastOverlaySig = overlaySig;
       this.sceneDirty = true;
+      if (this.curKin.showCpMap !== this.showCpMap) {
+        this.curKin.showCpMap = this.showCpMap;
+        this.rig.updateKinematics(this.curKin);
+      }
     }
 
     // 1) Full-kinematic sub-frame interpolation (18 ms timestamp jitter buffer -> uniform 60/120/144 Hz motion)
@@ -3665,8 +3825,35 @@ export class DragonflyScene {
         );
       }
       if (this.showVortex) {
-        this.flow.syncVortexHeads(this.camera, this.rig.wingTipWorlds);
+        if (this.pendingVortexStep) {
+          const vs = this.pendingVortexStep;
+          this.pendingVortexStep = null;
+          this.flow.updateVortexRibbons(
+            this.camera,
+            this.rig.wingTipWorlds,
+            vs.windWorld,
+            vs.flapHz,
+            vs.isStall,
+            vs.advance,
+            vs.simDt,
+          );
+        } else {
+          this.flow.syncVortexHeads(this.camera, this.rig.wingTipWorlds);
+        }
       }
+      this.sceneDirty = true;
+    } else if (this.showVortex && this.pendingVortexStep) {
+      const vs = this.pendingVortexStep;
+      this.pendingVortexStep = null;
+      this.flow.updateVortexRibbons(
+        this.camera,
+        this.rig.wingTipWorlds,
+        vs.windWorld,
+        vs.flapHz,
+        vs.isStall,
+        vs.advance,
+        vs.simDt,
+      );
       this.sceneDirty = true;
     }
 

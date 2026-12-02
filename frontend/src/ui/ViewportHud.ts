@@ -449,6 +449,7 @@ export class ViewportHud {
 
     this.vpTrailCol.addEventListener('change', () => {
       this.cb.onTrailColorChange(this.vpTrailCol.value as TrailColorMode);
+      this.vpTrailCol.blur();
     });
 
     this.vpRcRestore.addEventListener('click', () => {

@@ -620,7 +620,9 @@ class VectorizedDragonflySim:
             if not torch.isfinite(t).all():
                 t.copy_(torch.where(torch.isfinite(t), t, torch.full_like(t, val)))
 
-        _clean(self.pos, 0.0)
+        pos_def = torch.tensor([0.0, 1.5, 0.0], dtype=self.pos.dtype, device=self.device).expand_as(self.pos)
+        if not torch.isfinite(self.pos).all():
+            self.pos.copy_(torch.where(torch.isfinite(self.pos), self.pos, pos_def))
         self.pos[:, 1] = torch.clamp(self.pos[:, 1], min=0.10, max=50.0)
         _clean(self.vel, 0.0)
         bad_q = (~torch.isfinite(self.quat).all(dim=-1)) | (self.quat.norm(dim=-1) < 1e-4)
@@ -632,6 +634,7 @@ class VectorizedDragonflySim:
             self.psi_f, self.psi_h, self.sim_time, self.f_act, self.theta_act, self.abd_act,
             self.u_fwd_filt, self.cmd_delay_buf, self.wake_ring, self._w_wake_buf,
             self.wind_base, self.wind_turb, self.wind_gust, self.turb_sigma,
+            self.cg_offset_z, self.servo_stuck_val,
             self.imu_omega_filt, self._imu_w_x1, self._imu_w_x2, self._imu_w_y1, self._imu_w_y2,
             self.last_body_accel, self.last_force_body, self.last_torque_body, self.last_wind_world,
             self.last_lift_total, self.last_lift_fore, self.last_lift_hind, self.last_thrust,
@@ -643,10 +646,29 @@ class VectorizedDragonflySim:
             self.batt_mah_used, self.batt_current_a, self.endurance_min,
         ):
             _clean(t, 0.0)
+        self.turb_sigma.clamp_(min=0.0)
+        _clean(self.mass_scale, 1.0)
+        self.mass_scale.clamp_(0.1, 10.0)
+        _clean(self.aero_scale, 1.0)
+        self.aero_scale.clamp_(0.1, 10.0)
+        _clean(self.wake_scale, 1.0)
+        self.wake_scale.clamp_(0.0, 10.0)
+        _clean(self.servo_tau_scale, 1.0)
+        self.servo_tau_scale.clamp_(0.1, 10.0)
+        _clean(self.servo_health, 1.0)
+        self.servo_health.clamp_(0.0, 1.0)
+        self.last_strip_stalled.zero_()
+        self.last_wing_stalled.zero_()
+
+        g_def = torch.tensor([0.0, self.cfg.gravity, 0.0], dtype=self.imu_accel_filt.dtype, device=self.device).expand_as(
+            self.imu_accel_filt
+        )
         for t in (self.imu_accel_filt, self._imu_a_x1, self._imu_a_x2, self._imu_a_y1, self._imu_a_y2):
-            _clean(t, 0.0)
+            if not torch.isfinite(t).all():
+                t.copy_(torch.where(torch.isfinite(t), t, g_def))
         _clean(self.batt_soc, 1.0)
         self.batt_soc.clamp_(0.0, 1.0)
+        self.batt_mah_used.clamp_(min=0.0)
         _clean(self.batt_voltage_v, 7.4)
         _clean(self.elec_power_w, 1.4)
         _clean(self.motor_temp_c, 26.0)
@@ -787,6 +809,7 @@ class VectorizedDragonflySim:
             imu_a_y1: torch.Tensor,
             imu_a_y2: torch.Tensor,
             noise_turb: torch.Tensor,
+            last_impact_vy_prev: torch.Tensor,
         ):
             f_cmd = torch.clamp(cmd[:, 0], freq_min, freq_max)
             dphi_cmd_rad = torch.clamp(cmd[:, 1], dphi_min, dphi_max) * DEG2RAD
@@ -1073,6 +1096,12 @@ class VectorizedDragonflySim:
 
             vel_n = vel + accel_w * dt
             pos_n = pos + vel_n * dt
+            last_impact_vy_n = torch.where(pos_n[:, 1] > 0.18, zero_b, last_impact_vy_prev)
+            last_impact_vy_n = torch.where(
+                (pos_n[:, 1] <= 0.125) & (vel_n[:, 1] < last_impact_vy_n),
+                vel_n[:, 1],
+                last_impact_vy_n,
+            )
             below_floor = pos_n[:, 1] < 0.10
             pos_y_c = torch.clamp(pos_n[:, 1], min=0.10)
             vel_y_c = torch.where(below_floor & (vel_n[:, 1] < 0.0), zero_b, vel_n[:, 1])
@@ -1108,6 +1137,7 @@ class VectorizedDragonflySim:
             last_thrust = F_wings_b[:, 2] + F_body_drag[:, 2]
             last_power = dP_strip.sum(dim=(1, 2))
             last_stall_ratio = stalled.float().mean(dim=(1, 2))
+            last_wing_stalled = stalled.any(dim=-1)
             last_wake_dw = hind_dw.mean(dim=(1, 2))
 
             return (
@@ -1115,7 +1145,8 @@ class VectorizedDragonflySim:
                 wind_turb_n, u_fwd_filt_n, pos_n, vel_n, quat_n, omega_n,
                 w_ind_fore, w_y0, a_y0, body_accel, F_total_b, tau_total_b, F_total_w,
                 wind_w, dphi_sym_deg, last_lift_total, last_lift_fore, last_lift_hind,
-                last_thrust, last_power, last_stall_ratio, last_wake_dw, fy_rec, ge_pct, on_ground,
+                last_thrust, last_power, last_stall_ratio, last_wing_stalled, last_wake_dw,
+                fy_rec, ge_pct, on_ground, last_impact_vy_n,
             )
 
         self._raw_kernels[key] = _step_kernel
@@ -1164,14 +1195,15 @@ class VectorizedDragonflySim:
             self.servo_tau_scale, self.servo_health, self.servo_stuck_val,
             self._imu_w_x1, self._imu_w_x2, self._imu_w_y1, self._imu_w_y2,
             self._imu_a_x1, self._imu_a_x2, self._imu_a_y1, self._imu_a_y2,
-            self._noise_buf,
+            self._noise_buf, self.last_impact_vy,
         )
         (
             f_act_n, theta_act_n, abd_act_n, psi_f_n, psi_h_n, sim_time_n,
             wind_turb_n, u_fwd_filt_n, pos_n, vel_n, quat_n, omega_n,
             w_ind_fore, w_y0, a_y0, body_accel, F_total_b, tau_total_b, F_total_w,
             wind_w, dphi_sym_deg, last_lift_total, last_lift_fore, last_lift_hind,
-            last_thrust, last_power, last_stall_ratio, last_wake_dw, fy_rec, ge_pct, on_ground,
+            last_thrust, last_power, last_stall_ratio, last_wing_stalled, last_wake_dw,
+            fy_rec, ge_pct, on_ground, last_impact_vy_n,
         ) = out
 
         # Copy out of CUDA Graph static output pool into persistent state buffers (zero aliasing)
@@ -1212,10 +1244,12 @@ class VectorizedDragonflySim:
         self.last_thrust.copy_(last_thrust)
         self.last_power.copy_(last_power)
         self.last_stall_ratio.copy_(last_stall_ratio)
+        self.last_wing_stalled.copy_(last_wing_stalled)
         self.last_wake_dw.copy_(last_wake_dw)
         self.last_recoil_y.copy_(fy_rec)
         self.last_ground_effect_pct.copy_(ge_pct)
         self.last_on_ground.copy_(on_ground)
+        self.last_impact_vy.copy_(last_impact_vy_n)
         self.last_thermal_updraft.zero_()
 
         return {

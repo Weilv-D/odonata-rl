@@ -555,6 +555,14 @@ function bootstrap(): void {
     }
     if (ev === 'ui') {
       lastUiStateSig = ''; // Force immediate full DOM + 2D canvas sync on tab/dock/layer changes
+      if (store.configBounds) {
+        const bounds = {
+          xz: store.configBounds.waypoint_xz ?? ([-20, 20] as [number, number]),
+          y: store.configBounds.waypoint_y ?? ([0.5, 9.0] as [number, number]),
+        };
+        scene3d.waypointBounds = bounds;
+        vpHud.overlay.waypointBounds = bounds;
+      }
       syncWorkspaceLayout();
       helpModalEl.hidden = !store.helpOpen;
       const curF = store.activeFrame;
@@ -651,10 +659,10 @@ function bootstrap(): void {
   window.addEventListener('resize', () => {
     scene3d.resize();
     rightDock.resizeScopes();
-    vpHud.overlay.resize();
+    const overlayResized = vpHud.overlay.resize();
     rcCockpit.refreshStickGeometry();
     const f = store.activeFrame;
-    if (f && store.layers.instruments) {
+    if (overlayResized && f && store.layers.instruments) {
       vpHud.overlay.draw(f, scene3d.getLiveTrailFlat());
     }
   });

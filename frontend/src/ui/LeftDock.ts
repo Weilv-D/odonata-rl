@@ -12,7 +12,7 @@ import type {
   WaypointClickMode,
 } from '../types';
 import type { RCCockpit } from './RCCockpit';
-import { downloadBlob, escHtml, fmtSigned, isRangeDragging, markDragAwareRange, setText, syncRangeValue } from './dom';
+import { downloadBlob, escHtml, fmtSigned, isRangeDragging, markDragAwareRange, setText, syncRangeValue, updateRangeFill } from './dom';
 
 export interface LeftDockCallbacks {
   onClearTrails: () => void;
@@ -572,6 +572,7 @@ export class LeftDock {
       this.store.addLog('info', 'CTRL', `切换飞控策略权重: ${pid}`);
       this.store.showToast(`策略已切换: ${optTxt}`, 'ok');
       this.sound.click(true);
+      polSel.blur();
     });
     this.q('#ld-policy-refresh').addEventListener('click', () => {
       this.client.refreshPolicies();
@@ -788,9 +789,11 @@ export class LeftDock {
         inp.value = String(val);
         return val;
       };
-      const x = parseClamp('#wp-in-x', 0, -18, 18);
-      const y = parseClamp('#wp-in-y', 2.2, 0.6, 8.5);
-      const z = parseClamp('#wp-in-z', 0, -18, 18);
+      const [xzLo, xzHi] = this.store.configBounds?.waypoint_xz ?? [-20, 20];
+      const [yLo, yHi] = this.store.configBounds?.waypoint_y ?? [0.5, 9.0];
+      const x = parseClamp('#wp-in-x', 0, xzLo, xzHi);
+      const y = parseClamp('#wp-in-y', 2.2, yLo, yHi);
+      const z = parseClamp('#wp-in-z', 0, xzLo, xzHi);
       if (this.store.isReplaying || !this.client.isOnline) {
         this.store.showToast('当前离线或处于回放态，航点未下发', 'warn');
         return;
@@ -1064,6 +1067,9 @@ export class LeftDock {
       if (!el) return;
       el.min = String(pair[0]);
       el.max = String(pair[1]);
+      if (el.type === 'range') {
+        updateRangeFill(el);
+      }
     };
     const m = b.manual;
     if (m) {
@@ -1079,6 +1085,7 @@ export class LeftDock {
       setRange('#wt-abdp', m.abd_pitch_deg);
       setRange('#wt-abdy', m.abd_yaw_deg);
     }
+    setRange('#ld-alpha', b.alpha_rl);
     setRange('#env-turb', b.turb_sigma);
     setRange('#env-wx', b.wind_base);
     setRange('#env-wz', b.wind_base);
@@ -1090,9 +1097,9 @@ export class LeftDock {
     setRange('#wp-in-y', b.waypoint_y);
     setRange('#ld-wp-alt', b.waypoint_y);
     if (b.free_env) {
-      setRange('#ld-fe-spd', b.free_env.target_speed);
-      setRange('#ld-fe-alt', b.free_env.target_alt);
-      setRange('#ld-fe-yaw', b.free_env.target_yaw_deg);
+      setRange('#fe-spd', b.free_env.target_speed);
+      setRange('#fe-alt', b.free_env.target_alt);
+      setRange('#fe-yaw', b.free_env.target_yaw_deg);
     }
   }
 

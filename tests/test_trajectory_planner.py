@@ -69,10 +69,15 @@ def test_closed_patrol_spline_passes_waypoints_and_obeys_friction_circle():
         min_d = float(np.min(np.linalg.norm(pts - np.asarray(wp), axis=1)))
         assert min_d < 0.08
 
-    # Coupled friction-circle acceleration budget across all arc-length nodes
-    a_lat = (traj._v_grid ** 2) * traj._kappa_xz
-    assert float(np.max(a_lat)) <= lim.a_horiz_max * 1.05
-    assert float(np.max(traj._v_grid)) <= lim.v_max_powered * 1.01
+    # T-H04 FIX: Evaluate actual 3D accelerations from evaluate(t) across full period (not just internal grid arrays!)
+    ts = np.linspace(0.0, traj.period, 400, endpoint=False)
+    evals = [traj.evaluate(float(t)) for t in ts]
+    vels = np.array([e[1] for e in evals])
+    accs = np.array([e[2] for e in evals])
+    assert float(np.max(np.linalg.norm(vels, axis=1))) <= lim.v_max_powered * 1.05
+    assert float(np.max(np.hypot(accs[:, 0], accs[:, 2]))) <= lim.a_horiz_max * 1.15
+    assert float(np.max(accs[:, 1])) <= lim.a_climb_max * 1.15
+    assert float(np.max(-accs[:, 1])) <= lim.a_descent_max * 1.15
 
 
 def test_open_clamped_spline_starts_and_stops_cleanly_at_hover():
@@ -210,8 +215,11 @@ def test_sharp_corner_patrol_and_two_waypoint_loop():
     lim = AnisotropicLimits(v_max_powered=3.2, v_climb_max=1.1, v_descent_max=0.6, a_horiz_max=2.4)
     hairpin = [[0.0, 2.0, 0.0], [4.0, 3.2, 0.0], [4.2, 2.0, 0.4], [0.0, 2.0, 0.4]]
     traj_hp = SmoothSplineTrajectory(hairpin, closed=True, limits=lim)
-    a_lat = (traj_hp._v_grid ** 2) * traj_hp._kappa_xz
-    assert float(np.max(a_lat)) <= lim.a_horiz_max * 1.08
+    # T-H04 FIX: Verify evaluated 3D horizontal & vertical accelerations across the full hairpin period
+    hp_accs = np.array([traj_hp.evaluate(float(t))[2] for t in np.linspace(0.0, traj_hp.period, 400, endpoint=False)])
+    assert float(np.max(np.hypot(hp_accs[:, 0], hp_accs[:, 2]))) <= lim.a_horiz_max * 1.15
+    assert float(np.max(hp_accs[:, 1])) <= lim.a_climb_max * 1.15
+    assert float(np.max(-hp_accs[:, 1])) <= lim.a_descent_max * 1.15
 
     # 2-waypoint closed loop must map wp 0 and wp 1 to distinct times in [0, period)
     two_wp = [[0.0, 2.0, 0.0], [4.0, 2.2, 0.0]]

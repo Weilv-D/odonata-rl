@@ -153,6 +153,13 @@ impl RustGruActor {
                 )));
             }
         }
+        if !rms_mean.iter().all(|v| v.is_finite())
+            || !rms_var.iter().all(|&v| v.is_finite() && v >= 0.0)
+        {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "rms_mean must be finite and rms_var must be finite and >= 0",
+            ));
+        }
         let rms_inv_std = rms_var.iter().map(|&v| 1.0 / (v + 1e-6).sqrt()).collect();
         Ok(Self {
             frame_dim,
@@ -202,11 +209,11 @@ impl RustGruActor {
 
         // 1) Optional no-history mask + RunningMeanStd normalize
         let mask_start = obs_dim - self.frame_dim;
-        for i in 0..obs_dim {
+        for (i, &obs_v) in actor_obs.iter().enumerate() {
             let v = if self.no_history_actor && i < mask_start {
                 0.0
             } else {
-                actor_obs[i]
+                obs_v
             };
             let n = (v - self.rms_mean[i]) * self.rms_inv_std[i];
             self.norm_buf[i] = n.clamp(-8.0, 8.0);

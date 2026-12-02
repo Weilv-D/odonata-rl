@@ -182,12 +182,24 @@ def _is_origin_allowed(origin: str) -> bool:
     return False
 
 
+def _build_cors_origin_regex() -> str:
+    extra_re = os.environ.get("ODONATA_ALLOWED_ORIGIN_REGEX", "").strip()
+    if extra_re:
+        try:
+            re.compile(extra_re, re.IGNORECASE)
+            return f"(?i)(?:(?:^https?://(localhost|127\\.0\\.0\\.1|\\[::1\\])(:\\d+)?$)|(?:{extra_re}))"
+        except re.error:
+            logger.warning("Ignoring invalid ODONATA_ALLOWED_ORIGIN_REGEX: %s", extra_re)
+    return _LOCAL_ORIGIN_REGEX
+
+
 _EXTRA_CORS_ORIGINS = _parse_extra_allowed_origins()
+_CORS_ORIGIN_REGEX = _build_cors_origin_regex()
 app = FastAPI(title="ODONATA-M200 Dragonfly Aero, RC & Residual RL Digital Twin", version="2.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_EXTRA_CORS_ORIGINS,
-    allow_origin_regex=_LOCAL_ORIGIN_REGEX,
+    allow_origin_regex=_CORS_ORIGIN_REGEX,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -941,6 +953,7 @@ class LiveDigitalTwinSession:
 
     def _reset_battery(self) -> None:
         sim = self.env.sim
+        was_low_batt_landing = self._low_batt_landing
         sim.batt_soc[:] = 1.0
         sim.batt_mah_used[:] = 0.0
         sim.batt_voltage_v[:] = 8.35
@@ -950,6 +963,15 @@ class LiveDigitalTwinSession:
         sim.endurance_min[:] = 12.0
         self._low_batt_landing = False
         self._patch_fast_sim()
+        # Recover cleanly to FLYING when user swaps battery / enables infinite battery during low-batt auto-landing
+        if was_low_batt_landing and self.flight_phase == "LANDING" and not self.emergency_killed:
+            self.flight_phase = "FLYING"
+            self._ctrl_sub_idx = 0
+            self._state_dirty = True
+            if self.control_mode == "rc":
+                self._latch_rc_hold()
+            elif self.control_mode == "waypoint":
+                self._replan_waypoint_trajectory()
 
     def _reset_benchmark_accumulators(self) -> None:
         self.benchmark_result = None
@@ -1482,6 +1504,12 @@ class LiveDigitalTwinSession:
                     self._ref_path_dirty = True
                     self._reset_benchmark_accumulators()
                     if new_rm == "timed":
+                        if self.control_mode in ("manual", "rc", "waypoint"):
+                            was_man = (self.control_mode == "manual")
+                            self.control_mode = "residual_rl" if (self.policy_loaded and self.alpha_rl > 1e-6) else "classical"
+                            if was_man:
+                                self._restore_user_wind()
+                        self.free_flight = True
                         self.reset(task_id=min(3, self.task_id), ground_start=False, reset_battery=True)
                         self.running = True
             if "benchmark_duration_s" in msg:
@@ -3246,10 +3274,6 @@ async def ws_sim(websocket: WebSocket) -> None:
         send_lock = asyncio.Lock()
         wake_ev = asyncio.Event()
 
-        def _apply_msg(msg: Dict[str, Any]) -> Optional[str]:
-            with lock:
-                return session.handle_message(msg, defer_policy_io=True)
-
         def _tick_session() -> Tuple[str, bool, int]:
             with lock:
                 frame = session.step_and_pack()
@@ -3273,14 +3297,44 @@ async def ws_sim(websocket: WebSocket) -> None:
             except Exception:
                 pass
 
-        async def _load_and_swap_policy(pid: str, force_refresh: bool = False) -> None:
-            # Heavy disk I/O + torch.load + Rust GRU conversion run OFF-LOCK in worker thread
-            bundle = await asyncio.to_thread(session.prepare_policy_load, pid, force_refresh)
-            with lock:
-                session.apply_prepared_policy(bundle)
-            wake_ev.set()
+        policy_req_gen = 0
+        catalog_req_gen = 0
+        bg_tasks: set[asyncio.Task[Any]] = set()
+
+        def _spawn_bg(coro: Any) -> None:
+            task = asyncio.create_task(coro)
+            bg_tasks.add(task)
+            task.add_done_callback(bg_tasks.discard)
+
+        async def _load_and_swap_policy(pid: str, req_gen: int, force_refresh: bool = False) -> None:
+            try:
+                # Heavy disk I/O + torch.load + Rust GRU conversion run OFF-LOCK in worker thread
+                bundle = await asyncio.to_thread(session.prepare_policy_load, pid, force_refresh)
+                with lock:
+                    if req_gen != policy_req_gen:
+                        return
+                    session.apply_prepared_policy(bundle)
+                wake_ev.set()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Background policy load failed for %s: %s", pid, exc)
+
+        async def _refresh_catalog_bg(req_gen: int) -> None:
+            try:
+                catalog = await asyncio.to_thread(session.prepare_policy_catalog, True)
+                with lock:
+                    if req_gen != catalog_req_gen:
+                        return
+                    session.apply_policy_catalog(catalog)
+                wake_ev.set()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Background policy catalog refresh failed: %s", exc)
 
         async def _receiver() -> None:
+            nonlocal policy_req_gen, catalog_req_gen
             try:
                 while True:
                     raw = await websocket.receive_text()
@@ -3292,17 +3346,42 @@ async def ws_sim(websocket: WebSocket) -> None:
                         mtype = msg.get("type", "")
                         if mtype == "select_policy":
                             pid = str(msg.get("policy_id", "classical"))
-                            await _load_and_swap_policy(pid, force_refresh=False)
-                        elif mtype == "refresh_policies":
-                            catalog = await asyncio.to_thread(session.prepare_policy_catalog, True)
+                            is_classical = (pid == "classical")
                             with lock:
-                                session.apply_policy_catalog(catalog)
-                            wake_ev.set()
+                                policy_req_gen += 1
+                                gen = policy_req_gen
+                                if is_classical:
+                                    # Fast-path switch to classical takes microseconds and needs no disk I/O
+                                    session.apply_prepared_policy({
+                                        "pid": "classical",
+                                        "auto": False,
+                                        "catalog": session.available_policies,
+                                        "entry": None,
+                                        "policy": None,
+                                        "fast_actor": None,
+                                        "error": "",
+                                    })
+                            if is_classical:
+                                wake_ev.set()
+                                continue
+                            _spawn_bg(_load_and_swap_policy(pid, gen, force_refresh=False))
+                        elif mtype == "refresh_policies":
+                            with lock:
+                                catalog_req_gen += 1
+                                cgen = catalog_req_gen
+                            _spawn_bg(_refresh_catalog_bg(cgen))
                         else:
-                            deferred_pid = _apply_msg(msg)
+                            gen = 0
+                            with lock:
+                                deferred_pid = session.handle_message(msg, defer_policy_io=True)
+                                if mtype == "set_params" and msg.get("control_mode") == "classical":
+                                    policy_req_gen += 1
+                                if deferred_pid is not None:
+                                    policy_req_gen += 1
+                                    gen = policy_req_gen
                             wake_ev.set()
                             if deferred_pid is not None:
-                                await _load_and_swap_policy(deferred_pid, force_refresh=False)
+                                _spawn_bg(_load_and_swap_policy(deferred_pid, gen, force_refresh=False))
                     except (json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
                         logger.debug("Ignored malformed WS message: %s", exc)
                         await _send_error(f"Malformed message: {exc}")
@@ -3354,7 +3433,10 @@ async def ws_sim(websocket: WebSocket) -> None:
         finally:
             timer_guard.release()
             recv_task.cancel()
-            await asyncio.gather(recv_task, return_exceptions=True)
+            pending_bg = list(bg_tasks)
+            for t in pending_bg:
+                t.cancel()
+            await asyncio.gather(recv_task, *pending_bg, return_exceptions=True)
     finally:
         with _WS_LOCK:
             _ACTIVE_WS_COUNT = max(0, _ACTIVE_WS_COUNT - 1)
