@@ -21,15 +21,18 @@ Clean 2-Axis Avionics Architecture:
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import ctypes
 import json
 import logging
 import math
 from pathlib import Path
 import random
 import re
+import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -43,6 +46,38 @@ except Exception:
 
 logger = logging.getLogger(__name__)
 _TORCH_THREADS_CONFIGURED = False
+_WIN_TIMER_LOCK = threading.Lock()
+_WIN_TIMER_REFS = 0
+
+
+@contextlib.contextmanager
+def _high_res_timer_scope() -> Iterator[None]:
+    """Request 1 ms OS timer resolution on Windows during active 100 Hz WS streaming (no-op on POSIX)."""
+    global _WIN_TIMER_REFS
+    acquired = False
+    if sys.platform == "win32":
+        with _WIN_TIMER_LOCK:
+            if _WIN_TIMER_REFS == 0:
+                try:
+                    ctypes.windll.winmm.timeBeginPeriod(1)
+                    acquired = True
+                except Exception:
+                    acquired = False
+            else:
+                acquired = True
+            if acquired:
+                _WIN_TIMER_REFS += 1
+    try:
+        yield
+    finally:
+        if acquired and sys.platform == "win32":
+            with _WIN_TIMER_LOCK:
+                _WIN_TIMER_REFS = max(0, _WIN_TIMER_REFS - 1)
+                if _WIN_TIMER_REFS == 0:
+                    try:
+                        ctypes.windll.winmm.timeEndPeriod(1)
+                    except Exception:
+                        pass
 
 
 def _configure_realtime_torch_threads() -> None:
@@ -487,6 +522,8 @@ class LiveDigitalTwinSession:
         self._ref_path_dirty = True
         self._state_dirty = True
         self.include_strips: bool = True
+        self.delta_session: bool = False
+        self._last_sent_session_sig: Optional[Tuple[Any, ...]] = None
         self.stream_hz: int = 100
         self._rng = random.Random()
         self._ctrl_sub_idx: int = 0
@@ -1216,6 +1253,9 @@ class LiveDigitalTwinSession:
                 self.running = bool(msg["running"])
             if "include_strips" in msg:
                 self.include_strips = bool(msg["include_strips"])
+            if "delta_session" in msg:
+                self.delta_session = bool(msg["delta_session"])
+                self._last_sent_session_sig = None
             if "stream_hz" in msg:
                 raw_hz = int(_safe_float(msg["stream_hz"], float(self.stream_hz), 50.0, 100.0))
                 new_hz = 100 if raw_hz >= 75 else 50
@@ -2615,6 +2655,45 @@ class LiveDigitalTwinSession:
             + (self.last_goal_pos[2] - float(sim.pos[0, 2])) ** 2
         )
 
+        alpha_rl_r = round(self.alpha_rl, 2)
+        wind_base_r = tuple(round(float(x), 2) for x in self.wind_base_vec)
+        turb_sigma_r = round(float(self.turb_sigma), 2)
+        mass_scale_r = round(float(sim.mass_scale[0].item()), 2)
+        aero_scale_r = round(float(sim.aero_scale[0].item()), 2)
+        fault_health_r = round(float(self.fault_health), 2)
+        fault_stuck_r = round(float(self.fault_stuck_deg), 1)
+        active_wp_r = tuple(round(float(x), 2) for x in self.active_waypoint)
+        wps_r = tuple(tuple(round(float(c), 2) for c in w) for w in self.waypoints)
+        fe = self.free_env
+        free_env_sig = (
+            float(fe.get("target_speed", 0.0)),
+            float(fe.get("target_alt", 2.0)),
+            float(fe.get("target_yaw_deg", 0.0)),
+            bool(fe.get("glide", False)),
+        )
+        manual_sig = tuple((k, round(float(v), 2)) for k, v in self.manual_cmd.items())
+        session_sig: Tuple[Any, ...] = (
+            alpha_rl_r,
+            glide_latched,
+            self.infinite_battery,
+            self._low_batt_landing,
+            free_env_sig,
+            wind_base_r,
+            turb_sigma_r,
+            self.wind_user_override,
+            mass_scale_r,
+            aero_scale_r,
+            self.fault_wing,
+            fault_health_r,
+            fault_stuck_r,
+            self.waypoint_patrol,
+            self.waypoint_idx,
+            active_wp_r,
+            wps_r,
+            manual_sig,
+        )
+        emit_session = (not self.delta_session) or (session_sig != self._last_sent_session_sig)
+
         payload: Dict[str, Any] = {
             "t": round(float(sim.sim_time[0].item()), 3),
             "ep_t": round(float(self.env.ep_time[0].item()), 3),
@@ -2665,26 +2744,6 @@ class LiveDigitalTwinSession:
             "cmd_base": [round(float(x), 3) for x in self.last_base_cmd[0].tolist()],
             "res_action": [round(float(x), 3) for x in self.last_res_action[0].tolist()],
             "wind_world": [round(float(x), 3) for x in wind_tot.tolist()],
-            "session": {
-                "alpha_rl_setting": round(self.alpha_rl, 2),
-                "glide_latched": glide_latched,
-                "infinite_battery": self.infinite_battery,
-                "low_batt_landing": self._low_batt_landing,
-                "free_env": dict(self.free_env),
-                "wind_base": [round(float(x), 2) for x in self.wind_base_vec],
-                "turb_sigma": round(float(self.turb_sigma), 2),
-                "wind_user_override": self.wind_user_override,
-                "mass_scale": round(float(sim.mass_scale[0].item()), 2),
-                "aero_scale": round(float(sim.aero_scale[0].item()), 2),
-                "fault_wing": self.fault_wing,
-                "fault_health": round(float(self.fault_health), 2),
-                "fault_stuck_deg": round(float(self.fault_stuck_deg), 1),
-                "waypoint_patrol": self.waypoint_patrol,
-                "waypoint_idx": self.waypoint_idx,
-                "active_waypoint": [round(float(x), 2) for x in self.active_waypoint],
-                "waypoints": [[round(float(c), 2) for c in w] for w in self.waypoints],
-                "manual": {k: round(float(v), 2) for k, v in self.manual_cmd.items()},
-            },
             "rma": rma_payload,
             "telemetry": {
                 "lift_total_N": round(float(sim.last_lift_total[0].item()), 3),
@@ -2743,6 +2802,29 @@ class LiveDigitalTwinSession:
             },
             "strips": strips_out,
         }
+
+        if emit_session:
+            payload["session"] = {
+                "alpha_rl_setting": alpha_rl_r,
+                "glide_latched": glide_latched,
+                "infinite_battery": self.infinite_battery,
+                "low_batt_landing": self._low_batt_landing,
+                "free_env": dict(self.free_env),
+                "wind_base": list(wind_base_r),
+                "turb_sigma": turb_sigma_r,
+                "wind_user_override": self.wind_user_override,
+                "mass_scale": mass_scale_r,
+                "aero_scale": aero_scale_r,
+                "fault_wing": self.fault_wing,
+                "fault_health": fault_health_r,
+                "fault_stuck_deg": fault_stuck_r,
+                "waypoint_patrol": self.waypoint_patrol,
+                "waypoint_idx": self.waypoint_idx,
+                "active_waypoint": list(active_wp_r),
+                "waypoints": [list(w) for w in wps_r],
+                "manual": dict(manual_sig),
+            }
+            self._last_sent_session_sig = session_sig
 
         if self._ref_path_dirty:
             payload["ref_path"] = self._build_reference_path()
@@ -2866,7 +2948,11 @@ async def ws_sim(websocket: WebSocket) -> None:
                     try:
                         msg = _orjson.loads(raw) if _orjson is not None else json.loads(raw)
                         if isinstance(msg, dict):
-                            await asyncio.to_thread(_apply_msg, msg)
+                            mtype = msg.get("type", "")
+                            if mtype in ("select_policy", "refresh_policies"):
+                                await asyncio.to_thread(_apply_msg, msg)
+                            else:
+                                _apply_msg(msg)
                             wake_ev.set()
                     except (json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
                         logger.debug("Ignored malformed WS message: %s", exc)
@@ -2880,28 +2966,38 @@ async def ws_sim(websocket: WebSocket) -> None:
         recv_task = asyncio.create_task(_receiver())
         next_deadline = time.perf_counter()
         try:
-            while not recv_task.done():
-                wake_ev.clear()
-                frame_text, is_active, stream_hz = await asyncio.to_thread(_tick_session)
-                await asyncio.wait_for(websocket.send_text(frame_text), timeout=5.0)
-                if is_active:
-                    target_period = 1.0 / max(20, min(120, stream_hz))
-                    now = time.perf_counter()
-                    next_deadline += target_period
-                    if now - next_deadline > 0.05:
-                        next_deadline = now
-                    sleep_s = next_deadline - now
-                    if sleep_s > 0.0015:
-                        await asyncio.sleep(sleep_s)
+            with _high_res_timer_scope():
+                while not recv_task.done():
+                    wake_ev.clear()
+                    # Direct ~1.1 ms Rust step avoids 100 Hz thread-pool dispatch jitter
+                    if session._fast_sim is not None:
+                        frame_text, is_active, stream_hz = _tick_session()
                     else:
-                        await asyncio.sleep(0)
-                else:
-                    # Paused / crashed: low-rate 4 Hz heartbeat, but wake instantaneously on any command
-                    try:
-                        await asyncio.wait_for(wake_ev.wait(), timeout=0.25)
-                    except asyncio.TimeoutError:
-                        pass
-                    next_deadline = time.perf_counter()
+                        frame_text, is_active, stream_hz = await asyncio.to_thread(_tick_session)
+                    await asyncio.wait_for(websocket.send_text(frame_text), timeout=5.0)
+                    if is_active:
+                        target_period = 1.0 / max(20, min(120, stream_hz))
+                        now = time.perf_counter()
+                        next_deadline += target_period
+                        if now - next_deadline > 0.05:
+                            next_deadline = now
+                        sleep_s = next_deadline - now
+                        if sleep_s > 0.0020:
+                            await asyncio.sleep(sleep_s - 0.0012)
+                        # Fine cooperative alignment (< 2.5 ms cap) for sub-millisecond arrival jitter
+                        spin_limit = time.perf_counter() + 0.0025
+                        while not wake_ev.is_set():
+                            t_now = time.perf_counter()
+                            if t_now >= next_deadline or t_now >= spin_limit:
+                                break
+                            await asyncio.sleep(0)
+                    else:
+                        # Paused / crashed: low-rate 4 Hz heartbeat, but wake instantaneously on any command
+                        try:
+                            await asyncio.wait_for(wake_ev.wait(), timeout=0.25)
+                        except asyncio.TimeoutError:
+                            pass
+                        next_deadline = time.perf_counter()
         except (WebSocketDisconnect, ConnectionResetError, asyncio.TimeoutError):
             pass
         except Exception as exc:

@@ -36,8 +36,14 @@ export class ScopesRenderer {
   private readonly repHind: Float32Array;
   private readonly repRecoil: Float32Array;
 
-  // Cached canvas DPR per canvas & UVLM bounds
+  // Cached canvas DPR, offscreen static backdrops & UVLM bounds
   private dpr = 1;
+  private forceBgCv: HTMLCanvasElement | null = null;
+  private forceBgKey = '';
+  private resBgCv: HTMLCanvasElement | null = null;
+  private resBgKey = '';
+  private rcBgCv: HTMLCanvasElement | null = null;
+  private rcBgKey = '';
   private cachedUvlmRef: UVLMSweepPoint[] | null = null;
   private uvlmLMin = 0;
   private uvlmLMax = 3;
@@ -114,7 +120,149 @@ export class ScopesRenderer {
         }
       }
     }
+    if (changed) {
+      this.forceBgKey = '';
+      this.resBgKey = '';
+      this.rcBgKey = '';
+    }
     return changed;
+  }
+
+  /** Push live force telemetry into the ring buffer without redrawing (keeps 100% waveform fidelity at 30 Hz draw rate). */
+  public pushSampleOnly(frame: SimFrame): boolean {
+    const simAdvanced = frame.t !== this.lastPushedSimT;
+    if (simAdvanced || this.ringCount === 0) {
+      this.lastPushedSimT = frame.t;
+      this.histTotal[this.ringHead] = frame.telemetry.lift_total_N;
+      this.histFore[this.ringHead] = frame.telemetry.lift_fore_N;
+      this.histHind[this.ringHead] = frame.telemetry.lift_hind_N;
+      this.histRecoil[this.ringHead] = frame.physics?.recoil_y_N ?? 0;
+      this.ringHead = (this.ringHead + 1) % this.maxLen;
+      if (this.ringCount < this.maxLen) this.ringCount += 1;
+      return true;
+    }
+    return false;
+  }
+
+  private ensureForceBackdrop(w: number, h: number, dpr: number): HTMLCanvasElement | null {
+    const key = `${w}x${h}@${dpr}`;
+    if (this.forceBgCv && this.forceBgKey === key) return this.forceBgCv;
+    if (typeof document === 'undefined') return null;
+    const bg = this.forceBgCv ?? document.createElement('canvas');
+    bg.width = w;
+    bg.height = h;
+    const ctx = bg.getContext('2d');
+    if (!ctx) return null;
+    ctx.clearRect(0, 0, w, h);
+
+    const padL = 32 * dpr;
+    const padR = 10 * dpr;
+    const padT = 10 * dpr;
+    const padB = 22 * dpr;
+    const pw = w - padL - padR;
+    const ph = h - padT - padB;
+    const yMin = -1.2;
+    const yMax = 5.0;
+    const invSpan = 1 / (yMax - yMin);
+    const mapY = (v: number) => padT + ph * (1 - Math.max(0, Math.min(1, (v - yMin) * invSpan)));
+
+    ctx.strokeStyle = 'rgba(255,255,255,0.07)';
+    ctx.lineWidth = 1 * dpr;
+    ctx.font = `500 ${9.5 * dpr}px "JetBrains Mono", monospace`;
+    ctx.fillStyle = '#9aa8ba';
+    ctx.textAlign = 'right';
+    for (const v of [0, 2, 4]) {
+      const yy = mapY(v);
+      ctx.beginPath();
+      ctx.moveTo(padL, yy);
+      ctx.lineTo(w - padR, yy);
+      ctx.stroke();
+      ctx.fillText(`${v}N`, padL - 5 * dpr, yy + 3.2 * dpr);
+    }
+
+    ctx.font = `600 ${9.2 * dpr}px "JetBrains Mono", monospace`;
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#f5a623'; ctx.fillText('●总升力', padL + pw * 0.00, h - 6 * dpr);
+    ctx.fillStyle = '#38bdf8'; ctx.fillText('●前翼', padL + pw * 0.30, h - 6 * dpr);
+    ctx.fillStyle = '#34d399'; ctx.fillText('●后翼', padL + pw * 0.54, h - 6 * dpr);
+    ctx.fillStyle = '#a78bfa'; ctx.fillText('●反冲', padL + pw * 0.77, h - 6 * dpr);
+
+    this.forceBgCv = bg;
+    this.forceBgKey = key;
+    return bg;
+  }
+
+  private ensureResBackdrop(w: number, h: number, dpr: number): HTMLCanvasElement | null {
+    const key = `${w}x${h}@${dpr}`;
+    if (this.resBgCv && this.resBgKey === key) return this.resBgCv;
+    if (typeof document === 'undefined') return null;
+    const bg = this.resBgCv ?? document.createElement('canvas');
+    bg.width = w;
+    bg.height = h;
+    const ctx = bg.getContext('2d');
+    if (!ctx) return null;
+    ctx.clearRect(0, 0, w, h);
+
+    const padL = 8 * dpr;
+    const padR = 8 * dpr;
+    const padT = 12 * dpr;
+    const padB = 20 * dpr;
+    const pw = w - padL - padR;
+    const ph = h - padT - padB;
+    const midY = padT + ph * 0.5;
+
+    ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+    ctx.lineWidth = 1 * dpr;
+    ctx.beginPath();
+    ctx.moveTo(padL, midY);
+    ctx.lineTo(w - padR, midY);
+    ctx.stroke();
+
+    const step = pw / 8;
+    ctx.font = `600 ${9.0 * dpr}px "JetBrains Mono", monospace`;
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#9aa8ba';
+    for (let i = 0; i < 8; i++) {
+      const cx = padL + i * step + step * 0.5;
+      ctx.fillText(RES_LABELS[i], cx, h - 5 * dpr);
+    }
+
+    this.resBgCv = bg;
+    this.resBgKey = key;
+    return bg;
+  }
+
+  private ensureRcBackdrop(w: number, h: number, dpr: number): HTMLCanvasElement | null {
+    const key = `${w}x${h}@${dpr}`;
+    if (this.rcBgCv && this.rcBgKey === key) return this.rcBgCv;
+    if (typeof document === 'undefined') return null;
+    const bg = this.rcBgCv ?? document.createElement('canvas');
+    bg.width = w;
+    bg.height = h;
+    const ctx = bg.getContext('2d');
+    if (!ctx) return null;
+    ctx.clearRect(0, 0, w, h);
+
+    const padL = 56 * dpr;
+    const padR = 42 * dpr;
+    const padT = 5 * dpr;
+    const padB = 5 * dpr;
+    const rowH = (h - padT - padB) / 8;
+    const barW = Math.max(10 * dpr, w - padL - padR);
+    const barH = Math.max(2 * dpr, rowH - 7 * dpr);
+    const barPadY = Math.max(1 * dpr, (rowH - barH) * 0.5);
+
+    for (let i = 0; i < 8; i++) {
+      const y = padT + i * rowH;
+      ctx.fillStyle = 'rgba(255,255,255,0.07)';
+      ctx.fillRect(padL, y + barPadY, barW, barH);
+      ctx.fillStyle = 'rgba(255,255,255,0.24)';
+      ctx.fillRect(padL + barW * 0.5, y + 2 * dpr, 1 * dpr, Math.max(2 * dpr, rowH - 4 * dpr));
+    }
+
+    this.rcBgCv = bg;
+    this.rcBgKey = key;
+    return bg;
   }
 
   public clearHistory(): void {
@@ -142,16 +290,7 @@ export class ScopesRenderer {
     this.lastVis = vis;
 
     // Push live force sample ONLY when simulation time actually advances (never wash out waveform while paused!)
-    const simAdvanced = frame.t !== this.lastPushedSimT;
-    if (replaySlice === null && (simAdvanced || this.ringCount === 0)) {
-      this.lastPushedSimT = frame.t;
-      this.histTotal[this.ringHead] = frame.telemetry.lift_total_N;
-      this.histFore[this.ringHead] = frame.telemetry.lift_fore_N;
-      this.histHind[this.ringHead] = frame.telemetry.lift_hind_N;
-      this.histRecoil[this.ringHead] = frame.physics?.recoil_y_N ?? 0;
-      this.ringHead = (this.ringHead + 1) % this.maxLen;
-      if (this.ringCount < this.maxLen) this.ringCount += 1;
-    }
+    const simAdvanced = replaySlice === null ? this.pushSampleOnly(frame) : true;
 
     // If paused with identical sim timestamp and unchanged visibility/replay, skip redundant canvas redraw
     if (!simAdvanced && !visChanged && replaySlice === null && prevFrame !== null && !frame.running) {
@@ -258,19 +397,10 @@ export class ScopesRenderer {
     const invSpan = 1 / (yMax - yMin);
     const mapY = (v: number) => padT + ph * (1 - Math.max(0, Math.min(1, (v - yMin) * invSpan)));
 
-    // Horizontal reference gridlines
-    ctx.strokeStyle = 'rgba(255,255,255,0.07)';
-    ctx.lineWidth = 1 * dpr;
-    ctx.font = `500 ${9.5 * dpr}px "JetBrains Mono", monospace`;
-    ctx.fillStyle = '#9aa8ba';
-    ctx.textAlign = 'right';
-    for (const v of [0, 2, 4]) {
-      const yy = mapY(v);
-      ctx.beginPath();
-      ctx.moveTo(padL, yy);
-      ctx.lineTo(w - padR, yy);
-      ctx.stroke();
-      ctx.fillText(`${v}N`, padL - 5 * dpr, yy + 3.2 * dpr);
+    // Blit cached static gridlines, axis ticks & legend in 1 drawImage call
+    const bg = this.ensureForceBackdrop(w, h, dpr);
+    if (bg) {
+      ctx.drawImage(bg, 0, 0);
     }
 
     // Weight reference line (1.96 N)
@@ -304,13 +434,6 @@ export class ScopesRenderer {
     drawSeries(sFore, 'rgba(56, 189, 248, 0.88)', 1.35);
     drawSeries(sHind, 'rgba(52, 211, 153, 0.88)', 1.35);
     drawSeries(sTotal, '#f5a623', 2.1);
-
-    ctx.font = `600 ${9.2 * dpr}px "JetBrains Mono", monospace`;
-    ctx.textAlign = 'left';
-    ctx.fillStyle = '#f5a623'; ctx.fillText('●总升力', padL + pw * 0.00, h - 6 * dpr);
-    ctx.fillStyle = '#38bdf8'; ctx.fillText('●前翼', padL + pw * 0.30, h - 6 * dpr);
-    ctx.fillStyle = '#34d399'; ctx.fillText('●后翼', padL + pw * 0.54, h - 6 * dpr);
-    ctx.fillStyle = '#a78bfa'; ctx.fillText('●反冲', padL + pw * 0.77, h - 6 * dpr);
   }
 
   private drawResidualScope(resAction: number[], alphaRl: number): void {
@@ -330,29 +453,23 @@ export class ScopesRenderer {
     const ph = h - padT - padB;
     const midY = padT + ph * 0.5;
 
-    ctx.strokeStyle = 'rgba(255,255,255,0.12)';
-    ctx.lineWidth = 1 * dpr;
-    ctx.beginPath();
-    ctx.moveTo(padL, midY);
-    ctx.lineTo(w - padR, midY);
-    ctx.stroke();
+    const bg = this.ensureResBackdrop(w, h, dpr);
+    if (bg) {
+      ctx.drawImage(bg, 0, 0);
+    }
 
     const step = pw / 8;
     const barW = Math.max(8 * dpr, step * 0.54);
-    ctx.font = `600 ${9.0 * dpr}px "JetBrains Mono", monospace`;
-    ctx.textAlign = 'center';
     for (let i = 0; i < 8; i++) {
       const val = (resAction[i] ?? 0) * alphaRl;
       const cx = padL + i * step + step * 0.5;
       const bh = Math.max(-1, Math.min(1, val)) * (ph * 0.44);
       ctx.fillStyle = val >= 0 ? '#34d399' : '#f5a623';
       ctx.fillRect(cx - barW * 0.5, bh >= 0 ? midY - bh : midY, barW, Math.max(1.2 * dpr, Math.abs(bh)));
-
-      ctx.fillStyle = '#9aa8ba';
-      ctx.fillText(RES_LABELS[i], cx, h - 5 * dpr);
     }
 
     if (alphaRl <= 0.01) {
+      ctx.textAlign = 'center';
       ctx.fillStyle = 'rgba(148, 163, 184, 0.78)';
       ctx.font = `500 ${9.5 * dpr}px "Inter", "Noto Sans SC", sans-serif`;
       ctx.fillText('经典底座模式（Δu_RL = 0）', w * 0.5, padT + ph * 0.25);
@@ -367,6 +484,11 @@ export class ScopesRenderer {
     if (!w || !h) return;
     const dpr = this.dpr;
     ctx.clearRect(0, 0, w, h);
+
+    const bg = this.ensureRcBackdrop(w, h, dpr);
+    if (bg) {
+      ctx.drawImage(bg, 0, 0);
+    }
 
     const padL = 56 * dpr;
     const padR = 42 * dpr;
@@ -386,12 +508,6 @@ export class ScopesRenderer {
       ctx.fillStyle = failsafe ? '#f87171' : '#9aa8ba';
       ctx.textAlign = 'left';
       ctx.fillText(RC_NAMES[i], 4 * dpr, y + rowH * 0.72);
-
-      ctx.fillStyle = 'rgba(255,255,255,0.07)';
-      ctx.fillRect(padL, y + barPadY, barW, barH);
-
-      ctx.fillStyle = 'rgba(255,255,255,0.24)';
-      ctx.fillRect(padL + barW * 0.5, y + 2 * dpr, 1 * dpr, Math.max(2 * dpr, rowH - 4 * dpr));
 
       ctx.fillStyle = failsafe ? '#ef4444' : (i < 4 ? '#38bdf8' : '#34d399');
       ctx.fillRect(padL, y + barPadY, barW * norm, barH);

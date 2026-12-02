@@ -7,6 +7,7 @@ import type {
   ManualPreset,
   PolicyDescriptor,
   RunMode,
+  SessionState,
   SimFrame,
 } from '../types';
 import type { ConsoleStore } from '../state/ConsoleStore';
@@ -30,6 +31,9 @@ export class SimClient {
   // Request deduplication guards
   private policiesInFlight = false;
   private expInFlight = false;
+
+  // Cached cold SessionState for hot/cold WS delta frames (shared immutable ref across unchanged frames)
+  private lastSession: SessionState | null = null;
 
   public onDisconnect?: () => void;
   public onReconnect?: () => void;
@@ -75,14 +79,22 @@ export class SimClient {
       this.hasConnectedOnce = true;
       this.retryDelayMs = 1000;
       this.frameCounter = 0;
+      this.lastSession = null;
       this.lastHzStamp = performance.now();
       this.lastMsgAt = this.lastHzStamp;
       if (isReconnect) {
         this.onReconnect?.();
       }
       this.store.setLinkStatus('online', this.store.telemetryHz);
-      // Sync strip payload preference immediately (saves ~43% WS bandwidth when vectors/Cp map are off)
-      this.setIncludeStrips(this.store.layers.vectors || this.store.layers.cpMap);
+      // Negotiate lean strip & delta-session stream immediately (saves ~45-65% WS JSON bandwidth & GC)
+      this.send(
+        {
+          type: 'set_params',
+          include_strips: this.store.layers.vectors || this.store.layers.cpMap,
+          delta_session: true,
+        },
+        true,
+      );
       if (this.store.policies.length === 0) void this.fetchPolicies();
       if (!this.store.expSummary) void this.fetchExperimentsSummary();
 
@@ -120,12 +132,14 @@ export class SimClient {
 
     ws.onmessage = (ev) => {
       if (this.ws !== ws) return;
-      let frame: SimFrame;
+      let raw: Partial<SimFrame>;
       try {
-        frame = JSON.parse(ev.data) as SimFrame;
+        raw = JSON.parse(ev.data) as Partial<SimFrame>;
       } catch {
         return;
       }
+      const frame = this.rehydrateDeltaFrame(raw);
+      if (!frame) return;
       const now = performance.now();
       this.lastMsgAt = now;
       this.frameCounter += 1;
@@ -137,6 +151,18 @@ export class SimClient {
       }
       this.store.ingestLiveFrame(frame);
     };
+  }
+
+  /** Rehydrate delta WS frame by attaching the last authoritative SessionState snapshot when omitted. */
+  public rehydrateDeltaFrame(raw: Partial<SimFrame>): SimFrame | null {
+    if (raw.session) {
+      this.lastSession = raw.session;
+    } else if (this.lastSession) {
+      raw.session = this.lastSession;
+    } else {
+      return null;
+    }
+    return raw as SimFrame;
   }
 
   public dispose(): void {

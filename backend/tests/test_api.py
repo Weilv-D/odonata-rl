@@ -195,3 +195,34 @@ def test_discover_policies_rejects_nonpositive_obs_dim(tmp_path: Path, monkeypat
         assert entry["compatible"] is False
     finally:
         monkeypatch.setattr(srv, "_POLICY_CATALOG_CACHE", None)
+
+
+def test_delta_session_omission_and_change_reemission() -> None:
+    sess = LiveDigitalTwinSession()
+    sess.handle_message({"type": "set_params", "include_strips": False, "delta_session": True})
+
+    # Frame 1 after opting in MUST include full session
+    f1 = sess.step_and_pack()
+    assert "session" in f1
+    size_full = len(orjson.dumps(f1))
+
+    # Frame 2 with unchanged cold config omits session and shrinks payload significantly
+    f2 = sess.step_and_pack()
+    assert "session" not in f2
+    size_delta = len(orjson.dumps(f2))
+    assert size_delta < size_full * 0.85
+
+    # Mutating any session field immediately re-emits full session on next frame
+    sess.handle_message({"type": "set_params", "alpha_rl": 0.45})
+    f3 = sess.step_and_pack()
+    assert "session" in f3
+    assert abs(f3["session"]["alpha_rl_setting"] - 0.45) < 1e-2
+
+    # Next unchanged frame omits session again
+    f4 = sess.step_and_pack()
+    assert "session" not in f4
+
+    # Re-sending delta_session=True (e.g. client reconnect) forces immediate full session refresh
+    sess.handle_message({"type": "set_params", "delta_session": True})
+    f5 = sess.step_and_pack()
+    assert "session" in f5

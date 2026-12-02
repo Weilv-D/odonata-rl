@@ -9,6 +9,7 @@ import type {
   TrailColorMode,
 } from '../types';
 import type { RCCockpit } from './RCCockpit';
+import type { TrailFlatView } from '../scene/DragonflyScene';
 import { HudOverlay } from './HudOverlay';
 import { escHtml, setClass, setText } from './dom';
 
@@ -632,11 +633,17 @@ export class ViewportHud {
     }
   }
 
-  public syncFrame(f: SimFrame, liveTrail?: [number, number, number][]): void {
+  public syncFrame(
+    f: SimFrame,
+    liveTrail?: TrailFlatView | [number, number, number][],
+    drawInstruments = true,
+    syncDom = true,
+  ): void {
     if (f.ref_path) this.overlay.setReferencePath(f.ref_path);
-    if (this.store.layers.instruments) {
+    if (drawInstruments && this.store.layers.instruments) {
       this.overlay.draw(f, liveTrail);
     }
+    if (!syncDom) return;
 
     let title = TASK_ZH[f.task_id] ?? f.task_name;
     if (f.control_mode === 'rc') title = `RC · ${RC_MODE_ZH[f.rc.submode] ?? f.rc.submode.toUpperCase()}`;

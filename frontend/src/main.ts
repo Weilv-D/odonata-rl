@@ -382,10 +382,15 @@ function bootstrap(): void {
     }, 210);
   };
 
-  // rAF-coalesced frame state (prevents multiple redundant renders on 100 Hz WS packet bursts)
+  // rAF-coalesced frame state & lossless multi-rate UI cadence scheduler
   let pendingFrame: SimFrame | null = null;
   let wasRcMode = false;
   let lastSyncedRefPathVer = -1;
+  let lastUiStateSig = '';
+  let lastDomSyncMs = 0;
+  let lastHudDrawMs = 0;
+  let lastScopeDrawMs = 0;
+  let canvasSlot = 0; // 0 = HudOverlay slot, 1 = Scopes slot (staggered 30 Hz so no frame draws both)
 
   const syncRcCockpitMode = (f: SimFrame | null) => {
     const isRc = Boolean(f && f.control_mode === 'rc');
@@ -400,6 +405,7 @@ function bootstrap(): void {
   };
 
   const consumeFrame = (f: SimFrame) => {
+    const nowMs = performance.now();
     const isRc = f.control_mode === 'rc';
     const isWp = f.control_mode === 'waypoint';
     const enteredRc = isRc && !wasRcMode;
@@ -419,16 +425,55 @@ function bootstrap(): void {
       vpHud.overlay.setReferencePath(store.latestRefPath);
     }
 
+    // 3D scene & bionic audio always run at full display cadence (60/120/144 Hz)
     scene3d.updateFromFrame(f, store.isReplaying);
     const wingAudioActive = f.running && !store.isReplaying && f.flight_phase !== 'IDLE' && f.flight_phase !== 'CRASHED';
     sound.updateWingbeat(f.f_act_hz, wingAudioActive);
 
-    topBar.sync();
-    leftDock.sync();
-    rightDock.syncFrame(f, store.isReplaying, store.replaySlice);
-    // Only allocate trail points array when the radar overlay is actually visible!
-    const liveTrail = store.layers.instruments ? scene3d.getLiveTrailPoints() : undefined;
-    vpHud.syncFrame(f, liveTrail);
+    // Immediate zero-latency refresh on ANY mode/phase/alert/config edge transition, pause, or replay
+    const uiStateSig = `${f.control_mode}|${f.flight_phase}|${f.running ? 1 : 0}|${f.task_id}|${f.policy_id}|${f.alpha_override_reason}|${f.rc.arm_state}|${f.rc.submode}|${f.rc.failsafe ? 1 : 0}|${store.isReplaying ? 1 : 0}|${store.visibleAlerts.length}|${f.benchmark_result?.completed ? 1 : 0}|${f.session?.waypoint_idx ?? 0}|${f.session?.waypoints?.length ?? 0}`;
+    const forceImmediate = uiStateSig !== lastUiStateSig || !f.running || store.isReplaying;
+    if (forceImmediate) {
+      lastUiStateSig = uiStateSig;
+    }
+
+    // Numeric DOM readouts: 20 Hz steady-state (0 ms latency on state transitions)
+    const doDom = forceImmediate || (nowMs - lastDomSyncMs >= 48);
+    if (doDom) {
+      lastDomSyncMs = nowMs;
+      topBar.sync();
+      leftDock.sync();
+    }
+
+    // 2D Canvases: staggered ~30 Hz alternating between HudOverlay and Scopes (zero frame-time spikes!)
+    let drawHud = forceImmediate;
+    let drawScopes = forceImmediate;
+    if (!forceImmediate) {
+      const hudDue = store.layers.instruments && (nowMs - lastHudDrawMs >= 32);
+      const scopesDue = !store.rightCollapsed && !store.zenMode && (nowMs - lastScopeDrawMs >= 32);
+      if (hudDue && scopesDue) {
+        if (canvasSlot === 0) {
+          drawHud = true;
+          canvasSlot = 1;
+        } else {
+          drawScopes = true;
+          canvasSlot = 0;
+        }
+      } else if (hudDue) {
+        drawHud = true;
+        canvasSlot = 1;
+      } else if (scopesDue) {
+        drawScopes = true;
+        canvasSlot = 0;
+      }
+    }
+    if (drawHud) lastHudDrawMs = nowMs;
+    if (drawScopes) lastScopeDrawMs = nowMs;
+
+    rightDock.syncFrame(f, store.isReplaying, store.replaySlice, drawScopes, doDom);
+    // Zero-GC flat Float32Array trail view passed directly to 2D radar
+    const liveTrail = (drawHud && store.layers.instruments) ? scene3d.getLiveTrailFlat() : undefined;
+    vpHud.syncFrame(f, liveTrail, drawHud, doDom);
   };
 
   // Single deterministic store subscription
@@ -463,6 +508,7 @@ function bootstrap(): void {
       return;
     }
     if (ev === 'ui') {
+      lastUiStateSig = ''; // Force immediate full DOM + 2D canvas sync on tab/dock/layer changes
       syncWorkspaceLayout();
       helpModalEl.hidden = !store.helpOpen;
       syncRcCockpitMode(store.activeFrame);
@@ -562,7 +608,7 @@ function bootstrap(): void {
     rcCockpit.refreshStickGeometry();
     const f = store.activeFrame;
     if (f && store.layers.instruments) {
-      vpHud.overlay.draw(f, scene3d.getLiveTrailPoints());
+      vpHud.overlay.draw(f, scene3d.getLiveTrailFlat());
     }
   });
 

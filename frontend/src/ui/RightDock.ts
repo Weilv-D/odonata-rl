@@ -782,7 +782,13 @@ export class RightDock {
     }
   }
 
-  public syncFrame(f: SimFrame, isReplay: boolean, replaySlice: SimFrame[] | null): void {
+  public syncFrame(
+    f: SimFrame,
+    isReplay: boolean,
+    replaySlice: SimFrame[] | null,
+    drawScopes = true,
+    syncDom = true,
+  ): void {
     const showRc = f.control_mode === 'rc';
     if (this.rcBusSec.hidden === showRc) {
       this.rcBusSec.hidden = !showRc;
@@ -792,10 +798,14 @@ export class RightDock {
     }
 
     const vis = this.getScopeVisibility(f);
-    // Always record live force sample into O(1) ring buffer; only rasterize currently visible canvases
-    this.scopes.pushAndDraw(f, this.store.expSummary?.uvlm?.cruise_sweep ?? null, isReplay ? (replaySlice ?? [f]) : null, vis);
+    // Always ingest live force sample into O(1) ring buffer; stagger 2D canvas rasterization at ~30 Hz
+    if (drawScopes) {
+      this.scopes.pushAndDraw(f, this.store.expSummary?.uvlm?.cruise_sweep ?? null, isReplay ? (replaySlice ?? [f]) : null, vis);
+    } else if (!isReplay) {
+      this.scopes.pushSampleOnly(f);
+    }
 
-    if (this.store.rightCollapsed || this.store.zenMode) return;
+    if (!syncDom || this.store.rightCollapsed || this.store.zenMode) return;
 
     const tab = this.store.rightTab;
 

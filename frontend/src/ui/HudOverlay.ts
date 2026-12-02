@@ -1,4 +1,5 @@
 import type { SimFrame } from '../types';
+import type { TrailFlatView } from '../scene/DragonflyScene';
 
 const RADAR_RANGES_M = [8, 12, 18] as const;
 
@@ -14,16 +15,19 @@ export class HudOverlay {
   private readonly radarCtx: CanvasRenderingContext2D | null;
   private dpr = 1;
 
-  // Cached gradients rebuilt only when canvas dimensions change
+  // Cached gradients & offscreen static backdrops rebuilt only on resize/range change
   private skyGrad: CanvasGradient | null = null;
   private gndGrad: CanvasGradient | null = null;
-  private radarBgGrad: CanvasGradient | null = null;
+  private horizonBezelCv: HTMLCanvasElement | null = null;
+  private horizonBezelKey = '';
+  private radarBgCv: HTMLCanvasElement | null = null;
+  private radarBgKey = '';
   private lastHorizonRad = 0;
-  private lastRadarDim = 0;
 
   private refPath: [number, number, number][] = [];
   private ghostPts: [number, number, number][] = [];
   private livePts: [number, number, number][] = [];
+  private liveTrailFlat: TrailFlatView | null = null;
   private radarRangeIdx = 1; // 12m default
   private lastFrame: SimFrame | null = null;
   private resizeObserver: ResizeObserver | null = null;
@@ -56,7 +60,7 @@ export class HudOverlay {
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
         if (this.resize() && this.lastFrame) {
-          this.draw(this.lastFrame, this.livePts);
+          this.draw(this.lastFrame, this.liveTrailFlat ?? this.livePts);
         }
       });
       if (this.horizonCv.parentElement) this.resizeObserver.observe(this.horizonCv.parentElement);
@@ -193,7 +197,8 @@ export class HudOverlay {
     }
     if (changed) {
       this.lastHorizonRad = 0;
-      this.lastRadarDim = 0;
+      this.horizonBezelKey = '';
+      this.radarBgKey = '';
     }
     return changed;
   }
@@ -206,13 +211,147 @@ export class HudOverlay {
     this.ghostPts = pts ?? [];
   }
 
-  public draw(frame: SimFrame, liveTrail?: [number, number, number][]): void {
+  public draw(frame: SimFrame, liveTrail?: TrailFlatView | [number, number, number][]): void {
     this.lastFrame = frame;
     if (liveTrail !== undefined) {
-      this.livePts = liveTrail;
+      if (Array.isArray(liveTrail)) {
+        this.livePts = liveTrail;
+        this.liveTrailFlat = null;
+      } else {
+        this.liveTrailFlat = liveTrail;
+      }
     }
     this.drawHorizon(frame);
     this.drawRadar(frame);
+  }
+
+  private ensureHorizonBezel(w: number, h: number, dpr: number, rad: number): HTMLCanvasElement | null {
+    const key = `${w}x${h}@${dpr}`;
+    if (this.horizonBezelCv && this.horizonBezelKey === key) return this.horizonBezelCv;
+    if (typeof document === 'undefined') return null;
+    const cv = this.horizonBezelCv ?? document.createElement('canvas');
+    cv.width = w;
+    cv.height = h;
+    const ctx = cv.getContext('2d');
+    if (!ctx) return null;
+    ctx.clearRect(0, 0, w, h);
+
+    const cx = w * 0.5;
+    const cy = h * 0.5;
+    const arcR = rad - 2 * dpr;
+
+    // Bank angle arc & static ticks (-60..+60 deg)
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.strokeStyle = 'rgba(226, 232, 240, 0.36)';
+    ctx.lineWidth = 1.1 * dpr;
+    ctx.beginPath();
+    ctx.arc(0, 0, arcR, -Math.PI * 0.5 - Math.PI / 3, -Math.PI * 0.5 + Math.PI / 3);
+    ctx.stroke();
+
+    for (const bDeg of [-60, -45, -30, -20, -10, 0, 10, 20, 30, 45, 60]) {
+      const a = -Math.PI * 0.5 + (bDeg * Math.PI) / 180;
+      const len = (bDeg === 0 || Math.abs(bDeg) === 30 || Math.abs(bDeg) === 60) ? 6.5 * dpr : 4 * dpr;
+      ctx.strokeStyle = bDeg === 0 ? '#f5a623' : 'rgba(226, 232, 240, 0.58)';
+      ctx.lineWidth = (bDeg === 0 ? 1.8 : 1.1) * dpr;
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(a) * arcR, Math.sin(a) * arcR);
+      ctx.lineTo(Math.cos(a) * (arcR - len), Math.sin(a) * (arcR - len));
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Outer Machined Bezel Ring
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+    ctx.lineWidth = 1.6 * dpr;
+    ctx.beginPath();
+    ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Fixed Aircraft Reticle (Center Wings + Bore Sight)
+    ctx.save();
+    ctx.strokeStyle = '#f5a623';
+    ctx.lineWidth = 2.4 * dpr;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(cx - 22 * dpr, cy);
+    ctx.lineTo(cx - 7 * dpr, cy);
+    ctx.lineTo(cx - 7 * dpr, cy + 5 * dpr);
+    ctx.moveTo(cx + 22 * dpr, cy);
+    ctx.lineTo(cx + 7 * dpr, cy);
+    ctx.lineTo(cx + 7 * dpr, cy + 5 * dpr);
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.fillStyle = '#f5a623';
+    ctx.beginPath();
+    ctx.arc(cx, cy, 2.2 * dpr, 0, Math.PI * 2);
+    ctx.fill();
+
+    this.horizonBezelCv = cv;
+    this.horizonBezelKey = key;
+    return cv;
+  }
+
+  private ensureRadarBackdrop(w: number, h: number, dpr: number, rangeM: number, fs: number): HTMLCanvasElement | null {
+    const key = `${w}x${h}@${dpr}:${rangeM}`;
+    if (this.radarBgCv && this.radarBgKey === key) return this.radarBgCv;
+    if (typeof document === 'undefined') return null;
+    const cv = this.radarBgCv ?? document.createElement('canvas');
+    cv.width = w;
+    cv.height = h;
+    const ctx = cv.getContext('2d');
+    if (!ctx) return null;
+
+    const minDim = Math.min(w, h);
+    const cx = w * 0.5;
+    const cy = h * 0.52;
+    const scale = (minDim * 0.41) / rangeM;
+
+    ctx.clearRect(0, 0, w, h);
+    const bg = ctx.createRadialGradient(cx, cy, 4 * dpr, cx, cy, minDim * 0.48);
+    bg.addColorStop(0, 'rgba(14, 34, 48, 0.48)');
+    bg.addColorStop(1, 'rgba(6, 10, 15, 0.92)');
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+
+    // Concentric range rings with legible distance labels
+    const ringSteps = rangeM === 8 ? [2, 4, 6, 8] : (rangeM === 12 ? [4, 8, 12] : [6, 12, 18]);
+    ctx.font = `500 ${fs * 0.82}px "JetBrains Mono", monospace`;
+    ctx.textAlign = 'left';
+    for (const r of ringSteps) {
+      ctx.strokeStyle = r === rangeM ? 'rgba(56, 189, 248, 0.26)' : 'rgba(255, 255, 255, 0.09)';
+      ctx.lineWidth = (r === rangeM ? 1.2 : 1.0) * dpr;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r * scale, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(176, 194, 214, 0.78)';
+      ctx.fillText(`${r}m`, cx + 3 * dpr, cy - r * scale + 9 * dpr);
+    }
+
+    // Cardinal crosshairs
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.09)';
+    ctx.lineWidth = 1 * dpr;
+    ctx.beginPath();
+    ctx.moveTo(cx, 18 * dpr);
+    ctx.lineTo(cx, h - 18 * dpr);
+    ctx.moveTo(10 * dpr, cy);
+    ctx.lineTo(w - 10 * dpr, cy);
+    ctx.stroke();
+
+    // Static top-center & lateral cardinal labels (+X points left in top-down +Z-up view)
+    ctx.font = `600 ${fs * 0.86}px "JetBrains Mono", monospace`;
+    ctx.fillStyle = '#cbd5e1';
+    ctx.textAlign = 'center';
+    ctx.fillText('N +Z', cx, 13 * dpr);
+    ctx.font = `500 ${fs * 0.74}px "JetBrains Mono", monospace`;
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.72)';
+    ctx.textAlign = 'left';
+    ctx.fillText('+X', 4 * dpr, cy - 4 * dpr);
+
+    this.radarBgCv = cv;
+    this.radarBgKey = key;
+    return cv;
   }
 
   private drawPill(
@@ -327,30 +466,17 @@ export class HudOverlay {
     }
     ctx.restore();
 
-    // 2) Top Bank Angle Arc (-60..+60 deg)
-    ctx.save();
-    ctx.translate(cx, cy);
-    const arcR = rad - 2 * dpr;
-    ctx.strokeStyle = 'rgba(226, 232, 240, 0.36)';
-    ctx.lineWidth = 1.1 * dpr;
-    ctx.beginPath();
-    ctx.arc(0, 0, arcR, -Math.PI * 0.5 - Math.PI / 3, -Math.PI * 0.5 + Math.PI / 3);
-    ctx.stroke();
-
-    for (const bDeg of [-60, -45, -30, -20, -10, 0, 10, 20, 30, 45, 60]) {
-      const a = -Math.PI * 0.5 + (bDeg * Math.PI) / 180;
-      const len = (bDeg === 0 || Math.abs(bDeg) === 30 || Math.abs(bDeg) === 60) ? 6.5 * dpr : 4 * dpr;
-      ctx.strokeStyle = bDeg === 0 ? '#f5a623' : 'rgba(226, 232, 240, 0.58)';
-      ctx.lineWidth = (bDeg === 0 ? 1.8 : 1.1) * dpr;
-      ctx.beginPath();
-      ctx.moveTo(Math.cos(a) * arcR, Math.sin(a) * arcR);
-      ctx.lineTo(Math.cos(a) * (arcR - len), Math.sin(a) * (arcR - len));
-      ctx.stroke();
+    // 2) Blit cached static bank arc, bezel ring & fixed aircraft reticle in 1 drawImage call
+    const bezel = this.ensureHorizonBezel(w, h, dpr, rad);
+    if (bezel) {
+      ctx.drawImage(bezel, 0, 0);
     }
 
     // Live roll pointer triangle
+    const arcR = rad - 2 * dpr;
     const ptrAngle = -Math.PI * 0.5 - Math.max(-65, Math.min(65, rollDeg)) * (Math.PI / 180);
     ctx.save();
+    ctx.translate(cx, cy);
     ctx.rotate(ptrAngle + Math.PI * 0.5);
     ctx.fillStyle = Math.abs(rollDeg) > 38 ? '#ef4444' : '#38bdf8';
     ctx.beginPath();
@@ -360,34 +486,6 @@ export class HudOverlay {
     ctx.closePath();
     ctx.fill();
     ctx.restore();
-    ctx.restore();
-
-    // 3) Outer Machined Bezel Ring
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
-    ctx.lineWidth = 1.6 * dpr;
-    ctx.beginPath();
-    ctx.arc(cx, cy, rad, 0, Math.PI * 2);
-    ctx.stroke();
-
-    // 4) Fixed Aircraft Reticle (Center Wings + Bore Sight)
-    ctx.save();
-    ctx.strokeStyle = '#f5a623';
-    ctx.lineWidth = 2.4 * dpr;
-    ctx.lineCap = 'round';
-    ctx.beginPath();
-    ctx.moveTo(cx - 22 * dpr, cy);
-    ctx.lineTo(cx - 7 * dpr, cy);
-    ctx.lineTo(cx - 7 * dpr, cy + 5 * dpr);
-    ctx.moveTo(cx + 22 * dpr, cy);
-    ctx.lineTo(cx + 7 * dpr, cy);
-    ctx.lineTo(cx + 7 * dpr, cy + 5 * dpr);
-    ctx.stroke();
-    ctx.restore();
-
-    ctx.fillStyle = '#f5a623';
-    ctx.beginPath();
-    ctx.arc(cx, cy, 2.2 * dpr, 0, Math.PI * 2);
-    ctx.fill();
 
     // 5) Crisp Digital Telemetry Corner Boxes
     const pad = 5 * dpr;
@@ -474,45 +572,16 @@ export class HudOverlay {
     const scale = (minDim * 0.41) / rangeM;
     const fs = Math.max(9.0, Math.min(11.0, (minDim / dpr) * 0.052)) * dpr;
 
-    if (minDim !== this.lastRadarDim || !this.radarBgGrad) {
-      this.lastRadarDim = minDim;
-      const bg = ctx.createRadialGradient(cx, cy, 4 * dpr, cx, cy, minDim * 0.48);
-      bg.addColorStop(0, 'rgba(14, 34, 48, 0.48)');
-      bg.addColorStop(1, 'rgba(6, 10, 15, 0.92)');
-      this.radarBgGrad = bg;
-    }
-
     const mx = (wx: number) => cx - wx * scale;
     const my = (wz: number) => cy - wz * scale;
 
     ctx.clearRect(0, 0, w, h);
 
-    ctx.fillStyle = this.radarBgGrad;
-    ctx.fillRect(0, 0, w, h);
-
-    // Concentric range rings with clear legible distance labels
-    const ringSteps = rangeM === 8 ? [2, 4, 6, 8] : (rangeM === 12 ? [4, 8, 12] : [6, 12, 18]);
-    ctx.font = `500 ${fs * 0.82}px "JetBrains Mono", monospace`;
-    ctx.textAlign = 'left';
-    for (const r of ringSteps) {
-      ctx.strokeStyle = r === rangeM ? 'rgba(56, 189, 248, 0.26)' : 'rgba(255, 255, 255, 0.09)';
-      ctx.lineWidth = (r === rangeM ? 1.2 : 1.0) * dpr;
-      ctx.beginPath();
-      ctx.arc(cx, cy, r * scale, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.fillStyle = 'rgba(176, 194, 214, 0.78)';
-      ctx.fillText(`${r}m`, cx + 3 * dpr, cy - r * scale + 9 * dpr);
+    // Blit cached radial gradient, range rings, crosshairs & cardinal labels in 1 drawImage call
+    const bg = this.ensureRadarBackdrop(w, h, dpr, rangeM, fs);
+    if (bg) {
+      ctx.drawImage(bg, 0, 0);
     }
-
-    // Cardinal crosshairs
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.09)';
-    ctx.lineWidth = 1 * dpr;
-    ctx.beginPath();
-    ctx.moveTo(cx, 18 * dpr);
-    ctx.lineTo(cx, h - 18 * dpr);
-    ctx.moveTo(10 * dpr, cy);
-    ctx.lineTo(w - 10 * dpr, cy);
-    ctx.stroke();
 
     // Thermal updraft zone
     if (f.physics?.thermal_on) {
@@ -555,8 +624,22 @@ export class HudOverlay {
       ctx.stroke();
     }
 
-    // Live flight trail
-    if (this.livePts.length >= 2) {
+    // Live flight trail (zero-GC Float32Array fast path or tuple fallback)
+    if (this.liveTrailFlat && this.liveTrailFlat.count >= 2) {
+      const data = this.liveTrailFlat.data;
+      const n = this.liveTrailFlat.count;
+      ctx.strokeStyle = 'rgba(245, 166, 35, 0.88)';
+      ctx.lineWidth = 1.8 * dpr;
+      ctx.beginPath();
+      for (let i = 0; i < n; i++) {
+        const o = i * 3;
+        const x = mx(data[o]);
+        const y = my(data[o + 2]);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    } else if (this.livePts.length >= 2) {
       ctx.strokeStyle = 'rgba(245, 166, 35, 0.88)';
       ctx.lineWidth = 1.8 * dpr;
       ctx.beginPath();
@@ -695,18 +778,9 @@ export class HudOverlay {
       ctx.setLineDash([]);
     }
 
-    // Top-center & lateral cardinal labels (+X points left in top-down +Z-up view)
+    // Bottom status / hover coordinate bar (static N +Z / +X labels already blitted from radarBgCv)
     const pad = 5 * dpr;
-    ctx.font = `600 ${fs * 0.86}px "JetBrains Mono", monospace`;
-    ctx.fillStyle = '#cbd5e1';
-    ctx.textAlign = 'center';
-    ctx.fillText('N +Z', cx, 13 * dpr);
     ctx.font = `500 ${fs * 0.74}px "JetBrains Mono", monospace`;
-    ctx.fillStyle = 'rgba(148, 163, 184, 0.72)';
-    ctx.textAlign = 'left';
-    ctx.fillText('+X', 4 * dpr, cy - 4 * dpr);
-
-    // Bottom status / hover coordinate bar
     const pillH = fs * 1.48;
     const clickHint = this.allowRadarClick ? '点击设点' : '监控视图';
     const footerTxt = this.hoverWorld
