@@ -261,6 +261,12 @@ class AsymmetricResidualActorCritic(nn.Module):
         return torch.clamp(mean, -1.0, 1.0)
 
     @torch.no_grad()
+    def act_deterministic_with_est(self, actor_obs: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Single-pass deterministic actor inference + privileged RMA estimation."""
+        mean, _, est_pred = self._encode_actor(actor_obs)
+        return torch.clamp(mean, -1.0, 1.0), est_pred
+
+    @torch.no_grad()
     def estimate_privileged(self, actor_obs: torch.Tensor) -> torch.Tensor:
         _, _, est_pred = self._encode_actor(actor_obs)
         return est_pred

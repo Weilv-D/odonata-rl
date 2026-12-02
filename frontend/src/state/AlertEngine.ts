@@ -73,12 +73,12 @@ const RULES: AlertRule[] = [
     severity: 'danger',
     onDelayMs: 0,
     minHoldMs: 1200,
-    enterMsg: '检测到单翼变距舵机效能下降 (< 90%)',
-    exitMsg: '四翼变距舵机效能恢复至 100%',
+    enterMsg: '检测到单翼变距舵机效能下降 (< 95%)',
+    exitMsg: '四翼变距舵机效能恢复至正常',
     category: 'SAFETY',
     enterLevel: 'error',
-    testEnter: (f) => Math.min(...f.servo_health) < 0.90,
-    testExit: (f) => Math.min(...f.servo_health) >= 0.95,
+    testEnter: (f) => Math.min(...f.servo_health) < 0.95,
+    testExit: (f) => Math.min(...f.servo_health) >= 0.98,
   },
   {
     id: 'low_batt',
@@ -103,8 +103,16 @@ const RULES: AlertRule[] = [
     exitMsg: '退出滑翔态，恢复主动扑翼驱动',
     category: 'CTRL',
     enterLevel: 'info',
-    testEnter: (f) => f.control_mode !== 'manual' && f.flight_phase === 'FLYING' && (f.glide_flag || Boolean(f.session?.glide_latched) || f.f_act_hz < 0.5),
-    testExit: (f) => f.control_mode === 'manual' || f.flight_phase !== 'FLYING' || (!f.glide_flag && !f.session?.glide_latched && f.f_act_hz >= 1.5),
+    testEnter: (f) =>
+      f.control_mode !== 'manual'
+      && f.flight_phase === 'FLYING'
+      && !(f.control_mode === 'rc' && f.rc.arm_state === 'kill')
+      && (f.glide_flag || Boolean(f.session?.glide_latched) || f.f_act_hz < 0.5),
+    testExit: (f) =>
+      f.control_mode === 'manual'
+      || f.flight_phase !== 'FLYING'
+      || (f.control_mode === 'rc' && f.rc.arm_state === 'kill')
+      || (!f.glide_flag && !f.session?.glide_latched && f.f_act_hz >= 1.5),
   },
   {
     id: 'ground_effect',
@@ -144,6 +152,9 @@ export class AlertEngine {
   private lastMode: string | null = null;
   private lastTaskId: number | null = null;
 
+  private lastSimT: number | null = null;
+  private accumMs = 0;
+
   constructor() {
     for (const r of RULES) {
       this.states.set(r.id, { active: false, pendingSince: null, activatedAt: 0 });
@@ -151,6 +162,8 @@ export class AlertEngine {
   }
 
   public reset(): void {
+    this.lastSimT = null;
+    this.accumMs = 0;
     for (const r of RULES) {
       this.states.set(r.id, { active: false, pendingSince: null, activatedAt: 0 });
     }
@@ -158,9 +171,20 @@ export class AlertEngine {
 
   public update(
     frame: SimFrame,
-    nowMs: number,
+    _wallNowMs: number,
     onLog: (level: LogLevel, category: LogCategory, message: string, simT: number) => void,
   ): ActiveAlert[] {
+    // Advance debounce clock in simulation time so 0.1x / 2.0x / pause behave consistently
+    if (this.lastSimT !== null) {
+      const dtSim = frame.t - this.lastSimT;
+      if (dtSim > 0 && dtSim < 2.0) {
+        this.accumMs += dtSim * 1000;
+      } else if (dtSim < -0.5) {
+        this.reset();
+      }
+    }
+    this.lastSimT = frame.t;
+    const nowMs = this.accumMs;
     // Track control mode & task transitions cleanly
     if (this.lastMode !== null && this.lastMode !== frame.control_mode) {
       onLog('info', 'CTRL', `主控模式切换: ${this.lastMode.toUpperCase()} → ${frame.control_mode.toUpperCase()}`, frame.t);

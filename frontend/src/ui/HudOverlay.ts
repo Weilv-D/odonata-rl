@@ -4,12 +4,23 @@ const RADAR_RANGES_M = [8, 12, 18] as const;
 
 /**
  * High-contrast Aviation Primary Flight Display (Artificial Horizon) +
- * Interactive Tactical Top-Down Minimap Radar with full waypoint queue,
- * hover world-coordinate crosshair, wheel/button range zoom, and ResizeObserver.
+ * Interactive Tactical Top-Down Minimap Radar with cached contexts/gradients,
+ * rAF-throttled hover crosshair, wheel/button range zoom, and leak-free dispose.
  */
 export class HudOverlay {
-  private horizonCv: HTMLCanvasElement;
-  private radarCv: HTMLCanvasElement;
+  private readonly horizonCv: HTMLCanvasElement;
+  private readonly radarCv: HTMLCanvasElement;
+  private readonly horizonCtx: CanvasRenderingContext2D | null;
+  private readonly radarCtx: CanvasRenderingContext2D | null;
+  private dpr = 1;
+
+  // Cached gradients rebuilt only when canvas dimensions change
+  private skyGrad: CanvasGradient | null = null;
+  private gndGrad: CanvasGradient | null = null;
+  private radarBgGrad: CanvasGradient | null = null;
+  private lastHorizonRad = 0;
+  private lastRadarDim = 0;
+
   private refPath: [number, number, number][] = [];
   private ghostPts: [number, number, number][] = [];
   private livePts: [number, number, number][] = [];
@@ -17,23 +28,33 @@ export class HudOverlay {
   private lastFrame: SimFrame | null = null;
   private resizeObserver: ResizeObserver | null = null;
 
-  // Interactive hover & click ping feedback on radar
+  // Interactive hover & click ping feedback on radar (rAF-throttled)
   private hoverWorld: [number, number] | null = null;
   private clickPing: { wx: number; wz: number; startedAt: number } | null = null;
+  private hoverRafId: number | null = null;
+  private pingRafId: number | null = null;
+  private pendingMoveClient: { x: number; y: number } | null = null;
 
   public getWaypointAltM: () => number = () => 2.2;
   public onRadarWaypointClick?: (pos: [number, number, number], append: boolean) => void;
   public onRadarRangeChange?: (rangeM: number) => void;
 
+  // Bound DOM listeners for leak-free dispose()
+  private readonly handlePointerMove: (ev: PointerEvent) => void;
+  private readonly handlePointerLeave: () => void;
+  private readonly handleWheel: (ev: WheelEvent) => void;
+  private readonly handleClick: (ev: MouseEvent) => void;
+
   constructor(horizonCv: HTMLCanvasElement, radarCv: HTMLCanvasElement) {
     this.horizonCv = horizonCv;
     this.radarCv = radarCv;
+    this.horizonCtx = horizonCv.getContext('2d');
+    this.radarCtx = radarCv.getContext('2d');
     this.resize();
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
-        this.resize();
-        if (this.lastFrame) {
+        if (this.resize() && this.lastFrame) {
           this.draw(this.lastFrame, this.livePts);
         }
       });
@@ -41,20 +62,27 @@ export class HudOverlay {
       if (this.radarCv.parentElement) this.resizeObserver.observe(this.radarCv.parentElement);
     }
 
-    this.radarCv.addEventListener('pointermove', (ev) => {
-      const world = this.clientToWorld(ev.clientX, ev.clientY);
-      this.hoverWorld = world;
-      if (this.lastFrame) this.drawRadar(this.lastFrame);
-    });
+    this.handlePointerMove = (ev: PointerEvent) => {
+      this.pendingMoveClient = { x: ev.clientX, y: ev.clientY };
+      if (this.hoverRafId !== null) return;
+      this.hoverRafId = requestAnimationFrame(() => {
+        this.hoverRafId = null;
+        if (!this.pendingMoveClient) return;
+        this.hoverWorld = this.clientToWorld(this.pendingMoveClient.x, this.pendingMoveClient.y);
+        this.pendingMoveClient = null;
+        if (this.lastFrame) this.drawRadar(this.lastFrame);
+      });
+    };
 
-    this.radarCv.addEventListener('pointerleave', () => {
+    this.handlePointerLeave = () => {
+      this.pendingMoveClient = null;
       if (this.hoverWorld) {
         this.hoverWorld = null;
         if (this.lastFrame) this.drawRadar(this.lastFrame);
       }
-    });
+    };
 
-    this.radarCv.addEventListener('wheel', (ev) => {
+    this.handleWheel = (ev: WheelEvent) => {
       ev.preventDefault();
       const dir = ev.deltaY > 0 ? 1 : -1;
       const nextIdx = Math.max(0, Math.min(RADAR_RANGES_M.length - 1, this.radarRangeIdx + dir));
@@ -63,9 +91,9 @@ export class HudOverlay {
         this.onRadarRangeChange?.(this.radarRangeM);
         if (this.lastFrame) this.drawRadar(this.lastFrame);
       }
-    }, { passive: false });
+    };
 
-    this.radarCv.addEventListener('click', (ev) => {
+    this.handleClick = (ev: MouseEvent) => {
       if (!this.onRadarWaypointClick) return;
       const world = this.clientToWorld(ev.clientX, ev.clientY);
       if (!world) return;
@@ -74,8 +102,26 @@ export class HudOverlay {
       const wy = Math.max(0.6, Math.min(8.5, Math.round(this.getWaypointAltM() * 10) / 10));
       this.clickPing = { wx, wz, startedAt: performance.now() };
       this.onRadarWaypointClick([wx, wy, wz], ev.shiftKey);
-      if (this.lastFrame) this.drawRadar(this.lastFrame);
-    });
+      this.pumpClickPing();
+    };
+
+    this.radarCv.addEventListener('pointermove', this.handlePointerMove);
+    this.radarCv.addEventListener('pointerleave', this.handlePointerLeave);
+    this.radarCv.addEventListener('wheel', this.handleWheel, { passive: false });
+    this.radarCv.addEventListener('click', this.handleClick);
+  }
+
+  private pumpClickPing(): void {
+    if (this.pingRafId !== null) return;
+    const step = () => {
+      this.pingRafId = null;
+      if (!this.clickPing || !this.lastFrame) return;
+      this.drawRadar(this.lastFrame);
+      if (this.clickPing) {
+        this.pingRafId = requestAnimationFrame(step);
+      }
+    };
+    this.pingRafId = requestAnimationFrame(step);
   }
 
   public get radarRangeM(): number {
@@ -92,31 +138,50 @@ export class HudOverlay {
 
   private clientToWorld(clientX: number, clientY: number): [number, number] | null {
     const r = this.radarCv.getBoundingClientRect();
-    const pxScale = (Math.min(r.width, r.height) * 0.42) / this.radarRangeM;
+    const pxScale = (Math.min(r.width, r.height) * 0.41) / this.radarRangeM;
     if (pxScale <= 1e-4) return null;
     const worldX = -(clientX - r.left - r.width * 0.5) / pxScale;
-    const worldZ = -(clientY - r.top - r.height * 0.5) / pxScale;
+    const worldZ = -(clientY - r.top - r.height * 0.52) / pxScale;
     return [worldX, worldZ];
   }
 
   public dispose(): void {
+    if (this.hoverRafId !== null) cancelAnimationFrame(this.hoverRafId);
+    if (this.pingRafId !== null) cancelAnimationFrame(this.pingRafId);
+    this.hoverRafId = null;
+    this.pingRafId = null;
+    this.radarCv.removeEventListener('pointermove', this.handlePointerMove);
+    this.radarCv.removeEventListener('pointerleave', this.handlePointerLeave);
+    this.radarCv.removeEventListener('wheel', this.handleWheel);
+    this.radarCv.removeEventListener('click', this.handleClick);
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
   }
 
-  public resize(): void {
+  /** Batched read-then-write resize. Returns true if dimensions or DPR changed. */
+  public resize(): boolean {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    for (const cv of [this.horizonCv, this.radarCv]) {
-      const r = cv.getBoundingClientRect();
+    const r1 = this.horizonCv.getBoundingClientRect();
+    const r2 = this.radarCv.getBoundingClientRect();
+    let changed = dpr !== this.dpr;
+    this.dpr = dpr;
+
+    for (const [cv, r] of [[this.horizonCv, r1], [this.radarCv, r2]] as const) {
       if (r.width > 0 && r.height > 0) {
         const nw = Math.round(r.width * dpr);
         const nh = Math.round(r.height * dpr);
         if (cv.width !== nw || cv.height !== nh) {
           cv.width = nw;
           cv.height = nh;
+          changed = true;
         }
       }
     }
+    if (changed) {
+      this.lastHorizonRad = 0;
+      this.lastRadarDim = 0;
+    }
+    return changed;
   }
 
   public setReferencePath(pts: [number, number, number][]): void {
@@ -157,17 +222,32 @@ export class HudOverlay {
   }
 
   private drawHorizon(f: SimFrame): void {
-    const ctx = this.horizonCv.getContext('2d');
+    const ctx = this.horizonCtx;
     if (!ctx) return;
     const w = this.horizonCv.width;
     const h = this.horizonCv.height;
     if (!w || !h) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = this.dpr;
     const minDim = Math.min(w, h);
     const cx = w * 0.5;
     const cy = h * 0.5;
     const rad = minDim * 0.405;
     const fs = Math.max(9.2, Math.min(11.5, (minDim / dpr) * 0.056)) * dpr;
+
+    if (rad !== this.lastHorizonRad || !this.skyGrad || !this.gndGrad) {
+      this.lastHorizonRad = rad;
+      const sg = ctx.createLinearGradient(0, -rad * 2.2, 0, 0);
+      sg.addColorStop(0, '#0c2336');
+      sg.addColorStop(0.65, '#133a54');
+      sg.addColorStop(1, '#1b506e');
+      this.skyGrad = sg;
+
+      const gg = ctx.createLinearGradient(0, 0, 0, rad * 2.2);
+      gg.addColorStop(0, '#46311e');
+      gg.addColorStop(0.55, '#2b1e13');
+      gg.addColorStop(1, '#19110a');
+      this.gndGrad = gg;
+    }
 
     ctx.clearRect(0, 0, w, h);
 
@@ -186,19 +266,10 @@ export class HudOverlay {
     ctx.rotate(-rollRad);
     ctx.translate(0, pitchPx);
 
-    // Sky & Ground gradients
-    const skyGrad = ctx.createLinearGradient(0, -rad * 2.2, 0, 0);
-    skyGrad.addColorStop(0, '#0c2336');
-    skyGrad.addColorStop(0.65, '#133a54');
-    skyGrad.addColorStop(1, '#1b506e');
-    ctx.fillStyle = skyGrad;
+    ctx.fillStyle = this.skyGrad;
     ctx.fillRect(-rad * 2.4, -rad * 2.8, rad * 4.8, rad * 2.8);
 
-    const gndGrad = ctx.createLinearGradient(0, 0, 0, rad * 2.2);
-    gndGrad.addColorStop(0, '#46311e');
-    gndGrad.addColorStop(0.55, '#2b1e13');
-    gndGrad.addColorStop(1, '#19110a');
-    ctx.fillStyle = gndGrad;
+    ctx.fillStyle = this.gndGrad;
     ctx.fillRect(-rad * 2.4, 0, rad * 4.8, rad * 2.8);
 
     // Horizon line
@@ -211,7 +282,7 @@ export class HudOverlay {
 
     // Pitch ladder ticks (-30..+40 every 10 deg)
     ctx.font = `600 ${fs * 0.82}px "JetBrains Mono", monospace`;
-    ctx.fillStyle = 'rgba(237, 242, 247, 0.86)';
+    ctx.fillStyle = 'rgba(237, 242, 247, 0.88)';
     for (const deg of [-30, -20, -10, 10, 20, 30, 40]) {
       const yy = -(deg / 42) * rad * 0.88;
       const major = deg % 20 === 0;
@@ -302,30 +373,30 @@ export class HudOverlay {
     const pad = 5 * dpr;
     const pillH = fs * 1.55;
 
-    // Top-left: Airspeed (IAS)
-    const iasTxt = `IAS ${f.telemetry.airspeed_mps.toFixed(1)}`;
-    ctx.font = `600 ${fs * 0.92}px "JetBrains Mono", monospace`;
-    const iasW = ctx.measureText(iasTxt).width + 10 * dpr;
+    // Top-left: Airspeed (IAS with m/s unit)
+    const iasTxt = `IAS ${f.telemetry.airspeed_mps.toFixed(1)}m/s`;
+    ctx.font = `600 ${fs * 0.88}px "JetBrains Mono", monospace`;
+    const iasW = ctx.measureText(iasTxt).width + 9 * dpr;
     ctx.lineWidth = 1 * dpr;
-    this.drawPill(ctx, pad, pad, iasW, pillH, 4 * dpr, 'rgba(7, 11, 17, 0.84)', 'rgba(56, 189, 248, 0.34)');
+    this.drawPill(ctx, pad, pad, iasW, pillH, 4 * dpr, 'rgba(7, 11, 17, 0.86)', 'rgba(56, 189, 248, 0.34)');
     ctx.fillStyle = '#e2edf7';
     ctx.textAlign = 'left';
-    ctx.fillText(iasTxt, pad + 5 * dpr, pad + pillH * 0.72);
+    ctx.fillText(iasTxt, pad + 4.5 * dpr, pad + pillH * 0.72);
 
     // Top-right: Altitude (ALT) + vertical velocity sign
     const vy = f.vel[1] ?? 0;
-    const vyArrow = vy > 0.15 ? '↑' : (vy < -0.15 ? '↓' : ' ');
+    const vyArrow = vy > 0.15 ? '↑' : (vy < -0.15 ? '↓' : '');
     const altTxt = `ALT ${f.pos[1].toFixed(2)}m${vyArrow}`;
-    const altW = ctx.measureText(altTxt).width + 10 * dpr;
-    this.drawPill(ctx, w - pad - altW, pad, altW, pillH, 4 * dpr, 'rgba(7, 11, 17, 0.84)', 'rgba(52, 211, 153, 0.34)');
+    const altW = ctx.measureText(altTxt).width + 9 * dpr;
+    this.drawPill(ctx, w - pad - altW, pad, altW, pillH, 4 * dpr, 'rgba(7, 11, 17, 0.86)', 'rgba(52, 211, 153, 0.34)');
     ctx.fillStyle = '#d1fae5';
     ctx.textAlign = 'right';
-    ctx.fillText(altTxt, w - pad - 5 * dpr, pad + pillH * 0.72);
+    ctx.fillText(altTxt, w - pad - 4.5 * dpr, pad + pillH * 0.72);
 
     // Bottom-left: Pitch numeric
     const pTxt = `P ${pitchDeg >= 0 ? '+' : ''}${pitchDeg.toFixed(0)}°`;
     const pW = ctx.measureText(pTxt).width + 8 * dpr;
-    this.drawPill(ctx, pad, h - pad - pillH, pW, pillH, 4 * dpr, 'rgba(7, 11, 17, 0.82)', 'rgba(255,255,255,0.14)');
+    this.drawPill(ctx, pad, h - pad - pillH, pW, pillH, 4 * dpr, 'rgba(7, 11, 17, 0.84)', 'rgba(255,255,255,0.14)');
     ctx.fillStyle = '#cbd5e1';
     ctx.textAlign = 'left';
     ctx.fillText(pTxt, pad + 4 * dpr, h - pad - pillH * 0.28);
@@ -333,7 +404,7 @@ export class HudOverlay {
     // Bottom-right: Roll numeric
     const rTxt = `R ${rollDeg >= 0 ? '+' : ''}${rollDeg.toFixed(0)}°`;
     const rW = ctx.measureText(rTxt).width + 8 * dpr;
-    this.drawPill(ctx, w - pad - rW, h - pad - pillH, rW, pillH, 4 * dpr, 'rgba(7, 11, 17, 0.82)', 'rgba(255,255,255,0.14)');
+    this.drawPill(ctx, w - pad - rW, h - pad - pillH, rW, pillH, 4 * dpr, 'rgba(7, 11, 17, 0.84)', 'rgba(255,255,255,0.14)');
     ctx.fillStyle = '#cbd5e1';
     ctx.textAlign = 'right';
     ctx.fillText(rTxt, w - pad - 4 * dpr, h - pad - pillH * 0.28);
@@ -348,7 +419,8 @@ export class HudOverlay {
     ctx.fillText(hdgTxt, cx, h - pad - pillH * 0.28);
 
     // Inline Stall / Glide badge near top of sphere
-    if (f.telemetry.stall_ratio > 0.22 || f.glide_flag) {
+    const isKill = f.control_mode === 'rc' && f.rc.arm_state === 'kill';
+    if (f.telemetry.stall_ratio > 0.22 || (f.glide_flag && !isKill && f.flight_phase === 'FLYING')) {
       const isStall = f.telemetry.stall_ratio > 0.22;
       const bTxt = isStall ? 'STALL' : 'GLIDE';
       const bW = ctx.measureText(bTxt).width + 12 * dpr;
@@ -369,42 +441,46 @@ export class HudOverlay {
   }
 
   private drawRadar(f: SimFrame): void {
-    const ctx = this.radarCv.getContext('2d');
+    const ctx = this.radarCtx;
     if (!ctx) return;
     const w = this.radarCv.width;
     const h = this.radarCv.height;
     if (!w || !h) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = this.dpr;
     const minDim = Math.min(w, h);
     const cx = w * 0.5;
-    const cy = h * 0.5;
+    const cy = h * 0.52;
     const rangeM = this.radarRangeM;
-    const scale = (minDim * 0.42) / rangeM;
+    const scale = (minDim * 0.41) / rangeM;
     const fs = Math.max(9.0, Math.min(11.0, (minDim / dpr) * 0.052)) * dpr;
+
+    if (minDim !== this.lastRadarDim || !this.radarBgGrad) {
+      this.lastRadarDim = minDim;
+      const bg = ctx.createRadialGradient(cx, cy, 4 * dpr, cx, cy, minDim * 0.48);
+      bg.addColorStop(0, 'rgba(14, 34, 48, 0.48)');
+      bg.addColorStop(1, 'rgba(6, 10, 15, 0.92)');
+      this.radarBgGrad = bg;
+    }
 
     const mx = (wx: number) => cx - wx * scale;
     const my = (wz: number) => cy - wz * scale;
 
     ctx.clearRect(0, 0, w, h);
 
-    // Subtle radar sweep backdrop
-    const bgGrad = ctx.createRadialGradient(cx, cy, 4 * dpr, cx, cy, minDim * 0.48);
-    bgGrad.addColorStop(0, 'rgba(14, 34, 48, 0.48)');
-    bgGrad.addColorStop(1, 'rgba(6, 10, 15, 0.92)');
-    ctx.fillStyle = bgGrad;
+    ctx.fillStyle = this.radarBgGrad;
     ctx.fillRect(0, 0, w, h);
 
-    // Concentric range rings with clear distance labels
+    // Concentric range rings with clear legible distance labels
     const ringSteps = rangeM === 8 ? [2, 4, 6, 8] : (rangeM === 12 ? [4, 8, 12] : [6, 12, 18]);
     ctx.font = `500 ${fs * 0.82}px "JetBrains Mono", monospace`;
     ctx.textAlign = 'left';
     for (const r of ringSteps) {
-      ctx.strokeStyle = r === rangeM ? 'rgba(56, 189, 248, 0.24)' : 'rgba(255, 255, 255, 0.09)';
+      ctx.strokeStyle = r === rangeM ? 'rgba(56, 189, 248, 0.26)' : 'rgba(255, 255, 255, 0.09)';
       ctx.lineWidth = (r === rangeM ? 1.2 : 1.0) * dpr;
       ctx.beginPath();
       ctx.arc(cx, cy, r * scale, 0, Math.PI * 2);
       ctx.stroke();
-      ctx.fillStyle = 'rgba(148, 163, 184, 0.56)';
+      ctx.fillStyle = 'rgba(176, 194, 214, 0.78)';
       ctx.fillText(`${r}m`, cx + 3 * dpr, cy - r * scale + 9 * dpr);
     }
 
@@ -412,8 +488,8 @@ export class HudOverlay {
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.09)';
     ctx.lineWidth = 1 * dpr;
     ctx.beginPath();
-    ctx.moveTo(cx, 12 * dpr);
-    ctx.lineTo(cx, h - 14 * dpr);
+    ctx.moveTo(cx, 18 * dpr);
+    ctx.lineTo(cx, h - 18 * dpr);
     ctx.moveTo(10 * dpr, cy);
     ctx.lineTo(w - 10 * dpr, cy);
     ctx.stroke();
@@ -437,10 +513,11 @@ export class HudOverlay {
       ctx.strokeStyle = 'rgba(52, 211, 153, 0.52)';
       ctx.lineWidth = 1.3 * dpr;
       ctx.beginPath();
-      this.refPath.forEach((p, i) => {
+      for (let i = 0; i < this.refPath.length; i++) {
+        const p = this.refPath[i];
         if (i === 0) ctx.moveTo(mx(p[0]), my(p[2]));
         else ctx.lineTo(mx(p[0]), my(p[2]));
-      });
+      }
       ctx.stroke();
       ctx.restore();
     }
@@ -450,10 +527,11 @@ export class HudOverlay {
       ctx.strokeStyle = 'rgba(167, 139, 250, 0.75)';
       ctx.lineWidth = 1.5 * dpr;
       ctx.beginPath();
-      this.ghostPts.forEach((p, i) => {
+      for (let i = 0; i < this.ghostPts.length; i++) {
+        const p = this.ghostPts[i];
         if (i === 0) ctx.moveTo(mx(p[0]), my(p[2]));
         else ctx.lineTo(mx(p[0]), my(p[2]));
-      });
+      }
       ctx.stroke();
     }
 
@@ -462,10 +540,11 @@ export class HudOverlay {
       ctx.strokeStyle = 'rgba(245, 166, 35, 0.88)';
       ctx.lineWidth = 1.8 * dpr;
       ctx.beginPath();
-      this.livePts.forEach((p, i) => {
+      for (let i = 0; i < this.livePts.length; i++) {
+        const p = this.livePts[i];
         if (i === 0) ctx.moveTo(mx(p[0]), my(p[2]));
         else ctx.lineTo(mx(p[0]), my(p[2]));
-      });
+      }
       ctx.stroke();
     }
 
@@ -478,10 +557,11 @@ export class HudOverlay {
         ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
         ctx.lineWidth = 1.2 * dpr;
         ctx.beginPath();
-        wps.forEach((p, i) => {
+        for (let i = 0; i < wps.length; i++) {
+          const p = wps[i];
           if (i === 0) ctx.moveTo(mx(p[0]), my(p[2]));
           else ctx.lineTo(mx(p[0]), my(p[2]));
-        });
+        }
         if (f.session.waypoint_patrol) {
           ctx.lineTo(mx(wps[0][0]), my(wps[0][2]));
         }
@@ -491,7 +571,8 @@ export class HudOverlay {
       const curIdx = f.session.waypoint_patrol ? (f.session.waypoint_idx % wps.length) : -1;
       ctx.font = `700 ${fs * 0.78}px "JetBrains Mono", monospace`;
       ctx.textAlign = 'center';
-      wps.forEach((wp, idx) => {
+      for (let idx = 0; idx < wps.length; idx++) {
+        const wp = wps[idx];
         const px = mx(wp[0]);
         const py = my(wp[2]);
         const isCur = idx === curIdx;
@@ -504,7 +585,7 @@ export class HudOverlay {
         ctx.stroke();
         ctx.fillStyle = isCur ? '#051510' : '#bae6fd';
         ctx.fillText(`${idx + 1}`, px, py + 2.8 * dpr);
-      });
+      }
     }
 
     // Active target waypoint reticle
@@ -594,12 +675,12 @@ export class HudOverlay {
       ctx.setLineDash([]);
     }
 
-    // Top cardinal + range badge
+    // Top-center cardinal label (unobstructed — .inst-badge sits at top-left!)
     const pad = 5 * dpr;
     ctx.font = `600 ${fs * 0.86}px "JetBrains Mono", monospace`;
-    ctx.fillStyle = '#94a3b8';
+    ctx.fillStyle = '#cbd5e1';
     ctx.textAlign = 'center';
-    ctx.fillText('N +Z', cx, 11.5 * dpr);
+    ctx.fillText('N +Z', cx, 13 * dpr);
 
     // Bottom status / hover coordinate bar
     const pillH = fs * 1.48;
@@ -607,8 +688,8 @@ export class HudOverlay {
       ? `(${this.hoverWorld[0].toFixed(1)}, ${this.hoverWorld[1].toFixed(1)}) m · 点击设点`
       : `±${rangeM}m · 滚轮缩放 · 点击设点`;
     const fw = Math.min(w - pad * 2, ctx.measureText(footerTxt).width + 12 * dpr);
-    this.drawPill(ctx, cx - fw * 0.5, h - pad - pillH, fw, pillH, 4 * dpr, 'rgba(7, 11, 17, 0.85)', 'rgba(255, 255, 255, 0.12)');
-    ctx.fillStyle = this.hoverWorld ? '#38bdf8' : '#9fb0c4';
+    this.drawPill(ctx, cx - fw * 0.5, h - pad - pillH, fw, pillH, 4 * dpr, 'rgba(7, 11, 17, 0.88)', 'rgba(255, 255, 255, 0.14)');
+    ctx.fillStyle = this.hoverWorld ? '#38bdf8' : '#b2c2d4';
     ctx.textAlign = 'center';
     ctx.fillText(footerTxt, cx, h - pad - pillH * 0.28);
   }

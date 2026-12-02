@@ -1,4 +1,4 @@
-/** Shared DOM helpers for safe escaping, drag-aware range syncing, progress fill, and file export. */
+/** Shared DOM helpers for safe escaping, dirty-checked updates, drag-aware ranges, and file export. */
 
 export function escHtml(value: unknown): string {
   return String(value).replace(
@@ -12,7 +12,25 @@ export function fmtSigned(n: number, digits = 1): string {
   return n >= 0 ? `+${s}` : s;
 }
 
+/** Write textContent only when changed (prevents unnecessary DOM mutation/invalidation at 40-50 Hz). */
+export function setText(el: Element | null | undefined, next: string): void {
+  if (el && el.textContent !== next) {
+    el.textContent = next;
+  }
+}
+
+/** Write className only when changed. */
+export function setClass(el: Element | null | undefined, next: string): void {
+  if (el && el.className !== next) {
+    el.className = next;
+  }
+}
+
 const draggingRanges = new WeakSet<HTMLInputElement>();
+const rangeCooldownUntil = new WeakMap<HTMLInputElement, number>();
+const lastRangePct = new WeakMap<HTMLInputElement, string>();
+
+const RTT_COOLDOWN_MS = 220;
 
 /** Update CSS progress fill variable (--range-pct) for tactile fader styling. */
 export function updateRangeFill(el: HTMLInputElement): void {
@@ -20,18 +38,28 @@ export function updateRangeFill(el: HTMLInputElement): void {
   const max = Number(el.max === '' ? 100 : el.max);
   const val = Number(el.value);
   const pct = max > min ? Math.max(0, Math.min(100, ((val - min) / (max - min)) * 100)) : 0;
-  el.style.setProperty('--range-pct', `${pct.toFixed(2)}%`);
+  const pctStr = `${pct.toFixed(1)}%`;
+  if (lastRangePct.get(el) !== pctStr) {
+    lastRangePct.set(el, pctStr);
+    el.style.setProperty('--range-pct', pctStr);
+  }
 }
 
 /**
- * Track pointer drag on a range slider so authoritative server updates never fight user input.
+ * Track pointer drag & keyboard scrubbing on a range slider so authoritative server updates
+ * never fight user input or bounce back during WebSocket round-trip latency.
  * Also maintains the visual fill track (--range-pct) and supports double-click reset to default.
  */
 export function markDragAwareRange(el: HTMLInputElement): void {
   updateRangeFill(el);
 
+  const setCooldown = () => {
+    rangeCooldownUntil.set(el, performance.now() + RTT_COOLDOWN_MS);
+  };
+
   const end = () => {
     draggingRanges.delete(el);
+    setCooldown();
     window.removeEventListener('pointerup', end);
     window.removeEventListener('pointercancel', end);
   };
@@ -41,7 +69,24 @@ export function markDragAwareRange(el: HTMLInputElement): void {
     window.addEventListener('pointerup', end, { once: true });
     window.addEventListener('pointercancel', end, { once: true });
   });
-  el.addEventListener('input', () => updateRangeFill(el));
+  el.addEventListener('keydown', (e) => {
+    if (
+      e.key === 'ArrowLeft' ||
+      e.key === 'ArrowRight' ||
+      e.key === 'ArrowUp' ||
+      e.key === 'ArrowDown' ||
+      e.key === 'Home' ||
+      e.key === 'End' ||
+      e.key === 'PageUp' ||
+      e.key === 'PageDown'
+    ) {
+      setCooldown();
+    }
+  });
+  el.addEventListener('input', () => {
+    updateRangeFill(el);
+    setCooldown();
+  });
   el.addEventListener('change', () => {
     updateRangeFill(el);
     end();
@@ -55,17 +100,20 @@ export function markDragAwareRange(el: HTMLInputElement): void {
     if (def === undefined || def === '') return;
     el.value = def;
     updateRangeFill(el);
+    setCooldown();
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
   });
 }
 
 export function isRangeDragging(el: HTMLInputElement): boolean {
-  return draggingRanges.has(el);
+  if (draggingRanges.has(el)) return true;
+  const until = rangeCooldownUntil.get(el);
+  return until !== undefined && performance.now() < until;
 }
 
 export function syncRangeValue(el: HTMLInputElement, val: number): void {
-  if (draggingRanges.has(el)) return;
+  if (isRangeDragging(el)) return;
   const next = String(val);
   if (el.value !== next) {
     el.value = next;

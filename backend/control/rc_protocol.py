@@ -13,6 +13,7 @@ Unified Software + Hardware-in-the-Loop (HIL) RC channel mapping (PWM 1000-2000 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 import time
 from typing import Dict, List, Literal, Tuple
 
@@ -22,6 +23,8 @@ RCArmState = Literal["kill", "armed", "rth"]
 
 
 def clamp(v: float, lo: float, hi: float) -> float:
+    if not math.isfinite(v):
+        return lo if (v == float("-inf")) else (hi if (v == float("inf")) else 0.5 * (lo + hi))
     return lo if v < lo else (hi if v > hi else v)
 
 

@@ -21,7 +21,7 @@ const COS_CANT = Math.cos(CANT_RAD);
 const SIN_CANT = Math.sin(CANT_RAD);
 const AMP_NOM = 38.0 * DEG2RAD;
 const FEATH_NOM = 28.0 * DEG2RAD;
-const MAX_TRAIL = 560;
+const MAX_TRAIL = 360;
 
 const WING_NS = 20;
 const WING_NC = 6;
@@ -616,7 +616,7 @@ function createTextureBundle(): TextureBundle {
 }
 
 /** Rich multi-panel aerospace wind-tunnel studio PMREM environment for crisp metallic reflections. */
-function createStudioEnvMap(renderer: THREE.WebGLRenderer): THREE.Texture {
+function createStudioEnvMap(renderer: THREE.WebGLRenderer): THREE.WebGLRenderTarget {
   const pmrem = new THREE.PMREMGenerator(renderer);
   const envScene = new THREE.Scene();
   envScene.background = new THREE.Color(0x0d141d);
@@ -678,7 +678,7 @@ function createStudioEnvMap(renderer: THREE.WebGLRenderer): THREE.Texture {
   tmpGeos.forEach((g) => g.dispose());
   tmpMats.forEach((m) => m.dispose());
   pmrem.dispose();
-  return rt.texture;
+  return rt;
 }
 
 /* ============================================================================
@@ -821,6 +821,7 @@ interface WingAssembly {
   vectorOriginWorld: THREE.Vector3;
   leadSpine: Float32Array;
   midSpine: Float32Array;
+  colorNeedsBeautyInit: boolean;
 }
 
 class DragonflyRig {
@@ -993,12 +994,13 @@ class DragonflyRig {
       pos: [number, number, number] = [0, 0, 0],
       rot?: [number, number, number],
       scale?: [number, number, number],
+      castShadow = true,
     ) => {
       const mesh = new THREE.Mesh(geo, material);
       mesh.position.set(...pos);
       if (rot) mesh.rotation.set(...rot);
       if (scale) mesh.scale.set(...scale);
-      mesh.castShadow = true;
+      mesh.castShadow = castShadow;
       parent.add(mesh);
       return mesh;
     };
@@ -1346,7 +1348,7 @@ class DragonflyRig {
       geo.setIndex(idx);
 
       const mesh = new THREE.Mesh(geo, this.wingBeautyMat);
-      mesh.castShadow = true;
+      mesh.castShadow = false; // Spars cast crisp realistic shadows; avoids solid opaque translucent shadow
       mesh.frustumCulled = false;
       this.modelGroup.add(mesh);
 
@@ -1355,9 +1357,9 @@ class DragonflyRig {
       const midSpar = new CurvedSparMesh(MID_SPAR_STEPS, 0.0016, 0.0007, mat.darkTitanium);
       this.modelGroup.add(leadSpar.mesh, midSpar.mesh);
 
-      const pushrod = mk(this.modelGroup, rodGeo, mat.chrome);
+      const pushrod = mk(this.modelGroup, rodGeo, mat.chrome, [0, 0, 0], undefined, undefined, false);
       pushrod.frustumCulled = false;
-      const hornClevis = mk(this.modelGroup, hornGeo, mat.alloy);
+      const hornClevis = mk(this.modelGroup, hornGeo, mat.alloy, [0, 0, 0], undefined, undefined, false);
 
       // Spanwise CNC Pitch-Servo Gimbal Assembly
       const zm = cfg.isHind ? HIND_Z : FORE_Z;
@@ -1366,14 +1368,14 @@ class DragonflyRig {
       rootGimbal.position.set(cfg.side * ROOT_X, ym, zm);
       this.modelGroup.add(rootGimbal);
 
-      mk(rootGimbal, housingGeo, cfg.isHind ? mat.copper : mat.alloy);
-      mk(rootGimbal, collarGeo, mat.darkTitanium, [cfg.side * 0.006, 0, 0]);
+      mk(rootGimbal, housingGeo, cfg.isHind ? mat.copper : mat.alloy, [0, 0, 0], undefined, undefined, false);
+      mk(rootGimbal, collarGeo, mat.darkTitanium, [cfg.side * 0.006, 0, 0], undefined, undefined, false);
 
       const pitchRotor = new THREE.Group();
       rootGimbal.add(pitchRotor);
-      mk(pitchRotor, shaftGeo, mat.titanium, [cfg.side * 0.007, 0, 0]);
+      mk(pitchRotor, shaftGeo, mat.titanium, [cfg.side * 0.007, 0, 0], undefined, undefined, false);
 
-      const faultHalo = mk(rootGimbal, haloGeo, mat.faultMat, [cfg.side * 0.005, 0, 0]);
+      const faultHalo = mk(rootGimbal, haloGeo, mat.faultMat, [cfg.side * 0.005, 0, 0], undefined, undefined, false);
       faultHalo.visible = false;
 
       const tipWorld = new THREE.Vector3();
@@ -1396,6 +1398,7 @@ class DragonflyRig {
         vectorOriginWorld,
         leadSpine: new Float32Array((WING_NS + 1) * 3),
         midSpine: new Float32Array(MID_SPAR_STEPS * 3),
+        colorNeedsBeautyInit: true,
       });
     }
 
@@ -1541,7 +1544,7 @@ class DragonflyRig {
       }
 
       // Spanwise root pitch gimbal follows flap dihedral & feather twist cleanly
-      wing.rootGimbal.rotation.z = wing.side * beta * 0.65;
+      wing.rootGimbal.rotation.z = wing.side * beta * 0.85;
       wing.pitchRotor.rotation.x = -thetaBias;
 
       // Offset left/right pushrods by +/-2.2mm on the crank pin so they never clip!
@@ -1551,14 +1554,6 @@ class DragonflyRig {
       } else {
         this._pinF.set(pinFX, pinFY, pinZ);
       }
-      const rHorn = 0.15 * span;
-      this._pHorn.set(
-        wing.side * (ROOT_X + rHorn * cosB),
-        ym + rHorn * sinB * COS_CANT + 0.0055,
-        zm - rHorn * sinB * SIN_CANT + leOffsetAt(0.15, wing.isHind) * 0.45,
-      );
-      wing.hornClevis.position.copy(this._pHorn);
-      this.alignSegment(wing.pushrod, wing.isHind ? this._pinH : this._pinF, this._pHorn);
 
       // Compute 56% span force-vector anchor directly here (zero duplicate kinematics pass!)
       const sVec = 0.56;
@@ -1573,6 +1568,7 @@ class DragonflyRig {
       // Deform wing surface vertices & simultaneously harvest curved spar spines
       const posArr = wing.geo.attributes.position.array as Float32Array;
       const colArr = wing.geo.attributes.color.array as Float32Array;
+      const writeColors = useCp || wing.colorNeedsBeautyInit;
       const sinPsi = Math.sin(psi);
       const downMask = Math.max(0, sinPsi);
       const upMask = Math.max(0, -sinPsi);
@@ -1599,19 +1595,21 @@ class DragonflyRig {
         const jStrip = Math.min(7, Math.floor(s * 8));
         const sd = strips.length === 32 ? strips[wing.wIdx * 8 + jStrip] : undefined;
 
-        if (useCp) {
-          writeCpColor(sd ? sd.aoa : 6, sd ? sd.st : false, degraded, this._rgb);
-        } else {
-          // Natural biomimetic tint: warm basal amber glow -> crisp iridescent silver-cyan tip
-          const basal = Math.max(0, 1 - s * 3.4);
-          if (wing.isHind) {
-            this._rgb[0] = 0.90 + 0.08 * basal;
-            this._rgb[1] = 0.96 - 0.04 * basal;
-            this._rgb[2] = 0.94 - 0.14 * basal;
+        if (writeColors) {
+          if (useCp) {
+            writeCpColor(sd ? sd.aoa : 6, sd ? sd.st : false, degraded, this._rgb);
           } else {
-            this._rgb[0] = 0.90 + 0.05 * basal;
-            this._rgb[1] = 0.95 - 0.02 * basal;
-            this._rgb[2] = 0.99 - 0.10 * basal;
+            // Natural biomimetic tint: warm basal amber glow -> crisp iridescent silver-cyan tip
+            const basal = Math.max(0, 1 - s * 3.4);
+            if (wing.isHind) {
+              this._rgb[0] = 0.90 + 0.08 * basal;
+              this._rgb[1] = 0.96 - 0.04 * basal;
+              this._rgb[2] = 0.94 - 0.14 * basal;
+            } else {
+              this._rgb[0] = 0.90 + 0.05 * basal;
+              this._rgb[1] = 0.95 - 0.02 * basal;
+              this._rgb[2] = 0.99 - 0.10 * basal;
+            }
           }
         }
 
@@ -1638,9 +1636,11 @@ class DragonflyRig {
           posArr[o3] = vx;
           posArr[o3 + 1] = vy;
           posArr[o3 + 2] = locZ;
-          colArr[o3] = this._rgb[0];
-          colArr[o3 + 1] = this._rgb[1];
-          colArr[o3 + 2] = this._rgb[2];
+          if (writeColors) {
+            colArr[o3] = this._rgb[0];
+            colArr[o3 + 1] = this._rgb[1];
+            colArr[o3 + 2] = this._rgb[2];
+          }
 
           // Capture exact Leading-Edge spine (j = 0) & Secondary Radial spine (j = 2)
           if (j === 0) {
@@ -1658,18 +1658,36 @@ class DragonflyRig {
       }
 
       wing.geo.attributes.position.needsUpdate = true;
-      wing.geo.attributes.color.needsUpdate = true;
+      if (writeColors) {
+        wing.geo.attributes.color.needsUpdate = true;
+        wing.colorNeedsBeautyInit = useCp;
+      }
       wing.geo.computeVertexNormals();
 
       // Lock dynamic curved spars directly onto the freshly computed membrane spines
       wing.leadSpar.updateFromSpine(wing.leadSpine);
       wing.midSpar.updateFromSpine(wing.midSpine);
 
+      // Lock pushrod horn clevis directly onto 15% span station of the deformed leading-edge spar
+      const hornIdx = Math.round(0.15 * WING_NS) * 3;
+      this._pHorn.set(
+        wing.leadSpine[hornIdx],
+        wing.leadSpine[hornIdx + 1],
+        wing.leadSpine[hornIdx + 2],
+      );
+      wing.hornClevis.position.copy(this._pHorn);
+      this.alignSegment(wing.pushrod, wing.isHind ? this._pinH : this._pinF, this._pHorn);
+
       // World wingtip position directly from leading-edge tip vertex
       const tipIdx = WING_NS * 3;
       this._pTip.set(wing.leadSpine[tipIdx], wing.leadSpine[tipIdx + 1], wing.leadSpine[tipIdx + 2]);
       wing.tipWorld.copy(this._pTip).applyMatrix4(this.modelGroup.matrixWorld);
     }
+  }
+
+  public disposeExtraMaterials(): void {
+    this.wingBeautyMat.dispose();
+    this.wingCpMat.dispose();
   }
 }
 
@@ -1682,6 +1700,7 @@ interface ArenaSystem {
   floorMesh: THREE.Mesh;
   floorUniforms: {
     uOrigin: { value: THREE.Vector2 };
+    uCamPos: { value: THREE.Vector2 };
     uPingPos: { value: THREE.Vector2 };
     uPingAge: { value: number };
   };
@@ -1750,11 +1769,12 @@ function createArenaSystem(scene: THREE.Scene): ArenaSystem {
   keyLight.position.set(5.5, 11.0, 6.0);
   keyLight.castShadow = true;
   keyLight.shadow.mapSize.set(2048, 2048);
-  keyLight.shadow.bias = -0.0004;
-  keyLight.shadow.normalBias = 0.015;
+  keyLight.shadow.bias = -0.00035;
+  keyLight.shadow.normalBias = 0.012;
   keyLight.shadow.camera.near = 1.0;
-  keyLight.shadow.camera.far = 36.0;
-  Object.assign(keyLight.shadow.camera, { left: -9, right: 9, top: 9, bottom: -9 });
+  keyLight.shadow.camera.far = 32.0;
+  // Tighter +/-5.5m frustum delivers ~2.7x higher shadow texel density around the dragonfly
+  Object.assign(keyLight.shadow.camera, { left: -5.5, right: 5.5, top: 5.5, bottom: -5.5 });
   scene.add(keyLight);
   scene.add(keyLight.target);
 
@@ -1769,6 +1789,7 @@ function createArenaSystem(scene: THREE.Scene): ArenaSystem {
   // 3) Unified Anti-Aliased Test-Bay Floor Shader (Grid + 2m/5m/10m Range Rings + Click Ping)
   const floorUniforms = {
     uOrigin: { value: new THREE.Vector2(0, 0) },
+    uCamPos: { value: new THREE.Vector2(0, 0) },
     uPingPos: { value: new THREE.Vector2(0, 0) },
     uPingAge: { value: 9.0 },
   };
@@ -1784,6 +1805,7 @@ function createArenaSystem(scene: THREE.Scene): ArenaSystem {
     `,
     fragmentShader: `
       uniform vec2 uOrigin;
+      uniform vec2 uCamPos;
       uniform vec2 uPingPos;
       uniform float uPingAge;
       varying vec3 vW;
@@ -1861,9 +1883,10 @@ function createArenaSystem(scene: THREE.Scene): ArenaSystem {
           col += vec3(0.22, 0.88, 0.68) * pRing * 0.72;
         }
 
-        // Seamless distance blend into exact skyDome horizon color
+        // Seamless distance blend into exact skyDome horizon color (camera-referenced so zoom-out stays crisp)
         vec3 horizon = vec3(0.055, 0.078, 0.110);
-        col = mix(col, horizon, smoothstep(14.0, 48.0, distCraft));
+        float distFade = min(distCraft, length(wz - uCamPos));
+        col = mix(col, horizon, smoothstep(16.0, 54.0, distFade));
         gl_FragColor = vec4(col, 1.0);
       }
     `,
@@ -1930,6 +1953,7 @@ function createArenaSystem(scene: THREE.Scene): ArenaSystem {
     depthWrite: false,
   });
   const targetStem = new THREE.Line(targetStemGeo, targetStemMat);
+  targetStem.frustumCulled = false;
   scene.add(targetStem);
 
   // 5) Smooth Vertex-Alpha Altitude Drop-Line (zero dashed-line flicker)
@@ -1961,6 +1985,7 @@ function createArenaSystem(scene: THREE.Scene): ArenaSystem {
       `,
     }),
   );
+  plumbLine.frustumCulled = false;
   scene.add(plumbLine);
 
   // Subtle floor projection crosshair reticle
@@ -2104,6 +2129,7 @@ export class DragonflyScene {
   private readonly rig: DragonflyRig;
   private readonly arena: ArenaSystem;
   private readonly flow: AirflowVisuals;
+  private envRenderTarget: THREE.WebGLRenderTarget | null = null;
 
   // Trail history & zero-GC reusable ribbon pool
   private trailSamples: TrailSample[] = [];
@@ -2135,17 +2161,30 @@ export class DragonflyScene {
   private resizeObserver: ResizeObserver | null = null;
   private lastViewportW = 0;
   private lastViewportH = 0;
+  private lastDpr = 0;
+  private contextLost = false;
   private lastRenderMs = performance.now();
   private ambientTime = 0;
   private shiftDownPos: { x: number; y: number } | null = null;
+  private orbitDragStart: { x: number; y: number } | null = null;
   private readonly raycaster = new THREE.Raycaster();
   private readonly mouseNdc = new THREE.Vector2();
 
-  // Smooth Camera State
+  // Smooth Camera & Inter-Frame Pose Interpolation State
   private userOrbiting = false;
   private hasInitialFrame = false;
   private lastSimT = -1;
-  private lastCraftPos: [number, number, number] | null = null;
+  private lastFrameWallMs = performance.now();
+  private frameIntervalS = 0.025;
+  private poseElapsedS = 0;
+  private poseInterpActive = false;
+  private readonly prevPosePos = new THREE.Vector3(0, 2.0, 0);
+  private readonly targetPosePos = new THREE.Vector3(0, 2.0, 0);
+  private readonly prevPoseQuat = new THREE.Quaternion();
+  private readonly targetPoseQuat = new THREE.Quaternion();
+  private readonly lastBillboardCamPos = new THREE.Vector3(999, 999, 999);
+  private readonly lastCraftPos = new THREE.Vector3();
+  private hasLastCraftPos = false;
   private lastYawRad = 0;
   private readonly smoothTarget = new THREE.Vector3(0, 2.0, 0);
   private readonly craftForward = new THREE.Vector3(0, 0, 1);
@@ -2153,19 +2192,28 @@ export class DragonflyScene {
   private readonly lookWorld = new THREE.Vector3();
   private readonly desPos = new THREE.Vector3();
   private readonly camDelta = new THREE.Vector3();
+  private readonly lightRight = new THREE.Vector3();
+  private readonly lightUp = new THREE.Vector3();
+  private readonly lightDir = new THREE.Vector3(5.5, 11.0, 6.0).normalize();
+  private readonly worldUp = new THREE.Vector3(0, 1, 0);
 
-  // Eased Preset Transition State
+  // Spherical Eased Preset Transition State (orbits cleanly around craft without clipping)
   private transitionActive = false;
   private transitionElapsed = 0;
   private readonly transitionDuration = 0.38;
-  private readonly transStartOffset = new THREE.Vector3();
-  private readonly transEndOffset = new THREE.Vector3();
+  private readonly transStartSph = new THREE.Spherical();
+  private readonly transEndSph = new THREE.Spherical();
+  private readonly transCurSph = new THREE.Spherical();
+  private readonly transTmpVec = new THREE.Vector3();
 
   // Bound event listeners for leak-free cleanup in dispose()
-  private readonly handleControlsStart: () => void;
   private readonly handlePointerDown: (ev: PointerEvent) => void;
+  private readonly handlePointerMove: (ev: PointerEvent) => void;
   private readonly handlePointerUp: (ev: PointerEvent) => void;
+  private readonly handleWheel: () => void;
   private readonly handleDblClick: () => void;
+  private readonly handleContextLost: (ev: Event) => void;
+  private readonly handleContextRestored: () => void;
 
   constructor(canvas: HTMLCanvasElement, container: HTMLElement) {
     this.canvas = canvas;
@@ -2185,30 +2233,40 @@ export class DragonflyScene {
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(HORIZON_HEX);
     this.scene.fog = new THREE.FogExp2(HORIZON_HEX, 0.014);
-    this.scene.environment = createStudioEnvMap(this.renderer);
+    this.envRenderTarget = createStudioEnvMap(this.renderer);
+    this.scene.environment = this.envRenderTarget.texture;
 
     this.camera = new THREE.PerspectiveCamera(45, 1, 0.04, 180);
     this.camera.position.set(1.65, 2.75, -2.05);
 
     this.controls = new OrbitControls(this.camera, canvas);
     this.controls.enableDamping = true;
+    this.controls.enablePan = false;
     this.controls.dampingFactor = 0.075;
     this.controls.maxPolarAngle = Math.PI * 0.492;
     this.controls.minDistance = 0.42;
     this.controls.maxDistance = 26.0;
     this.controls.target.set(0, 2.0, 0);
 
-    this.handleControlsStart = () => {
+    // Precompute light-space ortho basis for swim-free shadow texel snapping
+    this.lightRight.crossVectors(this.worldUp, this.lightDir).normalize();
+    this.lightUp.crossVectors(this.lightDir, this.lightRight).normalize();
+
+    const markUserOrbit = () => {
       if (!this.userOrbiting) {
         this.userOrbiting = true;
         this.onOrbitStateChange?.(true);
       }
       this.transitionActive = false;
     };
-    this.controls.addEventListener('start', this.handleControlsStart);
 
-    // Direct click in Waypoint mode OR Shift+Click in Auto mode (disabled in RC mode to avoid Shift-climb conflict)
+    // Direct click in Waypoint mode OR Shift+Click in Auto mode (never detaches chase follow on stationary click!)
     this.handlePointerDown = (ev: PointerEvent) => {
+      if (ev.button === 0) {
+        this.orbitDragStart = { x: ev.clientX, y: ev.clientY };
+      } else {
+        this.orbitDragStart = null;
+      }
       if (ev.button !== 0 || this.blockGroundClick) {
         this.shiftDownPos = null;
         return;
@@ -2216,7 +2274,19 @@ export class DragonflyScene {
       const armed = this.directWaypointClick || ev.shiftKey;
       this.shiftDownPos = armed ? { x: ev.clientX, y: ev.clientY } : null;
     };
+    this.handlePointerMove = (ev: PointerEvent) => {
+      if (!this.orbitDragStart || (ev.buttons & 1) === 0) return;
+      const dist = Math.hypot(ev.clientX - this.orbitDragStart.x, ev.clientY - this.orbitDragStart.y);
+      if (dist > 5) {
+        this.orbitDragStart = null;
+        markUserOrbit();
+      }
+    };
+    this.handleWheel = () => {
+      if (this.cameraMode !== 'fpv') markUserOrbit();
+    };
     this.handlePointerUp = (ev: PointerEvent) => {
+      this.orbitDragStart = null;
       if (ev.button !== 0 || this.blockGroundClick || !this.shiftDownPos || !this.onGroundWaypointClick) {
         this.shiftDownPos = null;
         return;
@@ -2230,6 +2300,7 @@ export class DragonflyScene {
       if (distPx > 5) return;
 
       const rect = this.canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
       this.mouseNdc.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
       this.mouseNdc.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
       this.raycaster.setFromCamera(this.mouseNdc, this.camera);
@@ -2251,9 +2322,22 @@ export class DragonflyScene {
         this.setCameraPreset(this.cameraMode);
       }
     };
+    this.handleContextLost = (ev: Event) => {
+      ev.preventDefault();
+      this.contextLost = true;
+    };
+    this.handleContextRestored = () => {
+      this.contextLost = false;
+      this.lastViewportW = 0;
+      this.resize();
+    };
     canvas.addEventListener('pointerdown', this.handlePointerDown);
+    canvas.addEventListener('pointermove', this.handlePointerMove);
     canvas.addEventListener('pointerup', this.handlePointerUp);
+    canvas.addEventListener('wheel', this.handleWheel, { passive: true });
     canvas.addEventListener('dblclick', this.handleDblClick);
+    canvas.addEventListener('webglcontextlost', this.handleContextLost);
+    canvas.addEventListener('webglcontextrestored', this.handleContextRestored);
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => this.resize());
@@ -2280,7 +2364,13 @@ export class DragonflyScene {
 
   public setReferencePath(points: [number, number, number][]): void {
     const len = points?.length ?? 0;
-    const sig = len < 2 ? '' : points.map((p) => `${p[0]},${p[1]},${p[2]}`).join(';');
+    let sig = '';
+    if (len >= 2) {
+      const p0 = points[0];
+      const pm = points[len >> 1];
+      const pn = points[len - 1];
+      sig = `${len}:${p0[0]},${p0[1]},${p0[2]}|${pm[0]},${pm[1]},${pm[2]}|${pn[0]},${pn[1]},${pn[2]}`;
+    }
     if (sig === this.lastRefPathSig) {
       this.arena.refPathLine.visible = this.showRefPath && len >= 2;
       return;
@@ -2346,25 +2436,50 @@ export class DragonflyScene {
     // 1) Detect Simulation Step & Reset/Teleport
     const [px, py, pz] = frame.pos;
     const simStepped = frame.t !== this.lastSimT;
+    const simDt = simStepped && this.lastSimT >= 0 ? THREE.MathUtils.clamp(frame.t - this.lastSimT, 0.004, 0.08) : 0.025;
     const teleported =
-      this.lastCraftPos !== null &&
+      this.hasLastCraftPos &&
       Math.hypot(
-        px - this.lastCraftPos[0],
-        py - this.lastCraftPos[1],
-        pz - this.lastCraftPos[2],
+        px - this.lastCraftPos.x,
+        py - this.lastCraftPos.y,
+        pz - this.lastCraftPos.z,
       ) > 1.25;
     const didReset = !isReplay && (frame.t < this.lastSimT - 0.05 || teleported);
     if (didReset) {
       this.flow.resetVortexTrails();
     }
-    this.lastCraftPos = [px, py, pz];
+    this.lastCraftPos.set(px, py, pz);
+    this.hasLastCraftPos = true;
 
     // 2) Update 6-DoF Pose, Wings, Curved Spars, Legs, Abdomen & Pushrods
-    this.rig.updateFromFrame(frame, this.showCpMap);
+    const nowWall = performance.now();
+    if (!didReset && !isReplay && this.hasInitialFrame && frame.running && simStepped) {
+      // Smooth inter-frame pose interpolation at 60/120/144 Hz display rate between 40-50 Hz packets
+      this.prevPosePos.copy(this.rig.craftRoot.position);
+      this.prevPoseQuat.copy(this.rig.craftRoot.quaternion);
+      this.rig.updateFromFrame(frame, this.showCpMap);
+      this.targetPosePos.copy(this.rig.craftRoot.position);
+      this.targetPoseQuat.copy(this.rig.craftRoot.quaternion);
+      const wallDt = THREE.MathUtils.clamp((nowWall - this.lastFrameWallMs) * 0.001, 0.012, 0.075);
+      this.frameIntervalS = this.frameIntervalS * 0.72 + wallDt * 0.28;
+      this.poseElapsedS = 0;
+      this.poseInterpActive = true;
+      // Start render from current visual pose to avoid backward jump
+      this.rig.craftRoot.position.copy(this.prevPosePos);
+      this.rig.craftRoot.quaternion.copy(this.prevPoseQuat);
+    } else {
+      this.rig.updateFromFrame(frame, this.showCpMap);
+      this.prevPosePos.copy(this.rig.craftRoot.position);
+      this.targetPosePos.copy(this.rig.craftRoot.position);
+      this.prevPoseQuat.copy(this.rig.craftRoot.quaternion);
+      this.targetPoseQuat.copy(this.rig.craftRoot.quaternion);
+      this.poseInterpActive = false;
+    }
+    this.lastFrameWallMs = nowWall;
     this.arena.floorUniforms.uOrigin.value.set(px, pz);
 
-    // 3) Extract Heading Cleanly from Craft Quaternion (gimbal-safe chase yaw)
-    this.craftForward.set(0, 0, 1).applyQuaternion(this.rig.craftRoot.quaternion);
+    // 3) Extract Heading Cleanly from Craft Target Quaternion (gimbal-safe chase yaw)
+    this.craftForward.set(0, 0, 1).applyQuaternion(this.targetPoseQuat);
     const horizLen = Math.hypot(this.craftForward.x, this.craftForward.z);
     if (horizLen > 0.15) {
       this.lastYawRad = Math.atan2(this.craftForward.x, this.craftForward.z);
@@ -2374,8 +2489,8 @@ export class DragonflyScene {
 
     // Snap camera cleanly on first frame or sim reset/teleport
     if (!this.hasInitialFrame || didReset) {
-      this.camDelta.subVectors(this.rig.craftRoot.position, this.smoothTarget);
-      this.smoothTarget.copy(this.rig.craftRoot.position);
+      this.camDelta.subVectors(this.targetPosePos, this.smoothTarget);
+      this.smoothTarget.copy(this.targetPosePos);
       this.controls.target.copy(this.smoothTarget);
       if (this.hasInitialFrame) {
         this.camera.position.add(this.camDelta);
@@ -2437,6 +2552,7 @@ export class DragonflyScene {
       frame.physics?.thermal_center ?? [3.5, 4.5],
       frame.t,
       advanceFlow,
+      simDt,
     );
 
     if (this.showVectors && frame.strips.length === 32) {
@@ -2461,7 +2577,7 @@ export class DragonflyScene {
         this.wingLifts,
         this.wingThrusts,
         this.wingStalled,
-        this.rig.craftRoot.quaternion,
+        this.targetPoseQuat,
       );
     } else {
       this.flow.updateWingVectors(
@@ -2470,7 +2586,7 @@ export class DragonflyScene {
         this.zero4,
         this.zero4,
         this.false4,
-        this.rig.craftRoot.quaternion,
+        this.targetPoseQuat,
       );
     }
 
@@ -2483,6 +2599,7 @@ export class DragonflyScene {
         frame.f_act_hz,
         frame.telemetry.stall_ratio > 0.22,
         advanceFlow,
+        simDt,
       );
     }
 
@@ -2495,9 +2612,11 @@ export class DragonflyScene {
         frame.wind_world,
         frame.t,
         advanceFlow,
+        simDt,
       );
     }
 
+    this.lastBillboardCamPos.copy(this.camera.position);
     if (!isReplay) this.lastSimT = frame.t;
   }
 
@@ -2561,6 +2680,7 @@ export class DragonflyScene {
 
     if (this.cameraMode === 'fpv') {
       // Horizon-stabilized optical-head FPV (mimicking real dragonfly ocellar gaze stabilization)
+      this.rig.craftRoot.updateMatrixWorld();
       this.headWorld.set(0, 0.052 * VIS_SCALE, 0.215 * VIS_SCALE).applyMatrix4(this.rig.craftRoot.matrixWorld);
       this.lookWorld.set(0, 0.025 * VIS_SCALE, 2.4).applyMatrix4(this.rig.craftRoot.matrixWorld);
       this.camera.up.set(0, 1, 0);
@@ -2572,11 +2692,19 @@ export class DragonflyScene {
       this.camera.up.set(0, 1, 0);
 
       if (this.transitionActive) {
-        // Smooth cubic ease-out preset glide (immediately yields if user orbits)
+        // Spherical cubic ease-out orbit glide (never clips through thorax on front <-> wake switch)
         this.transitionElapsed += dt;
         const p = Math.min(1, this.transitionElapsed / this.transitionDuration);
         const ease = 1 - Math.pow(1 - p, 3);
-        this.desPos.lerpVectors(this.transStartOffset, this.transEndOffset, ease).add(this.smoothTarget);
+        let dTheta = this.transEndSph.theta - this.transStartSph.theta;
+        while (dTheta > Math.PI) dTheta -= Math.PI * 2;
+        while (dTheta < -Math.PI) dTheta += Math.PI * 2;
+        this.transCurSph.set(
+          THREE.MathUtils.lerp(this.transStartSph.radius, this.transEndSph.radius, ease),
+          THREE.MathUtils.lerp(this.transStartSph.phi, this.transEndSph.phi, ease),
+          this.transStartSph.theta + dTheta * ease,
+        );
+        this.desPos.setFromSpherical(this.transCurSph).add(this.smoothTarget);
         this.camera.position.copy(this.desPos);
         this.controls.target.copy(this.smoothTarget);
         if (p >= 1) this.transitionActive = false;
@@ -2597,15 +2725,27 @@ export class DragonflyScene {
       }
     }
 
-    // 2) Keep skyDome centered around camera XZ so horizon never shifts
+    // 2) Keep skyDome & floor horizon centered around camera XZ
     this.arena.skyDome.position.set(this.camera.position.x, 0, this.camera.position.z);
+    this.arena.floorUniforms.uCamPos.value.set(this.camera.position.x, this.camera.position.z);
 
-    // 3) Texel-snapped following shadow frustum (razor-sharp shadows anywhere across the +/-18m arena)
-    const texelWorld = 18.0 / 2048; // frustum width 18m / 2048px
-    const snapX = Math.round(this.smoothTarget.x / texelWorld) * texelWorld;
-    const snapZ = Math.round(this.smoothTarget.z / texelWorld) * texelWorld;
-    this.arena.keyLight.target.position.set(snapX, 0, snapZ);
-    this.arena.keyLight.position.set(snapX + 5.5, 11.0, snapZ + 6.0);
+    // 3) Light-space texel-snapped shadow frustum (zero shadow-edge swimming across +/-18m arena)
+    const texelWorld = 11.0 / 2048; // +/-5.5m frustum width = 11m / 2048px
+    const projR = Math.round(this.smoothTarget.dot(this.lightRight) / texelWorld) * texelWorld;
+    const projU = Math.round(this.smoothTarget.dot(this.lightUp) / texelWorld) * texelWorld;
+    const projD = this.smoothTarget.dot(this.lightDir);
+    const snapX = this.lightRight.x * projR + this.lightUp.x * projU + this.lightDir.x * projD;
+    const snapY = this.lightRight.y * projR + this.lightUp.y * projU + this.lightDir.y * projD;
+    const snapZ = this.lightRight.z * projR + this.lightUp.z * projU + this.lightDir.z * projD;
+    this.arena.keyLight.target.position.set(snapX, snapY, snapZ);
+    this.arena.keyLight.position.set(snapX + 5.5, snapY + 11.0, snapZ + 6.0);
+  }
+
+  private clearControlsDamping(): void {
+    const wasDamp = this.controls.enableDamping;
+    this.controls.enableDamping = false;
+    this.controls.update();
+    this.controls.enableDamping = wasDamp;
   }
 
   public setCameraPreset(preset: CameraPreset): void {
@@ -2638,6 +2778,7 @@ export class DragonflyScene {
         );
         this.controls.target.copy(this.smoothTarget);
       }
+      this.clearControlsDamping();
       return;
     }
 
@@ -2652,12 +2793,16 @@ export class DragonflyScene {
         this.smoothTarget.y + off[1],
         this.smoothTarget.z + off[2],
       );
+      this.clearControlsDamping();
     } else {
-      // Smooth eased glide to selected preset vantage point
-      this.transStartOffset.subVectors(this.camera.position, this.smoothTarget);
-      this.transEndOffset.set(off[0], off[1], off[2]);
+      // Spherical eased orbit glide to selected preset vantage point
+      this.transTmpVec.subVectors(this.camera.position, this.smoothTarget);
+      this.transStartSph.setFromVector3(this.transTmpVec);
+      this.transTmpVec.set(off[0], off[1], off[2]);
+      this.transEndSph.setFromVector3(this.transTmpVec);
       this.transitionElapsed = 0;
       this.transitionActive = true;
+      this.clearControlsDamping();
     }
   }
 
@@ -2665,22 +2810,34 @@ export class DragonflyScene {
     const r = this.container.getBoundingClientRect();
     const w = Math.floor(r.width);
     const h = Math.floor(r.height);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
     if (w <= 0 || h <= 0) return;
-    if (w === this.lastViewportW && h === this.lastViewportH) return;
+    if (w === this.lastViewportW && h === this.lastViewportH && dpr === this.lastDpr) return;
 
     this.lastViewportW = w;
     this.lastViewportH = h;
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.lastDpr = dpr;
+    this.renderer.setPixelRatio(dpr);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
   }
 
   public render(): void {
+    if (this.contextLost) return;
     const now = performance.now();
     const dt = THREE.MathUtils.clamp((now - this.lastRenderMs) * 0.001, 0.001, 0.05);
     this.lastRenderMs = now;
     this.ambientTime += dt;
+
+    // Smooth 60/120/144 Hz inter-frame pose interpolation between 40-50 Hz physics packets
+    if (this.poseInterpActive) {
+      this.poseElapsedS += dt;
+      const alpha = Math.min(1, this.poseElapsedS / Math.max(0.014, this.frameIntervalS));
+      this.rig.craftRoot.position.lerpVectors(this.prevPosePos, this.targetPosePos, alpha);
+      this.rig.craftRoot.quaternion.slerpQuaternions(this.prevPoseQuat, this.targetPoseQuat, alpha);
+      if (alpha >= 1) this.poseInterpActive = false;
+    }
 
     // Sync overlay visibility immediately even while physics is paused
     this.flow.vortexGroup.visible = this.showVortex;
@@ -2707,9 +2864,15 @@ export class DragonflyScene {
     this.updateCameraAndShadow(dt);
 
     if (this.cameraMode !== 'fpv') {
-      this.controls.update();
+      this.controls.update(dt);
     } else {
       this.camera.lookAt(this.controls.target);
+    }
+
+    // Keep camera-facing trail & vortex billboards properly aligned when orbiting while paused
+    if (this.camera.position.distanceToSquared(this.lastBillboardCamPos) > 0.0025) {
+      this.flow.refreshBillboards(this.camera);
+      this.lastBillboardCamPos.copy(this.camera.position);
     }
 
     this.renderer.render(this.scene, this.camera);
@@ -2720,13 +2883,16 @@ export class DragonflyScene {
     this.resizeObserver = null;
 
     this.canvas.removeEventListener('pointerdown', this.handlePointerDown);
+    this.canvas.removeEventListener('pointermove', this.handlePointerMove);
     this.canvas.removeEventListener('pointerup', this.handlePointerUp);
+    this.canvas.removeEventListener('wheel', this.handleWheel);
     this.canvas.removeEventListener('dblclick', this.handleDblClick);
-    this.controls.removeEventListener('start', this.handleControlsStart);
+    this.canvas.removeEventListener('webglcontextlost', this.handleContextLost);
+    this.canvas.removeEventListener('webglcontextrestored', this.handleContextRestored);
     this.controls.dispose();
 
-    const disposableFlow = this.flow as { dispose?: () => void };
-    disposableFlow.dispose?.();
+    this.flow.dispose();
+    this.rig.disposeExtraMaterials();
 
     // Deduplicated disposal of all geometries, materials, and GPU textures
     const geos = new Set<THREE.BufferGeometry>();
@@ -2753,6 +2919,10 @@ export class DragonflyScene {
     mats.forEach((m) => m.dispose());
     texs.forEach((t) => t.dispose());
 
+    if (this.envRenderTarget) {
+      this.envRenderTarget.dispose();
+      this.envRenderTarget = null;
+    }
     if (this.scene.environment) {
       this.scene.environment.dispose();
       this.scene.environment = null;

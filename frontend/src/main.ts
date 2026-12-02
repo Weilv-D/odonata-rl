@@ -3,7 +3,7 @@ import { SoundEngine } from './audio/SoundEngine';
 import { SimClient } from './net/SimClient';
 import { DragonflyScene } from './scene/DragonflyScene';
 import { ConsoleStore } from './state/ConsoleStore';
-import type { CameraPreset, PrimaryMode } from './types';
+import type { CameraPreset, FlightAction, PrimaryMode, SimFrame } from './types';
 import { LeftDock } from './ui/LeftDock';
 import { LogDrawer } from './ui/LogDrawer';
 import { RCCockpit } from './ui/RCCockpit';
@@ -21,6 +21,17 @@ const CAM_ZH: Record<CameraPreset, string> = {
   side: '侧视视角',
   top: '顶视视角',
   wake: '尾迹视角',
+};
+
+const ACTION_ZH: Record<FlightAction, string> = {
+  takeoff: '自动起飞',
+  land: '受控降落',
+  rth: '自动返航',
+  reset_air: '空中复飞',
+  reset_ground: '地面待命',
+  emergency_kill: '紧急停机',
+  recover_crash: '坠机复飞',
+  abort_hold: '悬停接管',
 };
 
 function mountShell(root: HTMLElement): void {
@@ -46,11 +57,11 @@ function mountShell(root: HTMLElement): void {
           <button class="inline-btn" id="help-close">关闭 [ESC]</button>
         </div>
         <div class="kbd-grid">
-          <kbd>Space</kbd><span>运行 / 暂停仿真（RC 遥控模式禁用以防误触）</span>
-          <kbd>.</kbd><span>暂停态下单步推进 (500 Hz 物理切片)</span>
+          <kbd>Space</kbd><span>运行 / 暂停仿真（RC 遥控模式自动锁定防误触）</span>
+          <kbd>.</kbd><span>暂停态下单步推进（单帧控制周期切片）</span>
           <kbd>W A S D</kbd><span>RC 遥控：前后俯仰 / 左右滚转（支持平滑斜坡）</span>
           <kbd>Q / E</kbd><span>RC 遥控：左偏航 / 右偏航</span>
-          <kbd>R / F</kbd><span>RC 遥控：上升(加油门) / 下降(减油门)</span>
+          <kbd>R / F</kbd><span>RC 遥控：上升(加油门) / 下降(减油门)，亦支持 Shift / C</span>
           <kbd>单击地面 / 雷达</kbd><span>航点模式直接指派目标；自主模式按住 Shift + 点击</span>
           <kbd>1 - 7</kbd><span>切换镜头视角（尾随 / FPV / 等轴 / 前 / 侧 / 顶 / 尾迹）</span>
           <kbd>双击 3D 画布</kbd><span>快速复位当前镜头跟随姿态</span>
@@ -94,7 +105,9 @@ function bootstrap(): void {
   };
 
   const rcCockpit = new RCCockpit(
-    (payload) => client.send(payload as unknown as Record<string, unknown>),
+    (payload) => {
+      client.send(payload as unknown as Record<string, unknown>, true);
+    },
     (gpName) => {
       store.setUi({ gamepadName: gpName });
       if (gpName) {
@@ -105,6 +118,10 @@ function bootstrap(): void {
   );
 
   const switchPrimaryMode = (pm: PrimaryMode) => {
+    if (!client.isOnline) {
+      store.showToast('测控链路未连接，无法切换模式', 'warn');
+      return;
+    }
     if (pm === 'autonomous') {
       client.setParams({ primary_mode: 'auto', free_flight: true });
       store.showToast('切换至自主飞行模式', 'info');
@@ -123,6 +140,10 @@ function bootstrap(): void {
   };
 
   const toggleRun = () => {
+    if (!client.isOnline) {
+      store.showToast('测控链路未连接', 'warn');
+      return;
+    }
     const cur = store.activeFrame?.running ?? true;
     client.setRunning(!cur);
     store.addLog('info', 'SYS', cur ? '仿真已暂停' : '仿真恢复运行');
@@ -179,6 +200,7 @@ function bootstrap(): void {
   const leftDock = new LeftDock(document.getElementById('left-dock')!, store, client, sound, rcCockpit, {
     onClearTrails: () => {
       scene3d.clearTrails();
+      rightDock.clearScopeHistory();
       store.resetLiveMetrics();
     },
     onResetComplete: () => {
@@ -231,6 +253,9 @@ function bootstrap(): void {
       scene3d.showCpMap = store.layers.cpMap;
       scene3d.showTrails = store.layers.trails;
       scene3d.showRefPath = store.layers.refPath;
+      if (key === 'vectors' || key === 'cpMap') {
+        client.setIncludeStrips(store.layers.vectors || store.layers.cpMap);
+      }
       refreshStaticVisuals();
       sound.click();
     },
@@ -243,17 +268,19 @@ function bootstrap(): void {
     onFlightAction: (action) => {
       if (action === 'reset_air' || action === 'takeoff') {
         scene3d.clearTrails();
+        rightDock.clearScopeHistory();
         store.resetLiveMetrics();
         store.alertEngine.reset();
       }
       client.sendFlightAction(action);
-      store.addLog('info', 'CTRL', `视口快捷动作: ${action}`);
+      store.addLog('info', 'CTRL', `视口快捷动作: ${ACTION_ZH[action] ?? action}`);
     },
     onRestartBenchmark: () => {
       const f = store.activeFrame;
       const tid = Math.min(3, f?.task_id ?? 0);
       const dur = f?.benchmark_duration_s ?? 10;
       scene3d.clearTrails();
+      rightDock.clearScopeHistory();
       store.resetLiveMetrics();
       store.alertEngine.reset();
       client.startBenchmark(tid, dur);
@@ -261,6 +288,7 @@ function bootstrap(): void {
     },
     onSwitchContinuous: () => {
       scene3d.clearTrails();
+      rightDock.clearScopeHistory();
       store.resetLiveMetrics();
       client.setRunMode('continuous');
       client.sendFlightAction('reset_air');
@@ -279,6 +307,10 @@ function bootstrap(): void {
 
   // Click-to-Fly 3D Waypoints (honors user's Direct vs Append click mode!)
   const handleWaypointPick = (pos: [number, number, number], forceAppend = false) => {
+    if (!client.isOnline) {
+      store.showToast('测控链路未连接，航点未下发', 'warn');
+      return;
+    }
     const append = forceAppend || store.waypointClickMode === 'append';
     sound.click(true);
     client.setWaypoint(pos, append);
@@ -289,32 +321,52 @@ function bootstrap(): void {
   scene3d.onGroundWaypointClick = (pos) => handleWaypointPick(pos, false);
   vpHud.overlay.onRadarWaypointClick = handleWaypointPick;
 
-  // Replay auto-play timer (40 Hz base rate scaled by store.replaySpeed)
-  let replayAccum = 0;
-  const replayTimer = window.setInterval(() => {
-    if (!store.isReplaying || !store.replayPlaying) {
-      replayAccum = 0;
-      return;
-    }
-    replayAccum += store.replaySpeed;
-    const steps = Math.floor(replayAccum);
-    if (steps >= 1) {
-      replayAccum -= steps;
-      store.advanceReplayFrame(steps);
-    }
-  }, 25);
-
+  // Debounced workspace layout sync — ONLY runs when dock/zen/drawer geometry actually changes!
+  let lastLayoutSig = '';
+  let layoutResizeTimer: number | null = null;
   const syncWorkspaceLayout = () => {
+    const sig = `${store.zenMode ? 1 : 0}:${store.leftCollapsed ? 1 : 0}:${store.rightCollapsed ? 1 : 0}:${store.logDrawerOpen ? 1 : 0}`;
+    if (sig === lastLayoutSig) return;
+    lastLayoutSig = sig;
     workspaceEl.classList.toggle('zen', store.zenMode);
     workspaceEl.classList.toggle('left-collapsed', store.leftCollapsed);
     workspaceEl.classList.toggle('right-collapsed', store.rightCollapsed);
-    // Keep canvas & scopes crisp after grid transition
-    window.setTimeout(() => {
+    if (layoutResizeTimer !== null) window.clearTimeout(layoutResizeTimer);
+    layoutResizeTimer = window.setTimeout(() => {
+      layoutResizeTimer = null;
       scene3d.resize();
       rightDock.resizeScopes();
       vpHud.overlay.resize();
       rcCockpit.refreshStickGeometry();
-    }, 200);
+    }, 210);
+  };
+
+  // rAF-coalesced frame state (prevents multiple redundant renders on WS packet bursts)
+  let pendingFrame: SimFrame | null = null;
+  let wasRcMode = false;
+
+  const consumeFrame = (f: SimFrame) => {
+    const isRc = f.control_mode === 'rc';
+    const isWp = f.control_mode === 'waypoint';
+    const enteredRc = isRc && !wasRcMode;
+    wasRcMode = isRc;
+
+    rcCockpit.active = isRc && !store.isReplaying && !store.helpOpen;
+    rcCockpit.syncSwitchesFromTelemetry(f.rc, enteredRc);
+    scene3d.directWaypointClick = isWp;
+    scene3d.blockGroundClick = isRc || f.control_mode === 'manual';
+    viewportEl.classList.toggle('wp-pick-cursor', isWp);
+
+    scene3d.updateFromFrame(f, store.isReplaying);
+    const wingAudioActive = f.running && !store.isReplaying && f.flight_phase !== 'IDLE' && f.flight_phase !== 'CRASHED';
+    sound.updateWingbeat(f.f_act_hz, wingAudioActive);
+
+    topBar.sync();
+    leftDock.sync();
+    rightDock.syncFrame(f, store.isReplaying, store.replaySlice);
+    // Only allocate trail points array when the radar overlay is actually visible!
+    const liveTrail = store.layers.instruments ? scene3d.getLiveTrailPoints() : undefined;
+    vpHud.syncFrame(f, liveTrail);
   };
 
   // Single deterministic store subscription
@@ -348,6 +400,10 @@ function bootstrap(): void {
     if (ev === 'ui') {
       syncWorkspaceLayout();
       helpModalEl.hidden = !store.helpOpen;
+      if (store.helpOpen) rcCockpit.active = false;
+      else if (store.activeFrame) {
+        rcCockpit.active = store.activeFrame.control_mode === 'rc' && !store.isReplaying;
+      }
       topBar.sync();
       leftDock.sync();
       rightDock.syncUiTabs();
@@ -356,24 +412,7 @@ function bootstrap(): void {
       return;
     }
     if (ev === 'frame') {
-      const f = store.activeFrame;
-      if (!f) return;
-      const isRc = f.control_mode === 'rc';
-      const isWp = f.control_mode === 'waypoint';
-      rcCockpit.active = isRc && !store.isReplaying;
-      rcCockpit.syncSwitchesFromTelemetry(f.rc);
-      scene3d.directWaypointClick = isWp;
-      scene3d.blockGroundClick = isRc || f.control_mode === 'manual';
-      viewportEl.classList.toggle('wp-pick-cursor', isWp);
-
-      scene3d.updateFromFrame(f, store.isReplaying);
-      const wingAudioActive = f.running && !store.isReplaying && f.flight_phase !== 'IDLE' && f.flight_phase !== 'CRASHED';
-      sound.updateWingbeat(f.f_act_hz, wingAudioActive);
-
-      topBar.sync();
-      leftDock.sync();
-      rightDock.syncFrame(f, store.isReplaying, store.replaySlice);
-      vpHud.syncFrame(f, scene3d.getLiveTrailPoints());
+      pendingFrame = store.activeFrame;
     }
   });
 
@@ -382,8 +421,14 @@ function bootstrap(): void {
     if (e.target === helpModalEl) store.setUi({ helpOpen: false });
   });
 
-  // Global Keyboard Shortcuts (focus-safe & RC-safe)
+  // Global Keyboard Shortcuts (Escape-first, modifier-safe, focus-safe & RC-safe)
   window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && store.helpOpen) {
+      e.preventDefault();
+      store.setUi({ helpOpen: false });
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     if (
       e.target instanceof HTMLInputElement
       || e.target instanceof HTMLTextAreaElement
@@ -391,15 +436,26 @@ function bootstrap(): void {
     ) {
       return;
     }
-    if (e.key === 'Escape' && store.helpOpen) {
-      store.setUi({ helpOpen: false });
+
+    const isRc = store.activeFrame?.control_mode === 'rc' && !store.isReplaying && !store.helpOpen;
+    if (e.code === 'Space') {
+      e.preventDefault();
+      if (isRc) return;
+      toggleRun();
       return;
     }
-    if (e.code === 'Space') {
-      if (store.activeFrame?.control_mode === 'rc') return;
-      e.preventDefault();
-      toggleRun();
-    } else if (e.key === '.') {
+    if (e.key >= '1' && e.key <= '7') {
+      selectCamera(CAM_KEYS[Number(e.key) - 1]);
+      return;
+    }
+    if (e.key === '?' || e.key === '/') {
+      store.setUi({ helpOpen: !store.helpOpen });
+      return;
+    }
+    // Avoid stray single-letter UI toggles while actively flying in RC mode
+    if (isRc) return;
+
+    if (e.key === '.') {
       client.stepOnce();
       sound.click();
     } else if (e.key.toLowerCase() === 'l') {
@@ -419,10 +475,6 @@ function bootstrap(): void {
     } else if (e.key === ']') {
       store.setUi({ rightCollapsed: !store.rightCollapsed });
       sound.click();
-    } else if (e.key === '?' || e.key === '/') {
-      store.setUi({ helpOpen: !store.helpOpen });
-    } else if (e.key >= '1' && e.key <= '7') {
-      selectCamera(CAM_KEYS[Number(e.key) - 1]);
     }
   });
 
@@ -432,25 +484,78 @@ function bootstrap(): void {
     vpHud.overlay.resize();
     rcCockpit.refreshStickGeometry();
     const f = store.activeFrame;
-    if (f) vpHud.overlay.draw(f, scene3d.getLiveTrailPoints());
+    if (f && store.layers.instruments) {
+      vpHud.overlay.draw(f, scene3d.getLiveTrailPoints());
+    }
   });
 
+  // Main unified rAF loop: real-time replay pacing, coalesced frame ingest, 3D render & FPS meter
+  let rafId = 0;
+  let fpsCount = 0;
+  let fpsStamp = performance.now();
+  let lastRafMs = performance.now();
+  let replaySimAccum = 0;
+
+  const animate = (nowMs: number) => {
+    rafId = requestAnimationFrame(animate);
+    const dtS = Math.min(0.1, Math.max(0, (nowMs - lastRafMs) * 0.001));
+    lastRafMs = nowMs;
+
+    // Timestamp-accurate replay advancement
+    if (store.isReplaying && store.replayPlaying && store.recordedFrames.length >= 2) {
+      replaySimAccum += dtS * store.replaySpeed;
+      let steps = 0;
+      const frames = store.recordedFrames;
+      let idx = store.replayIndex;
+      while (idx + 1 < frames.length) {
+        const frameDt = Math.max(0.01, Math.min(0.15, frames[idx + 1].t - frames[idx].t));
+        if (replaySimAccum >= frameDt) {
+          replaySimAccum -= frameDt;
+          idx += 1;
+          steps += 1;
+        } else {
+          break;
+        }
+      }
+      if (steps > 0) {
+        store.advanceReplayFrame(steps);
+      }
+    } else {
+      replaySimAccum = 0;
+    }
+
+    // Apply latest coalesced telemetry frame right before WebGL render
+    if (pendingFrame !== null) {
+      const f = pendingFrame;
+      pendingFrame = null;
+      consumeFrame(f);
+    }
+
+    scene3d.render();
+
+    fpsCount += 1;
+    if (nowMs - fpsStamp >= 1000) {
+      const fps = Math.round((fpsCount * 1000) / (nowMs - fpsStamp));
+      fpsCount = 0;
+      fpsStamp = nowMs;
+      store.setRenderFps(fps);
+    }
+  };
+  rafId = requestAnimationFrame(animate);
+
   window.addEventListener('beforeunload', () => {
-    window.clearInterval(replayTimer);
+    cancelAnimationFrame(rafId);
+    if (layoutResizeTimer !== null) window.clearTimeout(layoutResizeTimer);
     client.dispose();
     rcCockpit.dispose();
     vpHud.dispose();
     rightDock.dispose();
     scene3d.dispose();
+    sound.dispose();
   });
 
-  const animate = () => {
-    requestAnimationFrame(animate);
-    scene3d.render();
-  };
-  animate();
-
   store.addLog('info', 'SYS', 'ODONATA-M200 测控站初始化完成，正在连接仿真后端...');
+  syncWorkspaceLayout();
   vpHud.syncUi();
   logDrawer.sync();
   client.fetchPolicies();

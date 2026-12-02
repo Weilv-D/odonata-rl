@@ -12,7 +12,7 @@ import type {
   WaypointClickMode,
 } from '../types';
 import type { RCCockpit } from './RCCockpit';
-import { downloadBlob, escHtml, fmtSigned, isRangeDragging, markDragAwareRange, syncRangeValue } from './dom';
+import { downloadBlob, escHtml, fmtSigned, isRangeDragging, markDragAwareRange, setText, syncRangeValue } from './dom';
 
 export interface LeftDockCallbacks {
   onClearTrails: () => void;
@@ -41,6 +41,24 @@ const OVERRIDE_ZH: Record<string, string> = {
 };
 
 const WING_LABELS = ['FL 前左', 'FR 前右', 'HL 后左', 'HR 后右'];
+
+const PHASE_ZH: Record<string, string> = {
+  IDLE: '地面待命',
+  TAKEOFF: '自动起飞',
+  FLYING: '飞行中',
+  LANDING: '受控降落',
+  RTH: '自动返航',
+  CRASHED: '坠机暂停',
+};
+
+const RC_SRC_ZH: Record<string, string> = {
+  virtual: '虚拟摇杆',
+  keyboard: '键盘',
+  gamepad: '手柄',
+  sbus: 'SBUS 硬件',
+  crsf: 'CRSF 硬件',
+  hil: 'HIL 硬件',
+};
 
 function formatClock(sec: number): string {
   const s = Math.max(0, sec);
@@ -74,6 +92,7 @@ export class LeftDock {
   private lastWtLogSig = '';
   private lastPolicySig = '';
   private benchDurationS = 10;
+  private domCache = new Map<string, HTMLElement>();
 
   constructor(
     container: HTMLElement,
@@ -94,7 +113,12 @@ export class LeftDock {
   }
 
   private q<T extends HTMLElement = HTMLElement>(sel: string): T {
-    return this.el.querySelector(sel) as T;
+    let hit = this.domCache.get(sel);
+    if (!hit) {
+      hit = this.el.querySelector(sel) as HTMLElement;
+      if (hit) this.domCache.set(sel, hit);
+    }
+    return hit as T;
   }
 
   private render(): void {
@@ -226,30 +250,30 @@ export class LeftDock {
             </section>
 
             <section class="panel-sec">
-              <div class="sec-hdr"><span class="sec-title">CH5 飞行手感模式</span><span class="sec-meta">3-POS</span></div>
+              <div class="sec-hdr"><span class="sec-title">CH5 飞行手感模式</span><span class="sec-meta">三段开关</span></div>
               <div class="seg-3" id="ld-rc-submode">
-                <button class="seg-opt active" data-rcm="pos_hold">POS-HOLD</button>
-                <button class="seg-opt" data-rcm="stabilize">STABILIZE</button>
-                <button class="seg-opt" data-rcm="glide">GLIDE</button>
+                <button class="seg-opt active" data-rcm="pos_hold">定点悬停</button>
+                <button class="seg-opt" data-rcm="stabilize">增稳直控</button>
+                <button class="seg-opt" data-rcm="glide">无动力滑翔</button>
               </div>
 
-              <div class="sec-hdr" style="margin-top:10px"><span class="sec-title">CH8 安全解锁 / 返航</span><span class="sec-meta">SAFETY</span></div>
+              <div class="sec-hdr" style="margin-top:10px"><span class="sec-title">CH8 安全解锁 / 返航</span><span class="sec-meta">安全通道</span></div>
               <div class="seg-3" id="ld-rc-arm">
-                <button class="seg-opt danger-opt" data-arm="kill">KILL 停机</button>
-                <button class="seg-opt active" data-arm="armed">ARMED</button>
-                <button class="seg-opt" data-arm="rth">RTH 返航</button>
+                <button class="seg-opt danger-opt" data-arm="kill">停机锁定</button>
+                <button class="seg-opt active" data-arm="armed">解锁飞行</button>
+                <button class="seg-opt" data-arm="rth">自动返航</button>
               </div>
 
               <div class="ctrl-row" style="margin-top:10px">
                 <div class="ctrl-hdr">
-                  <span>CH7 相位旋钮 ΔΦ (STABILIZE)</span>
+                  <span>CH7 相位旋钮 ΔΦ (增稳态)</span>
                   <span class="mono-val" id="ld-rc-dphi-val">90°</span>
                 </div>
                 <input class="flat-range" type="range" id="ld-rc-dphi" min="0" max="180" step="5" value="90" />
               </div>
 
               <button class="action-btn danger full" id="ld-fs-toggle" style="margin-top:8px">模拟 RC 链路失控</button>
-              <p class="hint-text"><b>W/S</b> 前后 · <b>A/D</b> 左右 · <b>Q/E</b> 偏航 · <b>R/F</b> 升降；支持直插 USB 手柄 / 航模控。CH6 融合权重与上方全局 α_RL 联动。</p>
+              <p class="hint-text"><b>W/S</b> 前后 · <b>A/D</b> 左右 · <b>Q/E</b> 偏航 · <b>R/F</b> 升降（亦可用 Shift/C）；支持直插 USB 手柄 / 航模控。CH6 融合权重与上方全局 α_RL 联动。</p>
             </section>
           </div>
 
@@ -261,9 +285,9 @@ export class LeftDock {
                 <span class="sec-meta accent-text" id="ld-wp-dist">距目标 0.0 m</span>
               </div>
               <div class="kv-strip oled-strip">
-                <div class="kv-item"><span>目标 X</span><strong id="ld-wp-x">0.0</strong></div>
-                <div class="kv-item"><span>目标 Y</span><strong id="ld-wp-y">2.2</strong></div>
-                <div class="kv-item"><span>目标 Z</span><strong id="ld-wp-z">4.0</strong></div>
+                <div class="kv-item"><span>目标 X (m)</span><strong id="ld-wp-x">0.0</strong></div>
+                <div class="kv-item"><span>目标 Y (m)</span><strong id="ld-wp-y">2.2</strong></div>
+                <div class="kv-item"><span>目标 Z (m)</span><strong id="ld-wp-z">4.0</strong></div>
               </div>
               <div class="ctrl-row" style="margin-top:10px">
                 <div class="ctrl-hdr"><span>场地 / 雷达点击行为</span><span class="mono-val" id="ld-wp-alt-val">Y = 2.2 m</span></div>
@@ -318,7 +342,7 @@ export class LeftDock {
             <section class="panel-sec">
               <div class="sec-hdr"><span class="sec-title">独立风洞来流与姿态参数</span></div>
               <div class="ctrl-row"><div class="ctrl-hdr"><span>基准扑频 f</span><span class="mono-val" id="wt-v-freq">10.5 Hz</span></div><input class="flat-range" type="range" id="wt-freq" min="0" max="16.5" step="0.25" value="10.5" /></div>
-              <div class="ctrl-row"><div class="ctrl-hdr"><span>前后翼相移 ΔΦ</span><span class="mono-val" id="wt-v-dphi">71°</span></div><input class="flat-range" type="range" id="wt-dphi" min="0" max="180" step="5" value="71" /></div>
+              <div class="ctrl-row"><div class="ctrl-hdr"><span>前后翼相移 ΔΦ</span><span class="mono-val" id="wt-v-dphi">90°</span></div><input class="flat-range" type="range" id="wt-dphi" min="0" max="180" step="0.5" value="90" /></div>
               <div class="ctrl-row"><div class="ctrl-hdr"><span>风洞来流空速 U∞</span><span class="mono-val" id="wt-v-air">5.5 m/s</span></div><input class="flat-range" type="range" id="wt-air" min="0" max="11" step="0.2" value="5.5" /></div>
               <div class="ctrl-row">
                 <div class="ctrl-hdr"><span>机身迎角 / 滚转</span><span class="mono-val" id="wt-v-att">+20° / 0°</span></div>
@@ -348,7 +372,7 @@ export class LeftDock {
               </div>
               <div class="oled-cavity data-box">
                 <div class="dt-row"><span>合外力 F (x,y,z)</span><strong class="mono-val" id="wt-bal-f">0.00 / 1.96 / 0.00 N</strong></div>
-                <div class="dt-row"><span>合力矩 M (x,y,z)</span><strong class="mono-val" id="wt-bal-m">0.000 / 0.000 / 0.000</strong></div>
+                <div class="dt-row"><span>合力矩 M (x,y,z)</span><strong class="mono-val" id="wt-bal-m">0.000 / 0.000 / 0.000 N·m</strong></div>
               </div>
               <div class="btn-row-3" style="margin-top:8px">
                 <button class="action-btn accent" id="wt-rec-pt">记入测点</button>
@@ -365,7 +389,7 @@ export class LeftDock {
           <section class="panel-sec" id="ld-lifecycle-sec">
             <div class="sec-hdr">
               <span class="sec-title">全局起降与状态控制</span>
-              <span class="sec-meta" id="ld-phase-meta">FLYING</span>
+              <span class="sec-meta" id="ld-phase-meta">飞行中</span>
             </div>
             <button class="action-btn warn full" id="ld-abort-hold" hidden style="margin-bottom:6px">中止起降/返航 · 悬停接管</button>
             <div class="lifecycle-grid">
@@ -486,6 +510,10 @@ export class LeftDock {
     // Global Policy Hot-Swap & Live Catalog Refresh
     const polSel = this.q<HTMLSelectElement>('#ld-policy-sel');
     polSel.addEventListener('change', () => {
+      if (!this.client.isOnline) {
+        this.store.showToast('测控链路未连接，策略未切换', 'warn');
+        return;
+      }
       const pid = polSel.value;
       const optTxt = polSel.selectedOptions[0]?.textContent ?? pid;
       this.client.selectPolicy(pid);
@@ -516,7 +544,7 @@ export class LeftDock {
     const alphaSl = this.q<HTMLInputElement>('#ld-alpha-sl');
     alphaSl.addEventListener('input', () => {
       const v = Number(alphaSl.value);
-      this.q('#ld-alpha-val').textContent = v.toFixed(2);
+      setText(this.q('#ld-alpha-val'), v.toFixed(2));
       applyGlobalAlpha(v);
     });
 
@@ -524,9 +552,13 @@ export class LeftDock {
     this.el.querySelectorAll<HTMLButtonElement>('#ld-runmode-seg .seg-opt').forEach((btn) => {
       btn.addEventListener('click', () => {
         const rm = btn.dataset.rm as RunMode;
+        const wasT4 = this.store.activeFrame?.task_id === 4;
         this.cb.onClearTrails();
         this.client.setRunMode(rm, this.benchDurationS);
         this.store.resetLiveMetrics();
+        if (rm === 'timed' && wasT4) {
+          this.store.showToast('定时评测支持 T0–T3，已自动切换至 T3 基准', 'info');
+        }
         this.store.addLog('info', 'SYS', rm === 'continuous' ? '切换至持续无限飞行模式' : `切换至定时评测模式 (${this.benchDurationS}s)`);
         this.sound.click(true);
       });
@@ -592,6 +624,10 @@ export class LeftDock {
     // Global Flight Lifecycle Actions
     this.el.querySelectorAll<HTMLButtonElement>('[data-fact]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (!this.client.isOnline) {
+          this.store.showToast('测控链路未连接，指令未下发', 'warn');
+          return;
+        }
         const act = btn.dataset.fact as FlightAction;
         if (act === 'reset_air' || act === 'reset_ground') {
           this.cb.onClearTrails();
@@ -670,12 +706,25 @@ export class LeftDock {
     });
     const wpAlt = this.q<HTMLInputElement>('#ld-wp-alt');
     wpAlt.addEventListener('input', () => {
-      this.store.setUi({ waypointAltM: Number(wpAlt.value) });
+      const alt = Number(wpAlt.value);
+      setText(this.q('#ld-wp-alt-val'), `Y = ${alt.toFixed(1)} m`);
+      this.store.setUi({ waypointAltM: alt });
     });
     this.q('#ld-wp-add').addEventListener('click', () => {
-      const x = Number(this.q<HTMLInputElement>('#wp-in-x').value) || 0;
-      const y = Number(this.q<HTMLInputElement>('#wp-in-y').value) || 2.2;
-      const z = Number(this.q<HTMLInputElement>('#wp-in-z').value) || 0;
+      const parseClamp = (id: string, def: number, lo: number, hi: number) => {
+        const inp = this.q<HTMLInputElement>(id);
+        const raw = Number(inp.value);
+        const val = Number.isFinite(raw) ? Math.max(lo, Math.min(hi, raw)) : def;
+        inp.value = String(val);
+        return val;
+      };
+      const x = parseClamp('#wp-in-x', 0, -18, 18);
+      const y = parseClamp('#wp-in-y', 2.2, 0.6, 8.0);
+      const z = parseClamp('#wp-in-z', 0, -18, 18);
+      if (!this.client.isOnline) {
+        this.store.showToast('测控链路未连接，航点未下发', 'warn');
+        return;
+      }
       this.client.setWaypoint([x, y, z], true);
       this.store.addLog('info', 'CTRL', `新增航点 (${x.toFixed(1)}, ${y.toFixed(1)}, ${z.toFixed(1)}) m`);
       this.sound.click(true);
@@ -916,11 +965,14 @@ export class LeftDock {
   }
 
   public sync(): void {
+    const tab = this.store.leftTab;
     this.el.querySelectorAll<HTMLButtonElement>('.dock-tab').forEach((b) => {
-      b.classList.toggle('active', b.dataset.ltab === this.store.leftTab);
+      b.classList.toggle('active', b.dataset.ltab === tab);
     });
-    this.q('#lp-control').classList.toggle('active', this.store.leftTab === 'control');
-    this.q('#lp-environment').classList.toggle('active', this.store.leftTab === 'environment');
+    this.q('#lp-control').classList.toggle('active', tab === 'control');
+    this.q('#lp-environment').classList.toggle('active', tab === 'environment');
+
+    if (this.store.leftCollapsed || this.store.zenMode) return;
 
     const pm = this.store.primaryMode;
     this.el.querySelectorAll<HTMLElement>('.mode-section').forEach((sec) => {
@@ -930,6 +982,12 @@ export class LeftDock {
     this.q('#ld-ctrl-wt-note').hidden = pm !== 'manual';
     this.q('#ld-lifecycle-sec').hidden = pm === 'manual';
     this.q('#env-wt-isolated').hidden = pm !== 'manual';
+
+    // Always keep waypoint alt label updated even before first frame
+    if (tab === 'control' && pm === 'waypoint') {
+      syncRangeValue(this.q<HTMLInputElement>('#ld-wp-alt'), this.store.waypointAltM);
+      setText(this.q('#ld-wp-alt-val'), `Y = ${this.store.waypointAltM.toFixed(1)} m`);
+    }
 
     // Populate Policy dropdown whenever catalog changes
     const pols = this.store.policies;
@@ -942,12 +1000,280 @@ export class LeftDock {
       )).join('');
     }
 
-    // Waypoint click mode toggle
-    this.el.querySelectorAll<HTMLButtonElement>('#ld-wp-click-mode .seg-opt').forEach((b) => {
-      b.classList.toggle('active', b.dataset.wcm === this.store.waypointClickMode);
-    });
+    const f = this.store.activeFrame;
+    if (!f) return;
+    const sess = f.session;
 
-    // Wind tunnel recorded test points
+    // Active disturbance counter badge on tab header (always lightweight)
+    const minH = Math.min(...f.servo_health);
+    const activeTags: string[] = [];
+    if (sess?.wind_user_override) activeTags.push('自定义风场');
+    if (minH < 0.95) activeTags.push('舵机故障');
+    if (sess && (Math.abs((sess.mass_scale ?? 1) - 1) > 0.01 || Math.abs((sess.aero_scale ?? 1) - 1) > 0.01)) {
+      activeTags.push('质量/气动漂移');
+    }
+    if (f.physics.boundary_shear_on) activeTags.push('风切变');
+    if (f.physics.thermal_on) activeTags.push('热气流');
+    if (f.sensors.noise_on) activeTags.push('IMU噪声');
+    const badge = this.q('#ld-env-badge');
+    badge.hidden = activeTags.length === 0;
+    setText(badge, String(activeTags.length));
+    badge.classList.toggle('danger', minH < 0.95);
+
+    if (tab === 'environment') {
+      // --- Tab 2: Environment, Plant Scale & Faults sync (drag-aware!) ---
+      if (sess) {
+        const wmEl = this.q('#env-wind-mode');
+        setText(wmEl, sess.wind_user_override ? '手动覆盖' : '任务默认');
+        wmEl.classList.toggle('accent-text', sess.wind_user_override);
+        const slTurb = this.q<HTMLInputElement>('#env-turb');
+        const slWx = this.q<HTMLInputElement>('#env-wx');
+        const slWz = this.q<HTMLInputElement>('#env-wz');
+        syncRangeValue(slTurb, sess.turb_sigma);
+        syncRangeValue(slWx, sess.wind_base[0]);
+        syncRangeValue(slWz, sess.wind_base[2]);
+        if (!isRangeDragging(slTurb)) setText(this.q('#env-v-turb'), `${sess.turb_sigma.toFixed(2)} m/s`);
+        if (!isRangeDragging(slWx) && !isRangeDragging(slWz)) {
+          setText(this.q('#env-v-wbase'), `${fmtSigned(sess.wind_base[0], 1)} / ${fmtSigned(sess.wind_base[2], 1)} m/s`);
+        }
+
+        const km = sess.mass_scale ?? 1.0;
+        const ka = sess.aero_scale ?? 1.0;
+        const slMass = this.q<HTMLInputElement>('#env-mass');
+        const slAero = this.q<HTMLInputElement>('#env-aero');
+        syncRangeValue(slMass, km);
+        syncRangeValue(slAero, ka);
+        if (!isRangeDragging(slMass)) setText(this.q('#env-v-mass'), `${km.toFixed(2)}×`);
+        if (!isRangeDragging(slAero)) setText(this.q('#env-v-aero'), `${ka.toFixed(2)}×`);
+        setText(this.q('#env-tw-true'), (ka / Math.max(0.5, km)).toFixed(2));
+
+        this.selectedFaultWing = sess.fault_wing;
+        if (sess.fault_wing >= 0) {
+          const slFh = this.q<HTMLInputElement>('#env-fhealth');
+          const slFs = this.q<HTMLInputElement>('#env-fstuck');
+          syncRangeValue(slFh, Math.round(sess.fault_health * 100));
+          syncRangeValue(slFs, Math.round(sess.fault_stuck_deg));
+          if (!isRangeDragging(slFh) && !isRangeDragging(slFs)) {
+            setText(this.q('#env-v-fparams'), `${Math.round(sess.fault_health * 100)}% · ${fmtSigned(sess.fault_stuck_deg, 0)}°`);
+          }
+        }
+      }
+
+      const ftEl = this.q('#env-fault-tag');
+      setText(ftEl, minH < 0.95 ? `降效 (${Math.round(minH * 100)}%)` : '全部正常');
+      ftEl.classList.toggle('danger-text', minH < 0.95);
+      this.el.querySelectorAll<HTMLButtonElement>('#env-fault-wings .wing-btn').forEach((b) => {
+        const wi = Number(b.dataset.fw);
+        const hPct = Math.round((f.servo_health[wi] ?? 1) * 100);
+        setText(this.q(`#env-wh-${wi}`), `${hPct}%`);
+        b.classList.toggle('degraded', hPct < 95);
+        b.classList.toggle('active', wi === this.selectedFaultWing);
+      });
+
+      this.q<HTMLInputElement>('#phy-recoil').checked = f.physics.inertial_recoil_on;
+      this.q<HTMLInputElement>('#phy-ge').checked = f.physics.ground_effect_on;
+      this.q<HTMLInputElement>('#phy-shear').checked = f.physics.boundary_shear_on;
+      this.q<HTMLInputElement>('#phy-thermal').checked = f.physics.thermal_on;
+      this.q<HTMLInputElement>('#phy-noise').checked = f.sensors.noise_on;
+
+      const sumEl = this.q('#env-active-summary');
+      setText(
+        sumEl,
+        activeTags.length > 0
+          ? `激活 ${activeTags.length} 项：${activeTags.slice(0, 3).join(' · ')}${activeTags.length > 3 ? '…' : ''}`
+          : '当前处于标称大气与健康机体状态',
+      );
+      sumEl.classList.toggle('warn-text', activeTags.length > 0);
+      return;
+    }
+
+    // --- Tab 1: Global Policy & α_RL Sync (only when not wind tunnel) ---
+    if (pm !== 'manual') {
+      const polSel = this.q<HTMLSelectElement>('#ld-policy-sel');
+      if (f.policy_id && polSel.value !== f.policy_id) {
+        for (let i = 0; i < polSel.options.length; i++) {
+          if (polSel.options[i].value === f.policy_id) {
+            polSel.value = f.policy_id;
+            break;
+          }
+        }
+      }
+      const polMsg = this.q('#ld-policy-msg');
+      const overrideNote = f.alpha_override_reason ? (OVERRIDE_ZH[f.alpha_override_reason] ?? f.alpha_override_reason) : '';
+      const msgTxt = f.policy_status_msg || overrideNote;
+      polMsg.hidden = !msgTxt;
+      setText(polMsg, msgTxt);
+
+      const polSpecEl = this.q('#ld-policy-spec');
+      const activePol = pols.find((p) => p.id === f.policy_id);
+      if (activePol && activePol.id !== 'classical' && activePol.compatible) {
+        polSpecEl.hidden = false;
+        setText(polSpecEl, `${activePol.encoder.toUpperCase()}-H${activePol.history_len} · ${activePol.base_mode} · ${activePol.actor_params.toLocaleString()} params`);
+      } else {
+        polSpecEl.hidden = true;
+      }
+
+      const alphaSet = sess?.alpha_rl_setting ?? f.alpha_rl;
+      const effBadge = this.q('#ld-alpha-eff-badge');
+      setText(effBadge, `生效 α=${f.alpha_rl.toFixed(2)}`);
+      effBadge.classList.toggle('accent-text', f.alpha_rl > 0.01);
+      const alphaSl = this.q<HTMLInputElement>('#ld-alpha-sl');
+      syncRangeValue(alphaSl, alphaSet);
+      if (!isRangeDragging(alphaSl)) {
+        setText(this.q('#ld-alpha-val'), alphaSet.toFixed(2));
+      }
+      this.el.querySelectorAll<HTMLButtonElement>('#ld-alpha-seg .seg-opt').forEach((b) => {
+        const target = Number(b.dataset.a);
+        const match = target === 0
+          ? alphaSet < 0.03
+          : (target === 1 ? alphaSet > 0.97 : (alphaSet >= 0.35 && alphaSet <= 0.65));
+        b.classList.toggle('active', match);
+      });
+
+      // Global Lifecycle Phase Sync
+      const phase = f.flight_phase ?? 'FLYING';
+      setText(this.q('#ld-phase-meta'), PHASE_ZH[phase] ?? phase);
+      const abortBtn = this.q<HTMLButtonElement>('#ld-abort-hold');
+      const canAbort = phase === 'TAKEOFF' || phase === 'LANDING' || phase === 'RTH';
+      abortBtn.hidden = !canAbort;
+      if (canAbort) {
+        const pZh = phase === 'TAKEOFF' ? '起飞' : (phase === 'RTH' ? '返航' : '降落');
+        setText(abortBtn, `中止${pZh} · 立即悬停接管`);
+      }
+      this.el.querySelectorAll<HTMLButtonElement>('[data-fact]').forEach((b) => {
+        const act = b.dataset.fact;
+        const isPrimary =
+          ((phase === 'IDLE' || phase === 'CRASHED') && (act === 'takeoff' || act === 'reset_air'))
+          || (phase === 'FLYING' && (act === 'land' || act === 'rth'));
+        const isActivePhase =
+          (phase === 'TAKEOFF' && act === 'takeoff')
+          || (phase === 'LANDING' && act === 'land')
+          || (phase === 'RTH' && act === 'rth');
+        b.classList.toggle('accent', isPrimary || isActivePhase);
+        b.classList.toggle('active', isActivePhase);
+      });
+    }
+
+    // --- Mode-Specific Sync (strictly ONLY the active mode section!) ---
+    if (pm === 'autonomous') {
+      const isTimed = f.run_mode === 'timed';
+      this.el.querySelectorAll<HTMLButtonElement>('#ld-runmode-seg .seg-opt').forEach((b) => {
+        b.classList.toggle('active', b.dataset.rm === (f.run_mode ?? 'continuous'));
+      });
+      this.q('#ld-bench-bar').hidden = !isTimed;
+      this.q('#ld-ep-track').hidden = !isTimed;
+      if (isTimed) {
+        const dur = Math.max(1, f.benchmark_duration_s || 10);
+        this.benchDurationS = dur;
+        this.el.querySelectorAll<HTMLButtonElement>('#ld-bench-dur .seg-opt').forEach((b) => {
+          b.classList.toggle('active', Math.abs(Number(b.dataset.dur) - dur) < 0.5);
+        });
+        const epPct = Math.min(100, (f.ep_t / dur) * 100);
+        setText(this.q('#ld-ep-time'), `${f.ep_t.toFixed(1)} / ${dur.toFixed(0)} s`);
+        this.q('#ld-ep-bar').style.width = `${epPct.toFixed(1)}%`;
+      } else {
+        setText(this.q('#ld-ep-time'), `持续 ${formatClock(f.ep_t)}`);
+      }
+
+      const m = this.store.liveMetrics;
+      const mn = Math.max(1, m.n);
+      setText(this.q('#ld-stat-err'), `${(m.posErr / mn).toFixed(2)}m`);
+      setText(this.q('#ld-stat-pwr'), `${(m.powerW / mn).toFixed(1)}W`);
+      setText(this.q('#ld-stat-st'), `${(m.stallPct / mn).toFixed(1)}%`);
+
+      this.el.querySelectorAll<HTMLButtonElement>('#ld-task-list .task-item').forEach((b) => {
+        const tid = Number(b.dataset.task);
+        b.classList.toggle('active', tid === f.task_id);
+        b.disabled = isTimed && tid === 4;
+      });
+      this.q('#ld-free-env').hidden = f.task_id !== 4 || isTimed;
+      if (f.task_id === 4 && sess?.free_env) {
+        const feSpd = this.q<HTMLInputElement>('#fe-spd');
+        const feAlt = this.q<HTMLInputElement>('#fe-alt');
+        const feYaw = this.q<HTMLInputElement>('#fe-yaw');
+        syncRangeValue(feSpd, sess.free_env.target_speed);
+        syncRangeValue(feAlt, sess.free_env.target_alt);
+        syncRangeValue(feYaw, sess.free_env.target_yaw_deg);
+        if (!isRangeDragging(feSpd)) setText(this.q('#fe-v-spd'), `${sess.free_env.target_speed.toFixed(1)} m/s`);
+        if (!isRangeDragging(feAlt)) setText(this.q('#fe-v-alt'), `${sess.free_env.target_alt.toFixed(1)} m`);
+        if (!isRangeDragging(feYaw)) setText(this.q('#fe-v-yaw'), `${Math.round(sess.free_env.target_yaw_deg)}°`);
+        this.q<HTMLInputElement>('#fe-glide').checked = Boolean(sess.free_env.glide);
+      }
+      return;
+    }
+
+    if (pm === 'rc') {
+      setText(
+        this.q('#ld-rc-gp'),
+        this.store.gamepadName ? `手柄: ${this.store.gamepadName.slice(0, 14)}` : '键盘 / 触控',
+      );
+      setText(this.q('#ld-rc-src'), RC_SRC_ZH[f.rc.source] ?? f.rc.source.toUpperCase());
+      setText(this.q('#ld-rc-rssi'), `${f.rc.rssi_pct}%`);
+      setText(this.q('#ld-rc-aeff'), f.rc.alpha_switch.toFixed(2));
+      setText(this.q('#ld-toggle-sticks'), this.store.showRcOverlay ? '隐藏虚拟双摇杆' : '显示虚拟双摇杆');
+      setText(this.q('#ld-rc-layout'), this.store.rcLayout === 'split' ? '布局: 左右分体' : '布局: 底部居中');
+      setText(this.q('#ld-rc-size'), this.store.rcStickSize === 'lg' ? '摇杆: 加大' : '摇杆: 标准');
+
+      this.el.querySelectorAll<HTMLButtonElement>('#ld-rc-submode .seg-opt').forEach((b) => {
+        b.classList.toggle('active', b.dataset.rcm === f.rc.submode);
+      });
+      this.el.querySelectorAll<HTMLButtonElement>('#ld-rc-arm .seg-opt').forEach((b) => {
+        b.classList.toggle('active', b.dataset.arm === f.rc.arm_state);
+      });
+      const rcDphiSl = this.q<HTMLInputElement>('#ld-rc-dphi');
+      syncRangeValue(rcDphiSl, Math.round(f.rc.dphi_knob_deg));
+      if (!isRangeDragging(rcDphiSl)) {
+        setText(this.q('#ld-rc-dphi-val'), `${Math.round(f.rc.dphi_knob_deg)}°`);
+      }
+      const fsBtn = this.q<HTMLButtonElement>('#ld-fs-toggle');
+      setText(fsBtn, f.rc.failsafe ? '恢复 RC 链路' : '模拟 RC 链路失控');
+      fsBtn.classList.toggle('active', f.rc.failsafe);
+      return;
+    }
+
+    if (pm === 'waypoint') {
+      this.el.querySelectorAll<HTMLButtonElement>('#ld-wp-click-mode .seg-opt').forEach((b) => {
+        b.classList.toggle('active', b.dataset.wcm === this.store.waypointClickMode);
+      });
+      const awp = sess?.active_waypoint ?? f.target_pos;
+      const dist = Math.hypot(awp[0] - f.pos[0], awp[1] - f.pos[1], awp[2] - f.pos[2]);
+      setText(this.q('#ld-wp-dist'), `距目标 ${dist.toFixed(2)} m`);
+      setText(this.q('#ld-wp-x'), awp[0].toFixed(1));
+      setText(this.q('#ld-wp-y'), awp[1].toFixed(1));
+      setText(this.q('#ld-wp-z'), awp[2].toFixed(1));
+
+      const wps = sess?.waypoints ?? [];
+      setText(this.q('#ld-wp-count'), `${wps.length} 航点`);
+      const patrolBtn = this.q<HTMLButtonElement>('#ld-wp-patrol');
+      setText(patrolBtn, sess?.waypoint_patrol ? '停止巡航' : '开始巡航');
+      patrolBtn.classList.toggle('active', Boolean(sess?.waypoint_patrol));
+
+      let wpSig = `${sess?.waypoint_patrol ? 1 : 0}:${sess?.waypoint_idx ?? 0}:${wps.length}`;
+      for (let i = 0; i < wps.length; i++) {
+        wpSig += `|${wps[i][0]},${wps[i][1]},${wps[i][2]}`;
+      }
+      if (wpSig !== this.lastWpSignature) {
+        this.lastWpSignature = wpSig;
+        const listEl = this.q('#ld-wp-list');
+        if (wps.length === 0) {
+          listEl.innerHTML = '<div class="empty-note inline">队列为空，输入坐标或点击场地添加航点</div>';
+        } else {
+          listEl.innerHTML = wps.map((w, i) => {
+            const isCur = Boolean(sess?.waypoint_patrol) && (sess.waypoint_idx % wps.length) === i;
+            return (
+              `<div class="wp-row${isCur ? ' active' : ''}" data-wp-go="${i}" title="点击立即飞往 WP${i + 1}">` +
+              `<span>WP${i + 1}</span>` +
+              `<code>${w[0].toFixed(1)}, ${w[1].toFixed(1)}, ${w[2].toFixed(1)} m</code>` +
+              `<button class="wp-del" data-wp-del="${i}" title="删除此航点">×</button>` +
+              `</div>`
+            );
+          }).join('');
+        }
+      }
+      return;
+    }
+
+    // --- Wind tunnel sync (pm === 'manual') ---
     const wtPts = this.store.windTunnelSamples;
     const wtSig = `${wtPts.length}:${wtPts[0]?.id ?? 0}`;
     if (wtSig !== this.lastWtLogSig) {
@@ -958,185 +1284,15 @@ export class LeftDock {
         box.innerHTML = '<div class="empty-note inline">点击「记入测点」采样当前风洞工况</div>';
       } else {
         box.innerHTML =
-          `<div class="dt-row head"><span># · 工况</span><span>L/W</span><span>功耗/失速</span></div>` +
+          `<div class="dt-row dt-3 head"><span># · 扑频/相移/空速</span><span>L/W</span><span>功耗/失速</span></div>` +
           wtPts.map((p) => (
-            `<div class="dt-row"><span>#${p.id} ${p.freq.toFixed(0)}Hz/${Math.round(p.dphi)}°/${p.airspeed.toFixed(1)}</span>` +
+            `<div class="dt-row dt-3"><span>#${p.id} ${p.freq.toFixed(0)}Hz/${Math.round(p.dphi)}°/${p.airspeed.toFixed(1)}m/s</span>` +
             `<strong class="mono-val ${p.lwRatio >= 0.95 ? 'ok-text' : 'warn-text'}">${p.lwRatio.toFixed(2)}</strong>` +
             `<span class="mono-val">${p.powerW.toFixed(1)}W · ${p.stallPct}%</span></div>`
           )).join('');
       }
     }
 
-    const f = this.store.activeFrame;
-    if (!f) return;
-    const sess = f.session;
-
-    // --- Global Policy & α_RL Sync ---
-    const polSel = this.q<HTMLSelectElement>('#ld-policy-sel');
-    if (f.policy_id && polSel.value !== f.policy_id) {
-      const hasOpt = Array.from(polSel.options).some((o) => o.value === f.policy_id);
-      if (hasOpt) polSel.value = f.policy_id;
-    }
-    const polMsg = this.q('#ld-policy-msg');
-    const overrideNote = f.alpha_override_reason ? (OVERRIDE_ZH[f.alpha_override_reason] ?? f.alpha_override_reason) : '';
-    const msgTxt = f.policy_status_msg || overrideNote;
-    polMsg.hidden = !msgTxt;
-    polMsg.textContent = msgTxt;
-
-    // Show loaded policy architecture & parameter spec pill
-    const polSpecEl = this.q('#ld-policy-spec');
-    const activePol = pols.find((p) => p.id === f.policy_id);
-    if (activePol && activePol.id !== 'classical' && activePol.compatible) {
-      polSpecEl.hidden = false;
-      polSpecEl.textContent = `${activePol.encoder.toUpperCase()}-H${activePol.history_len} · ${activePol.base_mode} · ${activePol.actor_params.toLocaleString()} params`;
-    } else {
-      polSpecEl.hidden = true;
-    }
-
-    const alphaSet = sess?.alpha_rl_setting ?? f.alpha_rl;
-    const effBadge = this.q('#ld-alpha-eff-badge');
-    effBadge.textContent = `生效 α=${f.alpha_rl.toFixed(2)}`;
-    effBadge.classList.toggle('accent-text', f.alpha_rl > 0.01);
-    const alphaSl = this.q<HTMLInputElement>('#ld-alpha-sl');
-    syncRangeValue(alphaSl, alphaSet);
-    if (!isRangeDragging(alphaSl)) {
-      this.q('#ld-alpha-val').textContent = alphaSet.toFixed(2);
-    }
-    this.el.querySelectorAll<HTMLButtonElement>('#ld-alpha-seg .seg-opt').forEach((b) => {
-      const target = Number(b.dataset.a);
-      const match = target === 0
-        ? alphaSet < 0.03
-        : (target === 1 ? alphaSet > 0.97 : (alphaSet >= 0.35 && alphaSet <= 0.65));
-      b.classList.toggle('active', match);
-    });
-
-    // --- Global Lifecycle Phase Sync (contextually highlights primary action & abort-hold) ---
-    const phase = f.flight_phase ?? 'FLYING';
-    this.q('#ld-phase-meta').textContent = phase;
-    const abortBtn = this.q<HTMLButtonElement>('#ld-abort-hold');
-    const canAbort = phase === 'TAKEOFF' || phase === 'LANDING' || phase === 'RTH';
-    abortBtn.hidden = !canAbort;
-    if (canAbort) {
-      const pZh = phase === 'TAKEOFF' ? '起飞' : (phase === 'RTH' ? '返航' : '降落');
-      abortBtn.textContent = `中止${pZh} · 立即悬停接管`;
-    }
-    this.el.querySelectorAll<HTMLButtonElement>('[data-fact]').forEach((b) => {
-      const act = b.dataset.fact;
-      const isPrimary =
-        ((phase === 'IDLE' || phase === 'CRASHED') && (act === 'takeoff' || act === 'reset_air'))
-        || (phase === 'FLYING' && (act === 'land' || act === 'rth'));
-      const isActivePhase =
-        (phase === 'TAKEOFF' && act === 'takeoff')
-        || (phase === 'LANDING' && act === 'land')
-        || (phase === 'RTH' && act === 'rth');
-      b.classList.toggle('accent', isPrimary || isActivePhase);
-      b.classList.toggle('active', isActivePhase);
-    });
-
-    // --- Autonomous Run Mode, Clock & Tasks ---
-    const isTimed = f.run_mode === 'timed';
-    this.el.querySelectorAll<HTMLButtonElement>('#ld-runmode-seg .seg-opt').forEach((b) => {
-      b.classList.toggle('active', b.dataset.rm === (f.run_mode ?? 'continuous'));
-    });
-    this.q('#ld-bench-bar').hidden = !isTimed;
-    this.q('#ld-ep-track').hidden = !isTimed;
-    if (isTimed) {
-      const dur = Math.max(1, f.benchmark_duration_s || 10);
-      const epPct = Math.min(100, (f.ep_t / dur) * 100);
-      this.q('#ld-ep-time').textContent = `${f.ep_t.toFixed(1)} / ${dur.toFixed(0)} s`;
-      this.q('#ld-ep-bar').style.width = `${epPct.toFixed(1)}%`;
-    } else {
-      this.q('#ld-ep-time').textContent = `持续 ${formatClock(f.ep_t)}`;
-    }
-
-    const m = this.store.liveMetrics;
-    const mn = Math.max(1, m.n);
-    this.q('#ld-stat-err').textContent = `${(m.posErr / mn).toFixed(2)}m`;
-    this.q('#ld-stat-pwr').textContent = `${(m.powerW / mn).toFixed(1)}W`;
-    this.q('#ld-stat-st').textContent = `${(m.stallPct / mn).toFixed(1)}%`;
-
-    this.el.querySelectorAll<HTMLButtonElement>('#ld-task-list .task-item').forEach((b) => {
-      const tid = Number(b.dataset.task);
-      b.classList.toggle('active', tid === f.task_id);
-      b.disabled = isTimed && tid === 4;
-    });
-    this.q('#ld-free-env').hidden = f.task_id !== 4;
-    if (sess?.free_env) {
-      const feSpd = this.q<HTMLInputElement>('#fe-spd');
-      const feAlt = this.q<HTMLInputElement>('#fe-alt');
-      const feYaw = this.q<HTMLInputElement>('#fe-yaw');
-      syncRangeValue(feSpd, sess.free_env.target_speed);
-      syncRangeValue(feAlt, sess.free_env.target_alt);
-      syncRangeValue(feYaw, sess.free_env.target_yaw_deg);
-      if (!isRangeDragging(feSpd)) this.q('#fe-v-spd').textContent = `${sess.free_env.target_speed.toFixed(1)} m/s`;
-      if (!isRangeDragging(feAlt)) this.q('#fe-v-alt').textContent = `${sess.free_env.target_alt.toFixed(1)} m`;
-      if (!isRangeDragging(feYaw)) this.q('#fe-v-yaw').textContent = `${Math.round(sess.free_env.target_yaw_deg)}°`;
-      this.q<HTMLInputElement>('#fe-glide').checked = Boolean(sess.free_env.glide);
-    }
-
-    // --- RC sync ---
-    this.q('#ld-rc-gp').textContent = this.store.gamepadName
-      ? `手柄: ${this.store.gamepadName.slice(0, 14)}`
-      : '键盘 / 触控';
-    this.q('#ld-rc-src').textContent = f.rc.source.toUpperCase();
-    this.q('#ld-rc-rssi').textContent = `${f.rc.rssi_pct}%`;
-    this.q('#ld-rc-aeff').textContent = f.rc.alpha_switch.toFixed(2);
-    this.q('#ld-toggle-sticks').textContent = this.store.showRcOverlay ? '隐藏虚拟双摇杆' : '显示虚拟双摇杆';
-    this.q('#ld-rc-layout').textContent = this.store.rcLayout === 'split' ? '布局: 左右分体' : '布局: 底部居中';
-    this.q('#ld-rc-size').textContent = this.store.rcStickSize === 'lg' ? '摇杆: 加大' : '摇杆: 标准';
-
-    this.el.querySelectorAll<HTMLButtonElement>('#ld-rc-submode .seg-opt').forEach((b) => {
-      b.classList.toggle('active', b.dataset.rcm === f.rc.submode);
-    });
-    this.el.querySelectorAll<HTMLButtonElement>('#ld-rc-arm .seg-opt').forEach((b) => {
-      b.classList.toggle('active', b.dataset.arm === f.rc.arm_state);
-    });
-    const rcDphiSl = this.q<HTMLInputElement>('#ld-rc-dphi');
-    syncRangeValue(rcDphiSl, Math.round(f.rc.dphi_knob_deg));
-    if (!isRangeDragging(rcDphiSl)) {
-      this.q('#ld-rc-dphi-val').textContent = `${Math.round(f.rc.dphi_knob_deg)}°`;
-    }
-    const fsBtn = this.q<HTMLButtonElement>('#ld-fs-toggle');
-    fsBtn.textContent = f.rc.failsafe ? '恢复 RC 链路' : '模拟 RC 链路失控';
-    fsBtn.classList.toggle('active', f.rc.failsafe);
-
-    // --- Waypoint sync ---
-    const awp = sess?.active_waypoint ?? f.target_pos;
-    const dist = Math.hypot(awp[0] - f.pos[0], awp[1] - f.pos[1], awp[2] - f.pos[2]);
-    this.q('#ld-wp-dist').textContent = `距目标 ${dist.toFixed(2)} m`;
-    this.q('#ld-wp-x').textContent = awp[0].toFixed(1);
-    this.q('#ld-wp-y').textContent = awp[1].toFixed(1);
-    this.q('#ld-wp-z').textContent = awp[2].toFixed(1);
-    syncRangeValue(this.q<HTMLInputElement>('#ld-wp-alt'), this.store.waypointAltM);
-    this.q('#ld-wp-alt-val').textContent = `Y = ${this.store.waypointAltM.toFixed(1)} m`;
-
-    const wps = sess?.waypoints ?? [];
-    this.q('#ld-wp-count').textContent = `${wps.length} 航点`;
-    const patrolBtn = this.q<HTMLButtonElement>('#ld-wp-patrol');
-    patrolBtn.textContent = sess?.waypoint_patrol ? '停止巡航' : '开始巡航';
-    patrolBtn.classList.toggle('active', Boolean(sess?.waypoint_patrol));
-
-    const wpSig = `${sess?.waypoint_patrol ? 1 : 0}:${sess?.waypoint_idx ?? 0}:${JSON.stringify(wps)}`;
-    if (wpSig !== this.lastWpSignature) {
-      this.lastWpSignature = wpSig;
-      const listEl = this.q('#ld-wp-list');
-      if (wps.length === 0) {
-        listEl.innerHTML = '<div class="empty-note inline">队列为空，输入坐标或点击场地添加航点</div>';
-      } else {
-        listEl.innerHTML = wps.map((w, i) => {
-          const isCur = Boolean(sess?.waypoint_patrol) && (sess.waypoint_idx % wps.length) === i;
-          return (
-            `<div class="wp-row${isCur ? ' active' : ''}" data-wp-go="${i}" title="点击立即飞往 WP${i + 1}">` +
-            `<span>WP${i + 1}</span>` +
-            `<code>${w[0].toFixed(1)}, ${w[1].toFixed(1)}, ${w[2].toFixed(1)} m</code>` +
-            `<button class="wp-del" data-wp-del="${i}" title="删除此航点">×</button>` +
-            `</div>`
-          );
-        }).join('');
-      }
-    }
-
-    // --- Wind tunnel sync (drag-aware so labels never flicker!) ---
     if (sess?.manual) {
       const mCmd = sess.manual;
       const slFreq = this.q<HTMLInputElement>('#wt-freq');
@@ -1163,103 +1319,29 @@ export class LeftDock {
       syncRangeValue(slAbdp, mCmd.abd_pitch_deg);
       syncRangeValue(slAbdy, mCmd.abd_yaw_deg);
 
-      if (!isRangeDragging(slFreq)) this.q('#wt-v-freq').textContent = `${mCmd.freq.toFixed(2)} Hz`;
-      if (!isRangeDragging(slDphi)) this.q('#wt-v-dphi').textContent = `${Math.round(mCmd.dphi_deg)}°`;
-      if (!isRangeDragging(slAir)) this.q('#wt-v-air').textContent = `${mCmd.airspeed.toFixed(1)} m/s`;
+      if (!isRangeDragging(slFreq)) setText(this.q('#wt-v-freq'), `${mCmd.freq.toFixed(2)} Hz`);
+      if (!isRangeDragging(slDphi)) setText(this.q('#wt-v-dphi'), `${mCmd.dphi_deg.toFixed(1)}°`);
+      if (!isRangeDragging(slAir)) setText(this.q('#wt-v-air'), `${mCmd.airspeed.toFixed(1)} m/s`);
       if (!isRangeDragging(slPitch) && !isRangeDragging(slRoll)) {
-        this.q('#wt-v-att').textContent = `${fmtSigned(mCmd.body_pitch_deg, 0)}° / ${fmtSigned(mCmd.body_roll_deg, 0)}°`;
+        setText(this.q('#wt-v-att'), `${fmtSigned(mCmd.body_pitch_deg, 0)}° / ${fmtSigned(mCmd.body_roll_deg, 0)}°`);
       }
       if (!isRangeDragging(slFl) && !isRangeDragging(slFr)) {
-        this.q('#wt-v-fore').textContent = `${fmtSigned(mCmd.theta_FL_deg, 0)}° / ${fmtSigned(mCmd.theta_FR_deg, 0)}°`;
+        setText(this.q('#wt-v-fore'), `${fmtSigned(mCmd.theta_FL_deg, 0)}° / ${fmtSigned(mCmd.theta_FR_deg, 0)}°`);
       }
       if (!isRangeDragging(slHl) && !isRangeDragging(slHr)) {
-        this.q('#wt-v-hind').textContent = `${fmtSigned(mCmd.theta_HL_deg, 0)}° / ${fmtSigned(mCmd.theta_HR_deg, 0)}°`;
+        setText(this.q('#wt-v-hind'), `${fmtSigned(mCmd.theta_HL_deg, 0)}° / ${fmtSigned(mCmd.theta_HR_deg, 0)}°`);
       }
       if (!isRangeDragging(slAbdp) && !isRangeDragging(slAbdy)) {
-        this.q('#wt-v-abd').textContent = `${fmtSigned(mCmd.abd_pitch_deg, 0)}° / ${fmtSigned(mCmd.abd_yaw_deg, 0)}°`;
+        setText(this.q('#wt-v-abd'), `${fmtSigned(mCmd.abd_pitch_deg, 0)}° / ${fmtSigned(mCmd.abd_yaw_deg, 0)}°`);
       }
     }
     this.q<HTMLInputElement>('#ld-wt-tether').checked = !f.free_flight;
-    this.q('#ld-wt-rig-tag').textContent = f.free_flight ? '自由释放' : '系留天平';
+    setText(this.q('#ld-wt-rig-tag'), f.free_flight ? '自由释放' : '系留天平');
     const bf = f.physics.balance_force_N;
     const bm = f.physics.balance_torque_Nm;
     const lw = f.telemetry.lift_total_N / Math.max(0.1, f.telemetry.weight_N);
-    this.q('#wt-lw-ratio').textContent = `L/W ${lw.toFixed(2)}`;
-    this.q('#wt-bal-f').textContent = `${bf[0].toFixed(2)} / ${bf[1].toFixed(2)} / ${bf[2].toFixed(2)} N`;
-    this.q('#wt-bal-m').textContent = `${bm[0].toFixed(3)} / ${bm[1].toFixed(3)} / ${bm[2].toFixed(3)}`;
-
-    // --- Environment, Plant Scale & Faults sync (drag-aware!) ---
-    if (sess) {
-      this.q('#env-wind-mode').textContent = sess.wind_user_override ? '手动覆盖' : '任务默认';
-      this.q('#env-wind-mode').classList.toggle('accent-text', sess.wind_user_override);
-      const slTurb = this.q<HTMLInputElement>('#env-turb');
-      const slWx = this.q<HTMLInputElement>('#env-wx');
-      const slWz = this.q<HTMLInputElement>('#env-wz');
-      syncRangeValue(slTurb, sess.turb_sigma);
-      syncRangeValue(slWx, sess.wind_base[0]);
-      syncRangeValue(slWz, sess.wind_base[2]);
-      if (!isRangeDragging(slTurb)) this.q('#env-v-turb').textContent = `${sess.turb_sigma.toFixed(2)} m/s`;
-      if (!isRangeDragging(slWx) && !isRangeDragging(slWz)) {
-        this.q('#env-v-wbase').textContent = `${fmtSigned(sess.wind_base[0], 1)} / ${fmtSigned(sess.wind_base[2], 1)} m/s`;
-      }
-
-      const km = sess.mass_scale ?? 1.0;
-      const ka = sess.aero_scale ?? 1.0;
-      const slMass = this.q<HTMLInputElement>('#env-mass');
-      const slAero = this.q<HTMLInputElement>('#env-aero');
-      syncRangeValue(slMass, km);
-      syncRangeValue(slAero, ka);
-      if (!isRangeDragging(slMass)) this.q('#env-v-mass').textContent = `${km.toFixed(2)}×`;
-      if (!isRangeDragging(slAero)) this.q('#env-v-aero').textContent = `${ka.toFixed(2)}×`;
-      this.q('#env-tw-true').textContent = (ka / Math.max(0.5, km)).toFixed(2);
-
-      this.selectedFaultWing = sess.fault_wing;
-      if (sess.fault_wing >= 0) {
-        const slFh = this.q<HTMLInputElement>('#env-fhealth');
-        const slFs = this.q<HTMLInputElement>('#env-fstuck');
-        syncRangeValue(slFh, Math.round(sess.fault_health * 100));
-        syncRangeValue(slFs, Math.round(sess.fault_stuck_deg));
-        if (!isRangeDragging(slFh) && !isRangeDragging(slFs)) {
-          this.q('#env-v-fparams').textContent = `${Math.round(sess.fault_health * 100)}% · ${fmtSigned(sess.fault_stuck_deg, 0)}°`;
-        }
-      }
-    }
-
-    const minH = Math.min(...f.servo_health);
-    this.q('#env-fault-tag').textContent = minH < 0.95 ? `降效 (${Math.round(minH * 100)}%)` : '全部正常';
-    this.q('#env-fault-tag').classList.toggle('danger-text', minH < 0.95);
-    this.el.querySelectorAll<HTMLButtonElement>('#env-fault-wings .wing-btn').forEach((b) => {
-      const wi = Number(b.dataset.fw);
-      const hPct = Math.round((f.servo_health[wi] ?? 1) * 100);
-      this.q(`#env-wh-${wi}`).textContent = `${hPct}%`;
-      b.classList.toggle('degraded', hPct < 95);
-      b.classList.toggle('active', wi === this.selectedFaultWing);
-    });
-
-    this.q<HTMLInputElement>('#phy-recoil').checked = f.physics.inertial_recoil_on;
-    this.q<HTMLInputElement>('#phy-ge').checked = f.physics.ground_effect_on;
-    this.q<HTMLInputElement>('#phy-shear').checked = f.physics.boundary_shear_on;
-    this.q<HTMLInputElement>('#phy-thermal').checked = f.physics.thermal_on;
-    this.q<HTMLInputElement>('#phy-noise').checked = f.sensors.noise_on;
-
-    // Active disturbance counter badge on tab + summary bar
-    const activeTags: string[] = [];
-    if (sess?.wind_user_override) activeTags.push('自定义风场');
-    if (minH < 0.95) activeTags.push('舵机故障');
-    if (sess && (Math.abs((sess.mass_scale ?? 1) - 1) > 0.01 || Math.abs((sess.aero_scale ?? 1) - 1) > 0.01)) {
-      activeTags.push('质量/气动漂移');
-    }
-    if (f.physics.boundary_shear_on) activeTags.push('风切变');
-    if (f.physics.thermal_on) activeTags.push('热气流');
-    if (f.sensors.noise_on) activeTags.push('IMU噪声');
-    const badge = this.q('#ld-env-badge');
-    badge.hidden = activeTags.length === 0;
-    badge.textContent = String(activeTags.length);
-    badge.classList.toggle('danger', minH < 0.95);
-    const sumEl = this.q('#env-active-summary');
-    sumEl.textContent = activeTags.length > 0
-      ? `激活 ${activeTags.length} 项：${activeTags.slice(0, 3).join(' · ')}${activeTags.length > 3 ? '…' : ''}`
-      : '当前处于标称大气与健康机体状态';
-    sumEl.classList.toggle('warn-text', activeTags.length > 0);
+    setText(this.q('#wt-lw-ratio'), `L/W ${lw.toFixed(2)}`);
+    setText(this.q('#wt-bal-f'), `${bf[0].toFixed(2)} / ${bf[1].toFixed(2)} / ${bf[2].toFixed(2)} N`);
+    setText(this.q('#wt-bal-m'), `${bm[0].toFixed(3)} / ${bm[1].toFixed(3)} / ${bm[2].toFixed(3)} N·m`);
   }
 }

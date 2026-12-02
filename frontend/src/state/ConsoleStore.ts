@@ -63,9 +63,11 @@ function formatWallTime(): string {
 export class ConsoleStore {
   public linkStatus: LinkStatus = 'connecting';
   public telemetryHz = 0;
+  public renderFps = 0;
 
   public liveFrame: SimFrame | null = null;
   public expSummary: ExperimentsSummary | null = null;
+  public expLoadFailed = false;
   public policies: PolicyDescriptor[] = [];
 
   // Debounced annunciators & structured event log
@@ -74,13 +76,17 @@ export class ConsoleStore {
   public logs: LogEntry[] = [];
   private nextLogId = 1;
 
-  // Recorder & Replay state
+  // Recorder & Replay state (O(1) incremental stats)
   public isRecording = false;
   public isReplaying = false;
   public replayPlaying = false;
   public replaySpeed = 1.0;
   public replayIndex = 0;
   public recordedFrames: SimFrame[] = [];
+  public recErrSum = 0;
+  public recPowerSum = 0;
+  public recMaxLoad = 0;
+  private lastRecEmitMs = 0;
 
   // Wind tunnel test-point logger
   public windTunnelSamples: WindTunnelSample[] = [];
@@ -163,6 +169,18 @@ export class ConsoleStore {
     return this.liveFrame;
   }
 
+  /** Suppress live telemetry annunciators while viewing historical replay frames. */
+  public get visibleAlerts(): ActiveAlert[] {
+    return this.isReplaying ? [] : this.activeAlerts;
+  }
+
+  public get recordedDurationS(): number {
+    const n = this.recordedFrames.length;
+    if (n < 2) return 0;
+    const dt = this.recordedFrames[n - 1].t - this.recordedFrames[0].t;
+    return dt > 0 ? dt : (n - 1) * 0.02;
+  }
+
   public get primaryMode(): PrimaryMode {
     const mode = this.activeFrame?.control_mode ?? 'residual_rl';
     return toPrimaryMode(mode);
@@ -172,6 +190,13 @@ export class ConsoleStore {
     if (!this.isReplaying || this.recordedFrames.length === 0) return null;
     const idx = Math.max(0, Math.min(this.recordedFrames.length - 1, this.replayIndex));
     return this.recordedFrames.slice(Math.max(0, idx - 139), idx + 1);
+  }
+
+  public setRenderFps(fps: number): void {
+    if (this.renderFps !== fps) {
+      this.renderFps = fps;
+      this.emit('link');
+    }
   }
 
   public setLinkStatus(status: LinkStatus, hz = this.telemetryHz): void {
@@ -198,7 +223,7 @@ export class ConsoleStore {
       this.resetLiveMetrics();
     }
 
-    // Update debounced avionics annunciators (never flickers at 40 Hz)
+    // Update debounced avionics annunciators (never flickers, sim-time based)
     this.activeAlerts = this.alertEngine.update(frame, performance.now(), (lvl, cat, msg, st) => {
       this.addLog(lvl, cat, msg, st);
     });
@@ -211,11 +236,24 @@ export class ConsoleStore {
         prev.flight_phase === frame.flight_phase &&
         !frame.running;
       if (!isDuplicateFrozen) {
-        this.recordedFrames.push(frame);
-        if (this.recordedFrames.length > MAX_RECORD_FRAMES) {
-          this.recordedFrames.shift();
+        if (this.recordedFrames.length >= MAX_RECORD_FRAMES) {
+          const dropped = this.recordedFrames.shift();
+          if (dropped) {
+            this.recErrSum = Math.max(0, this.recErrSum - dropped.telemetry.pos_err_m);
+            this.recPowerSum = Math.max(0, this.recPowerSum - dropped.telemetry.power_W);
+          }
         }
-        this.emit('recorder');
+        this.recordedFrames.push(frame);
+        this.recErrSum += frame.telemetry.pos_err_m;
+        this.recPowerSum += frame.telemetry.power_W;
+        if (frame.structural.root_load_pct > this.recMaxLoad) {
+          this.recMaxLoad = frame.structural.root_load_pct;
+        }
+        const nowMs = performance.now();
+        if (nowMs - this.lastRecEmitMs >= 220) {
+          this.lastRecEmitMs = nowMs;
+          this.emit('recorder');
+        }
       }
       if (frame.flight_phase === 'CRASHED' && this.isRecording) {
         this.isRecording = false;
@@ -231,11 +269,20 @@ export class ConsoleStore {
       this.liveMetrics.stallPct += frame.telemetry.stall_ratio * 100;
     }
 
-    this.emit('frame');
+    // Do not spam 40-50 Hz live redraws while inspecting historical replay frames
+    if (!this.isReplaying) {
+      this.emit('frame');
+    }
   }
 
   public setExperimentsSummary(summary: ExperimentsSummary): void {
     this.expSummary = summary;
+    this.expLoadFailed = false;
+    this.emit('experiments');
+  }
+
+  public setExperimentsError(failed: boolean): void {
+    this.expLoadFailed = failed;
     this.emit('experiments');
   }
 
@@ -323,6 +370,9 @@ export class ConsoleStore {
 
   public clearRecording(): void {
     this.recordedFrames = [];
+    this.recErrSum = 0;
+    this.recPowerSum = 0;
+    this.recMaxLoad = 0;
     this.isReplaying = false;
     this.replayPlaying = false;
     this.replayIndex = 0;

@@ -22,9 +22,14 @@ export class SimClient {
   // Frame rate telemetry meter
   private frameCounter = 0;
   private lastHzStamp = performance.now();
+  private lastOfflineToastAt = 0;
 
   constructor(store: ConsoleStore) {
     this.store = store;
+  }
+
+  public get isOnline(): boolean {
+    return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
   }
 
   public connect(): void {
@@ -33,20 +38,38 @@ export class SimClient {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    if (this.ws) {
+      this.ws.onopen = null;
+      this.ws.onclose = null;
+      this.ws.onerror = null;
+      this.ws.onmessage = null;
+      try {
+        this.ws.close();
+      } catch {
+        // Ignore
+      }
+      this.ws = null;
+    }
 
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
     const ws = new WebSocket(`${proto}://${location.host}/ws/sim`);
     this.ws = ws;
 
     ws.onopen = () => {
+      if (this.ws !== ws) return;
       this.retryDelayMs = 1000;
       this.frameCounter = 0;
       this.lastHzStamp = performance.now();
       this.store.setLinkStatus('online', this.store.telemetryHz);
+      // Sync strip payload preference immediately (saves ~43% WS bandwidth when vectors/Cp map are off)
+      this.setIncludeStrips(this.store.layers.vectors || this.store.layers.cpMap);
+      if (this.store.policies.length === 0) void this.fetchPolicies();
+      if (!this.store.expSummary) void this.fetchExperimentsSummary();
     };
 
     ws.onclose = () => {
-      if (this.disposed) return;
+      if (this.disposed || this.ws !== ws) return;
+      this.ws = null;
       this.store.setLinkStatus('reconnecting', 0);
       const wait = this.retryDelayMs;
       this.retryDelayMs = Math.min(5000, Math.round(this.retryDelayMs * 1.5));
@@ -58,6 +81,7 @@ export class SimClient {
     };
 
     ws.onmessage = (ev) => {
+      if (this.ws !== ws) return;
       let frame: SimFrame;
       try {
         frame = JSON.parse(ev.data) as SimFrame;
@@ -82,18 +106,37 @@ export class SimClient {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    this.ws?.close();
-    this.ws = null;
-  }
-
-  public send(payload: Record<string, unknown>): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(payload));
+    if (this.ws) {
+      this.ws.onopen = null;
+      this.ws.onclose = null;
+      this.ws.onerror = null;
+      this.ws.onmessage = null;
+      this.ws.close();
+      this.ws = null;
     }
   }
 
-  public setParams(params: Record<string, unknown>): void {
-    this.send({ type: 'set_params', ...params });
+  public send(payload: Record<string, unknown>, silentOffline = false): boolean {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(payload));
+      return true;
+    }
+    if (!silentOffline && payload.type !== 'rc_input' && payload.type !== 'rc_heartbeat') {
+      const now = performance.now();
+      if (now - this.lastOfflineToastAt > 1800) {
+        this.lastOfflineToastAt = now;
+        this.store.showToast('测控链路未连接，指令未下发', 'warn');
+      }
+    }
+    return false;
+  }
+
+  public setIncludeStrips(enabled: boolean): boolean {
+    return this.send({ type: 'set_params', include_strips: enabled }, true);
+  }
+
+  public setParams(params: Record<string, unknown>): boolean {
+    return this.send({ type: 'set_params', ...params });
   }
 
   public setMode(mode: ControlMode, freeFlight = mode !== 'manual'): void {
@@ -254,11 +297,14 @@ export class SimClient {
   public async fetchExperimentsSummary(): Promise<void> {
     try {
       const res = await fetch('/api/experiments/summary');
-      if (!res.ok) return;
+      if (!res.ok) {
+        this.store.setExperimentsError(true);
+        return;
+      }
       const data = (await res.json()) as ExperimentsSummary;
       this.store.setExperimentsSummary(data);
     } catch {
-      // Non-fatal: panel displays clean offline fallback state
+      this.store.setExperimentsError(true);
     }
   }
 }

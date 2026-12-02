@@ -2,6 +2,7 @@ import type { SoundEngine } from '../audio/SoundEngine';
 import type { SimClient } from '../net/SimClient';
 import type { ConsoleStore } from '../state/ConsoleStore';
 import type { PrimaryMode } from '../types';
+import { setClass, setText } from './dom';
 
 export interface TopBarCallbacks {
   onModeSwitch: (mode: PrimaryMode) => void;
@@ -13,6 +14,15 @@ export interface TopBarCallbacks {
   onJumpBattery: () => void;
   onJumpPolicy: () => void;
 }
+
+const PHASE_LABEL: Record<string, [string, string]> = {
+  IDLE: ['地面待命', 'idle'],
+  TAKEOFF: ['起飞中', 'info'],
+  FLYING: ['飞行中', 'flying'],
+  LANDING: ['降落中', 'warn'],
+  RTH: ['自动返航', 'info'],
+  CRASHED: ['坠机暂停', 'danger'],
+};
 
 /** Top 50px Flight Test Station header: identity, live status pills (link/phase/battery/alpha), 4-mode switcher, transport. */
 export class TopBar {
@@ -29,6 +39,7 @@ export class TopBar {
   private policyPill!: HTMLButtonElement;
   private recPill!: HTMLElement;
   private btnRun!: HTMLButtonElement;
+  private btnStep!: HTMLButtonElement;
   private selScale!: HTMLSelectElement;
   private btnSfx!: HTMLButtonElement;
   private btnZen!: HTMLButtonElement;
@@ -61,10 +72,10 @@ export class TopBar {
           <span class="brand-name">ODONATA-M200</span>
           <span class="brand-sub">四翼仿生飞行器测控站</span>
         </div>
-        <span class="status-pill connecting" id="tb-link">连接中</span>
-        <span class="status-pill phase-pill flying" id="tb-phase">飞行中</span>
-        <button class="status-pill clickable batt-pill ok" id="tb-batt" title="2S LiPo 剩余电量 · 点击跳转换电/无限电设置">⚡ 100%</button>
-        <button class="status-pill clickable alpha-pill" id="tb-alpha-pill" title="当前生效控制律权重 α_eff · 点击跳转策略控制">α 0.00</button>
+        <span class="status-pill connecting" id="tb-link" title="遥测链路速率与 3D 渲染帧率">连接中</span>
+        <span class="status-pill phase-pill idle" id="tb-phase">待机</span>
+        <button class="status-pill clickable batt-pill idle" id="tb-batt" title="2S LiPo 剩余电量 · 点击跳转换电/无限电设置">⚡ --</button>
+        <button class="status-pill clickable alpha-pill base" id="tb-alpha-pill" title="当前生效控制律权重 α_eff · 点击跳转策略控制">待同步</button>
         <span class="status-pill rec-pill" id="tb-rec-pill" hidden>● REC 0</span>
       </div>
 
@@ -76,7 +87,7 @@ export class TopBar {
       </nav>
 
       <div class="tb-actions">
-        <button class="tb-btn primary active" id="tb-run" title="运行 / 暂停 (Space)">⏸ 运行中</button>
+        <button class="tb-btn primary" id="tb-run" title="运行 / 暂停 (Space)">⏳ 连接中</button>
         <button class="tb-btn" id="tb-step" title="暂停态单步推进 (.)">⏭ 单步</button>
         <select class="tb-select" id="tb-scale" title="仿真时间倍率">
           <option value="0.1">0.1×</option>
@@ -99,6 +110,7 @@ export class TopBar {
     this.policyPill = this.el.querySelector('#tb-alpha-pill')!;
     this.recPill = this.el.querySelector('#tb-rec-pill')!;
     this.btnRun = this.el.querySelector('#tb-run')!;
+    this.btnStep = this.el.querySelector('#tb-step')!;
     this.selScale = this.el.querySelector('#tb-scale')!;
     this.btnSfx = this.el.querySelector('#tb-sfx')!;
     this.btnZen = this.el.querySelector('#tb-zen')!;
@@ -107,6 +119,10 @@ export class TopBar {
   private bind(): void {
     this.modeBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (this.store.isReplaying) {
+          this.store.showToast('历史回放中，请先退出回放再切换模式', 'warn');
+          return;
+        }
         const pm = btn.dataset.pmode as PrimaryMode;
         this.cb.onModeSwitch(pm);
       });
@@ -114,8 +130,22 @@ export class TopBar {
 
     this.battPill.addEventListener('click', () => this.cb.onJumpBattery());
     this.policyPill.addEventListener('click', () => this.cb.onJumpPolicy());
-    this.btnRun.addEventListener('click', () => this.cb.onToggleRun());
-    this.el.querySelector('#tb-step')!.addEventListener('click', () => this.cb.onStepOnce());
+    this.btnRun.addEventListener('click', () => {
+      if (this.store.isReplaying) {
+        this.store.toggleReplayPlay();
+        this.sound.click();
+        return;
+      }
+      this.cb.onToggleRun();
+    });
+    this.btnStep.addEventListener('click', () => {
+      if (this.store.isReplaying) {
+        this.store.scrubReplay(this.store.replayIndex + 1);
+        this.sound.click();
+        return;
+      }
+      this.cb.onStepOnce();
+    });
     this.selScale.addEventListener('change', () => {
       this.client.setTimeScale(Number(this.selScale.value));
       this.sound.click();
@@ -128,75 +158,101 @@ export class TopBar {
   public sync(): void {
     const f = this.store.activeFrame;
     const pm = this.store.primaryMode;
+    const online = this.store.linkStatus === 'online';
+    const replaying = this.store.isReplaying;
 
     this.modeBtns.forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.pmode === pm);
+      btn.disabled = replaying;
     });
 
-    // Link status
+    // Link status + live FPS/telemetry telemetry pill
     const st = this.store.linkStatus;
-    this.linkBadge.className = `status-pill ${st}`;
+    setClass(this.linkBadge, `status-pill ${st}`);
     if (st === 'online') {
-      this.linkBadge.textContent = this.store.telemetryHz > 0 ? `在线 ${this.store.telemetryHz}Hz` : '在线';
+      const hzPart = this.store.telemetryHz > 0 ? `${this.store.telemetryHz}Hz` : '在线';
+      const fpsPart = this.store.renderFps > 0 ? ` · ${this.store.renderFps}fps` : '';
+      setText(this.linkBadge, `${hzPart}${fpsPart}`);
     } else if (st === 'reconnecting') {
-      this.linkBadge.textContent = '重连中';
+      setText(this.linkBadge, '重连中');
     } else {
-      this.linkBadge.textContent = '连接中';
+      setText(this.linkBadge, '连接中');
     }
 
-    // Recording pill
+    // Recording / Replay pill
     if (this.store.isRecording) {
       this.recPill.hidden = false;
-      this.recPill.className = 'status-pill rec-pill recording';
-      this.recPill.textContent = `● REC ${this.store.recordedFrames.length}`;
-    } else if (this.store.isReplaying) {
+      setClass(this.recPill, 'status-pill rec-pill recording');
+      setText(this.recPill, `● REC ${this.store.recordedFrames.length}`);
+    } else if (replaying) {
       this.recPill.hidden = false;
-      this.recPill.className = 'status-pill rec-pill replaying';
-      this.recPill.textContent = `回放 #${this.store.replayIndex}`;
+      setClass(this.recPill, 'status-pill rec-pill replaying');
+      setText(this.recPill, `回放 #${this.store.replayIndex}`);
     } else {
       this.recPill.hidden = true;
     }
 
     if (f) {
-      const phaseMap: Record<string, [string, string]> = {
-        IDLE: ['地面待命', 'idle'],
-        TAKEOFF: ['起飞中', 'info'],
-        FLYING: [f.control_mode === 'manual' ? (f.free_flight ? '风洞自由' : '风洞系留') : '飞行中', 'flying'],
-        LANDING: [f.session?.low_batt_landing ? '低电迫降' : '降落中', 'warn'],
-        RTH: ['自动返航', 'info'],
-        CRASHED: ['坠机暂停', 'danger'],
-      };
-      const [pTxt, pCls] = phaseMap[f.flight_phase ?? 'FLYING'] ?? ['飞行中', 'flying'];
-      this.phasePill.className = `status-pill phase-pill ${pCls}`;
-      this.phasePill.textContent = f.run_mode === 'timed' && f.control_mode !== 'manual' ? `评测 · ${pTxt}` : pTxt;
+      const phase = f.flight_phase ?? 'FLYING';
+      let [pTxt, pCls] = PHASE_LABEL[phase] ?? ['飞行中', 'flying'];
+      if (phase === 'FLYING' && f.control_mode === 'manual') {
+        pTxt = f.free_flight ? '风洞自由' : '风洞系留';
+      } else if (phase === 'LANDING' && f.session?.low_batt_landing) {
+        pTxt = '低电迫降';
+      }
+      setClass(this.phasePill, `status-pill phase-pill ${pCls}`);
+      setText(this.phasePill, f.run_mode === 'timed' && f.control_mode !== 'manual' ? `评测 · ${pTxt}` : pTxt);
 
-      // Always-visible 2S LiPo battery pill
+      // Always-visible 2S LiPo battery pill (unified thresholds: <15% or lowV danger, <30% warn)
       const inf = Boolean(f.session?.infinite_battery);
       const soc = f.powertrain?.soc_pct ?? 100;
       const lowV = Boolean(f.powertrain?.low_voltage);
-      const bCls = inf ? 'info' : (lowV || soc < 15 ? 'danger' : (soc < 35 ? 'warn' : 'ok'));
-      this.battPill.className = `status-pill clickable batt-pill ${bCls}`;
-      this.battPill.textContent = inf ? '⚡ ∞' : `⚡ ${Math.round(soc)}%`;
+      const bCls = inf ? 'info' : (lowV || soc < 15 ? 'danger' : (soc < 30 ? 'warn' : 'ok'));
+      setClass(this.battPill, `status-pill clickable batt-pill ${bCls}`);
+      setText(this.battPill, inf ? '⚡ ∞' : `⚡ ${Math.round(soc)}%`);
 
       // Always-visible effective control law / alpha pill
       const isRl = f.alpha_rl > 0.01 && f.control_mode !== 'manual';
-      this.policyPill.className = `status-pill clickable alpha-pill ${isRl ? 'rl' : 'base'}`;
-      this.policyPill.textContent = f.control_mode === 'manual'
-        ? '开环直驱'
-        : (isRl ? `RL α=${f.alpha_rl.toFixed(2)}` : '经典底座');
+      setClass(this.policyPill, `status-pill clickable alpha-pill ${isRl ? 'rl' : 'base'}`);
+      setText(
+        this.policyPill,
+        f.control_mode === 'manual'
+          ? '开环直驱'
+          : (isRl ? `RL α=${f.alpha_rl.toFixed(2)}` : '经典底座'),
+      );
 
-      this.btnRun.classList.toggle('active', f.running);
-      this.btnRun.textContent = f.running ? '⏸ 运行中' : '▶ 已暂停';
-      const stepBtn = this.el.querySelector<HTMLButtonElement>('#tb-step');
-      if (stepBtn) {
-        stepBtn.classList.toggle('subtle', f.running);
+      if (replaying) {
+        this.btnRun.classList.toggle('active', this.store.replayPlaying);
+        setText(this.btnRun, this.store.replayPlaying ? '⏸ 回放中' : '▶ 回放暂停');
+        this.btnStep.classList.remove('subtle');
+        this.selScale.disabled = true;
+      } else {
+        this.btnRun.classList.toggle('active', f.running && online);
+        setText(this.btnRun, !online ? '⚠ 离线' : (f.running ? '⏸ 运行中' : '▶ 已暂停'));
+        this.btnStep.classList.toggle('subtle', f.running);
+        this.selScale.disabled = !online;
       }
+
       const scaleStr = String(f.time_scale);
       if (this.selScale.value !== scaleStr) {
-        const opts = Array.from(this.selScale.options);
-        const match = opts.find((o) => Math.abs(Number(o.value) - f.time_scale) < 0.02);
-        if (match) this.selScale.value = match.value;
+        for (let i = 0; i < this.selScale.options.length; i++) {
+          const o = this.selScale.options[i];
+          if (Math.abs(Number(o.value) - f.time_scale) < 0.02) {
+            this.selScale.value = o.value;
+            break;
+          }
+        }
       }
+    } else {
+      setClass(this.phasePill, 'status-pill phase-pill idle');
+      setText(this.phasePill, online ? '初始化' : '未连接');
+      setClass(this.battPill, 'status-pill clickable batt-pill idle');
+      setText(this.battPill, '⚡ --');
+      setClass(this.policyPill, 'status-pill clickable alpha-pill base');
+      setText(this.policyPill, '待同步');
+      this.btnRun.classList.remove('active');
+      setText(this.btnRun, online ? '⏳ 等待帧' : '⏳ 连接中');
+      this.selScale.disabled = true;
     }
 
     this.btnSfx.classList.toggle('active', this.store.sfxEnabled);

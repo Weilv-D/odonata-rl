@@ -5,42 +5,86 @@ export class SoundEngine {
   private wingOsc: OscillatorNode | null = null;
   private wingLfo: OscillatorNode | null = null;
   private wingGain: GainNode | null = null;
+  private clickLightBuf: AudioBuffer | null = null;
+  private clickHeavyBuf: AudioBuffer | null = null;
+  private suspendTimer: number | null = null;
   private lastAlertTime = 0;
+  private lastWingFreq = -1;
+  private lastWingActive = false;
+
+  private readonly onVisibilityChange = () => {
+    if (!this.ctx || !this.wingGain) return;
+    if (document.hidden) {
+      this.wingGain.gain.setTargetAtTime(0.0, this.ctx.currentTime, 0.025);
+      this.lastWingActive = false;
+    }
+  };
 
   constructor() {
     if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', () => {
-        if (document.hidden && this.wingGain && this.ctx) {
-          this.wingGain.gain.setTargetAtTime(0.0, this.ctx.currentTime, 0.03);
-        }
-      });
+      document.addEventListener('visibilitychange', this.onVisibilityChange);
     }
   }
 
-  private ensureContext(): AudioContext | null {
+  private ensureContext(allowResume = false): AudioContext | null {
     if (!this.ctx) {
-      const AC = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const AC =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (AC) this.ctx = new AC();
     }
-    if (this.ctx && this.ctx.state === 'suspended') {
+    if (this.ctx && allowResume && this.ctx.state === 'suspended') {
       this.ctx.resume().catch(() => {});
     }
     return this.ctx;
   }
 
-  public setEnabled(on: boolean) {
+  private ensureClickBuffers(ctx: AudioContext): void {
+    if (this.clickLightBuf && this.clickHeavyBuf) return;
+    const makeBuf = (durS: number) => {
+      const len = Math.max(1, Math.floor(ctx.sampleRate * durS));
+      const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+      const ch = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) {
+        ch[i] = (Math.random() * 2 - 1) * Math.exp(-i / (len * 0.22));
+      }
+      return buf;
+    };
+    this.clickLightBuf = makeBuf(0.014);
+    this.clickHeavyBuf = makeBuf(0.024);
+  }
+
+  public setEnabled(on: boolean): void {
     this.enabled = on;
+    if (this.suspendTimer !== null) {
+      window.clearTimeout(this.suspendTimer);
+      this.suspendTimer = null;
+    }
     if (on) {
-      this.ensureContext();
-      this.startWingHum();
-      this.click(true);
-    } else if (this.wingGain && this.ctx) {
-      this.wingGain.gain.setTargetAtTime(0.0, this.ctx.currentTime, 0.03);
+      const ctx = this.ensureContext(true);
+      if (ctx) {
+        this.startWingHum();
+        this.lastWingFreq = -1;
+        this.lastWingActive = false;
+        this.click(true);
+      }
+    } else if (this.ctx) {
+      if (this.wingGain) {
+        this.wingGain.gain.setTargetAtTime(0.0, this.ctx.currentTime, 0.025);
+      }
+      this.lastWingActive = false;
+      const ctxRef = this.ctx;
+      this.suspendTimer = window.setTimeout(() => {
+        this.suspendTimer = null;
+        if (!this.enabled && ctxRef.state === 'running') {
+          ctxRef.suspend().catch(() => {});
+        }
+      }, 90);
     }
   }
 
-  private startWingHum() {
-    const ctx = this.ensureContext();
+  private startWingHum(): void {
+    const ctx = this.ctx;
     if (!ctx || this.wingOsc) return;
     const osc = ctx.createOscillator();
     osc.type = 'triangle';
@@ -78,29 +122,44 @@ export class SoundEngine {
     this.wingGain = master;
   }
 
-  public updateWingbeat(freqHz: number, running: boolean) {
+  public updateWingbeat(freqHz: number, running: boolean): void {
     if (!this.enabled || !this.ctx || !this.wingOsc || !this.wingLfo || !this.wingGain) return;
-    const now = this.ctx.currentTime;
-    if (!running || freqHz < 0.4) {
-      this.wingGain.gain.setTargetAtTime(0.0, now, 0.05);
+    if (this.ctx.state !== 'running') return;
+    const hidden = typeof document !== 'undefined' && document.hidden;
+    const active = running && !hidden && freqHz >= 0.4;
+
+    if (!active) {
+      if (this.lastWingActive) {
+        this.wingGain.gain.setTargetAtTime(0.0, this.ctx.currentTime, 0.045);
+        this.lastWingActive = false;
+        this.lastWingFreq = 0;
+      }
       return;
     }
-    const clampedF = Math.max(2, Math.min(18, freqHz));
-    this.wingLfo.frequency.setTargetAtTime(clampedF, now, 0.05);
+
+    if (this.lastWingActive && Math.abs(freqHz - this.lastWingFreq) < 0.08) return;
+    this.lastWingActive = true;
+    this.lastWingFreq = freqHz;
+
+    const now = this.ctx.currentTime;
+    const clampedF = Math.max(0.4, Math.min(18, freqHz));
+    const fadeIn = Math.min(1, (clampedF - 0.4) / 2.2);
+    this.wingLfo.frequency.setTargetAtTime(Math.max(2, clampedF), now, 0.05);
     this.wingOsc.frequency.setTargetAtTime(38 + clampedF * 3.8, now, 0.05);
-    const amp = 0.024 + (clampedF / 16.5) * 0.036;
+    const amp = (0.022 + (clampedF / 16.5) * 0.036) * fadeIn;
     this.wingGain.gain.setTargetAtTime(amp, now, 0.05);
   }
 
-  public click(heavy = false) {
+  public click(heavy = false): void {
     if (!this.enabled) return;
-    const ctx = this.ensureContext();
-    if (!ctx) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    const ctx = this.ensureContext(true);
+    if (!ctx || ctx.state !== 'running') return;
+    this.ensureClickBuffers(ctx);
+    const buf = heavy ? this.clickHeavyBuf : this.clickLightBuf;
+    if (!buf) return;
+
     const now = ctx.currentTime;
-    const len = Math.floor(ctx.sampleRate * (heavy ? 0.024 : 0.014));
-    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
-    const ch = buf.getChannelData(0);
-    for (let i = 0; i < len; i++) ch[i] = (Math.random() * 2 - 1) * Math.exp(-i / (len * 0.22));
     const src = ctx.createBufferSource();
     src.buffer = buf;
     const flt = ctx.createBiquadFilter();
@@ -108,31 +167,65 @@ export class SoundEngine {
     flt.frequency.setValueAtTime(heavy ? 1280 : 2150, now);
     flt.Q.setValueAtTime(2.5, now);
     const gn = ctx.createGain();
-    gn.gain.setValueAtTime(heavy ? 0.16 : 0.09, now);
-    gn.gain.exponentialRampToValueAtTime(0.001, now + (heavy ? 0.026 : 0.016));
+    gn.gain.setValueAtTime(heavy ? 0.14 : 0.08, now);
+    gn.gain.exponentialRampToValueAtTime(0.001, now + (heavy ? 0.025 : 0.015));
     src.connect(flt);
     flt.connect(gn);
     gn.connect(ctx.destination);
+    src.onended = () => {
+      src.disconnect();
+      flt.disconnect();
+      gn.disconnect();
+    };
     src.start(now);
   }
 
-  public alertBeep(urgent = false) {
+  public alertBeep(urgent = false): void {
     if (!this.enabled) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    // Never schedule oscillators on a suspended context (avoids queued burst on later user gesture)
+    if (!this.ctx || this.ctx.state !== 'running') return;
     const nowMs = performance.now();
-    if (nowMs - this.lastAlertTime < (urgent ? 650 : 1200)) return;
+    if (nowMs - this.lastAlertTime < (urgent ? 750 : 1400)) return;
     this.lastAlertTime = nowMs;
-    const ctx = this.ensureContext();
-    if (!ctx) return;
+
+    const ctx = this.ctx;
     const now = ctx.currentTime;
     const osc = ctx.createOscillator();
-    osc.type = 'square';
-    osc.frequency.setValueAtTime(urgent ? 940 : 660, now);
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(urgent ? 880 : 620, now);
     const gn = ctx.createGain();
-    gn.gain.setValueAtTime(0.04, now);
-    gn.gain.exponentialRampToValueAtTime(0.0005, now + 0.09);
+    gn.gain.setValueAtTime(0.0001, now);
+    gn.gain.linearRampToValueAtTime(urgent ? 0.055 : 0.038, now + 0.006);
+    gn.gain.exponentialRampToValueAtTime(0.0005, now + 0.095);
     osc.connect(gn);
     gn.connect(ctx.destination);
+    osc.onended = () => {
+      osc.disconnect();
+      gn.disconnect();
+    };
     osc.start(now);
-    osc.stop(now + 0.095);
+    osc.stop(now + 0.105);
+  }
+
+  public dispose(): void {
+    if (this.suspendTimer !== null) {
+      window.clearTimeout(this.suspendTimer);
+      this.suspendTimer = null;
+    }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    }
+    try {
+      this.wingOsc?.stop();
+      this.wingLfo?.stop();
+      void this.ctx?.close();
+    } catch {
+      // Ignore already closed context
+    }
+    this.wingOsc = null;
+    this.wingLfo = null;
+    this.wingGain = null;
+    this.ctx = null;
   }
 }

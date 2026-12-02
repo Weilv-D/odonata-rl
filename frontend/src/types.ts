@@ -275,8 +275,12 @@ export interface ExperimentsSummary {
   } | null;
   rl_ablation: {
     actor_params: number;
-    gpu_name: string;
-    aggregated_results: Record<string, Record<string, Record<string, number>>>;
+    gpu_name?: string;
+    encoder_type?: string;
+    history_len?: number;
+    classical_base?: Record<string, Record<string, number>>;
+    asymmetric_residual?: Record<string, Record<string, number>>;
+    aggregated_results?: Record<string, Record<string, Record<string, number>>>;
   } | null;
 }
 

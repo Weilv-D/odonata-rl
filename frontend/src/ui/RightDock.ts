@@ -2,8 +2,8 @@ import type { SoundEngine } from '../audio/SoundEngine';
 import type { SimClient } from '../net/SimClient';
 import type { ConsoleStore } from '../state/ConsoleStore';
 import type { RightDockTab, SimFrame } from '../types';
-import { ScopesRenderer } from './Scopes';
-import { downloadBlob, escHtml, fmtSigned } from './dom';
+import { ScopesRenderer, type ScopeVisibility } from './Scopes';
+import { downloadBlob, escHtml, fmtSigned, markDragAwareRange, setClass, setText, updateRangeFill } from './dom';
 
 export interface RightDockCallbacks {
   onSaveGhost: () => void;
@@ -11,12 +11,25 @@ export interface RightDockCallbacks {
   onReplayExit: () => void;
 }
 
+const RC_SRC_ZH: Record<string, string> = {
+  virtual: '虚拟摇杆',
+  keyboard: '键盘',
+  gamepad: '手柄',
+  sbus: 'SBUS 硬件',
+  crsf: 'CRSF 硬件',
+  hil: 'HIL 硬件',
+};
+
+const EXP_TASK_ZH: Record<string, string> = {
+  'Hover+Gust': 'T0 悬停抗风',
+  'Envelope+dPhi': 'T1 包线相移',
+  'AgileTraj': 'T2 敏捷 8 字',
+  'Stall+Fault': 'T3 失速容错',
+};
+
 /**
- * Clean 3-tab Right Analysis Dock with precision OLED cavities & collapsible diagnostics:
- * - 飞行遥测: Recessed OLED primary KPIs + Lift Scope + collapsible 8-DoF Residual (default open)
- *            + collapsible GRU-H20 RMA Estimator (default collapsed with live 1-line summary in header)
- * - 机体系统: 2S LiPo chain, Carbon spar bending envelope, 500 Hz Anti-Aliased IMU
- * - 实验与回放: Auto-play Replay deck (Play/Pause/Speed/Scrub/Stats/Export) + A/B Ghost + Science benchmarks
+ * Clean 3-tab Right Analysis Dock with cached DOM refs, strict visibility gating,
+ * O(1) recorder telemetry, and fixed experiment benchmark table rendering.
  */
 export class RightDock {
   private el: HTMLElement;
@@ -27,6 +40,77 @@ export class RightDock {
   public scopes!: ScopesRenderer;
 
   private lastExpRendered = false;
+
+  // Cached DOM references (zero per-frame querySelector overhead)
+  private tabBtns!: NodeListOf<HTMLButtonElement>;
+  private paneTel!: HTMLElement;
+  private paneAir!: HTMLElement;
+  private paneLab!: HTMLElement;
+
+  // Tab 1 refs
+  private kpiErr!: HTMLElement;
+  private kpiAir!: HTMLElement;
+  private kpiFdphi!: HTMLElement;
+  private kpiDphiU!: HTMLElement;
+  private kpiAtt!: HTMLElement;
+  private kpiAoaU!: HTMLElement;
+  private kpiPwr!: HTMLElement;
+  private kpiLw!: HTMLElement;
+  private rdWingDphi!: HTMLElement;
+  private wingCells: { cell: HTMLElement; th: HTMLElement; bm: HTMLElement; hp: HTMLElement; st: HTMLElement; hb: HTMLElement }[] = [];
+  private rcBusSec!: HTMLElement;
+  private rcBusTag!: HTMLElement;
+  private rdLiftVal!: HTMLElement;
+  private rdLf!: HTMLElement;
+  private rdLh!: HTMLElement;
+  private rdRec!: HTMLElement;
+  private rdSt!: HTMLElement;
+  private rdAlphaTag!: HTMLElement;
+  private resDrawer!: HTMLDetailsElement;
+  private rmaDrawer!: HTMLDetailsElement;
+  private rmaBrief!: HTMLElement;
+  private rmaWxE!: HTMLElement;
+  private rmaWxT!: HTMLElement;
+  private rmaWzE!: HTMLElement;
+  private rmaWzT!: HTMLElement;
+  private rmaTwE!: HTMLElement;
+  private rmaTwT!: HTMLElement;
+  private rmaWings: { txt: HTMLElement; bar: HTMLElement; mk: HTMLElement }[] = [];
+
+  // Tab 2 refs
+  private rdBattInf!: HTMLInputElement;
+  private afSoc!: HTMLElement;
+  private afSocBar!: HTMLElement;
+  private afVolt!: HTMLElement;
+  private afCurr!: HTMLElement;
+  private afTemp!: HTMLElement;
+  private afEnd!: HTMLElement;
+  private afLoadPct!: HTMLElement;
+  private afLoadBar!: HTMLElement;
+  private afBf!: HTMLElement;
+  private afBh!: HTMLElement;
+  private afFlex!: HTMLElement;
+  private afHealth!: HTMLElement;
+  private afImuTag!: HTMLElement;
+  private imuGRaw!: HTMLElement;
+  private imuGFlt!: HTMLElement;
+  private imuGObs!: HTMLElement;
+  private imuARaw!: HTMLElement;
+  private imuAFlt!: HTMLElement;
+
+  // Tab 3 refs
+  private labRecCount!: HTMLElement;
+  private labRecToggle!: HTMLButtonElement;
+  private labReplayPlay!: HTMLButtonElement;
+  private labReplayExit!: HTMLButtonElement;
+  private labReplaySl!: HTMLInputElement;
+  private labReplayLbl!: HTMLElement;
+  private labRecSummary!: HTMLElement;
+  private labExpCsv!: HTMLButtonElement;
+  private labExpJson!: HTMLButtonElement;
+  private labGhostBox!: HTMLElement;
+  private labGhostTag!: HTMLElement;
+  private labExpBox!: HTMLElement;
 
   constructor(
     container: HTMLElement,
@@ -80,8 +164,8 @@ export class RightDock {
                 <div class="kpi-num"><strong id="kpi-fdphi">12.0</strong><small id="kpi-dphi-u">Hz · 90°</small></div>
               </div>
               <div class="kpi-item">
-                <span class="kpi-label">俯仰 / 滚转 · <span id="kpi-aoa-u">AoA 0°</span></span>
-                <div class="kpi-num"><strong id="kpi-att">0° / 0°</strong></div>
+                <span class="kpi-label">姿态 / 攻角</span>
+                <div class="kpi-num"><strong id="kpi-att">0°/0°</strong><small id="kpi-aoa-u">α 0°</small></div>
               </div>
               <div class="kpi-item">
                 <span class="kpi-label">气动功率</span>
@@ -98,7 +182,7 @@ export class RightDock {
           <section class="panel-sec">
             <div class="sec-hdr">
               <span class="sec-title">四翼实时变距与舵机态势</span>
-              <span class="sec-meta" id="rd-wing-dphi">ΔΦ 90° · 尾腹 0°/0°</span>
+              <span class="sec-meta" id="rd-wing-dphi">尾腹 0° / 0°</span>
             </div>
             <div class="wing-topo oled-cavity">
               ${[
@@ -109,10 +193,10 @@ export class RightDock {
               ].map((w) => `
                 <div class="wing-cell" id="rd-wc-${w.idx}">
                   <div class="wc-top">
-                    <span class="wc-code">${w.code} <em>${w.name}</em></span>
+                    <span class="wc-code">${w.code} <em>${w.name}</em><span class="wc-stall-tag" id="rd-wst-${w.idx}" hidden>失速</span></span>
                     <strong class="wc-theta" id="rd-wth-${w.idx}">+0.0°</strong>
                   </div>
-                  <div class="meter-track thin"><div class="meter-fill ok" id="rd-whb-${w.idx}" style="width:100%"></div></div>
+                  <div class="meter-track thin"><div class="meter-fill scale-bar ok" id="rd-whb-${w.idx}" style="transform:scaleX(1)"></div></div>
                   <div class="wc-bot">
                     <span id="rd-wbm-${w.idx}">0.00 N·m</span>
                     <b id="rd-whp-${w.idx}">100%</b>
@@ -125,7 +209,7 @@ export class RightDock {
           <section class="panel-sec" id="rd-rc-bus-sec" hidden>
             <div class="sec-hdr">
               <span class="sec-title">8 通道 RC PWM 总线</span>
-              <span class="sec-meta" id="rd-rc-bus-tag">VIRTUAL · 100%</span>
+              <span class="sec-meta" id="rd-rc-bus-tag">虚拟摇杆 · 100%</span>
             </div>
             <div class="scope-box tall oled-cavity"><canvas id="sc-rc-cv"></canvas></div>
           </section>
@@ -163,16 +247,16 @@ export class RightDock {
               </summary>
               <div class="diag-body">
                 <div class="data-table">
-                  <div class="dt-row head"><span>物理量 (辅助监督头)</span><span>估计值</span><span>真值</span></div>
-                  <div class="dt-row"><span>侧风 Wx (m/s)</span><strong class="mono-val accent-text" id="rma-wx-e">0.00</strong><span class="mono-val muted" id="rma-wx-t">0.00</span></div>
-                  <div class="dt-row"><span>迎风 Wz (m/s)</span><strong class="mono-val accent-text" id="rma-wz-e">0.00</strong><span class="mono-val muted" id="rma-wz-t">0.00</span></div>
-                  <div class="dt-row"><span>等效推重比 k_a/k_m</span><strong class="mono-val" id="rma-tw-e">1.00</strong><span class="mono-val muted" id="rma-tw-t">1.00</span></div>
+                  <div class="dt-row dt-3 head"><span>物理量 (辅助监督头)</span><span>估计值</span><span>真值</span></div>
+                  <div class="dt-row dt-3"><span>侧风 Wx (m/s)</span><strong class="mono-val accent-text" id="rma-wx-e">0.00</strong><span class="mono-val muted" id="rma-wx-t">0.00</span></div>
+                  <div class="dt-row dt-3"><span>迎风 Wz (m/s)</span><strong class="mono-val accent-text" id="rma-wz-e">0.00</strong><span class="mono-val muted" id="rma-wz-t">0.00</span></div>
+                  <div class="dt-row dt-3"><span>等效推重比 k_a/k_m</span><strong class="mono-val" id="rma-tw-e">1.00</strong><span class="mono-val muted" id="rma-tw-t">1.00</span></div>
                 </div>
                 <div class="rma-wings" id="rd-rma-wings">
                   ${['FL', 'FR', 'HL', 'HR'].map((w, i) => `
                     <div class="rma-w-col">
                       <div class="rma-w-top"><span>${w}</span><b id="rma-h-txt-${i}">100%</b></div>
-                      <div class="meter-track"><div class="meter-fill accent" id="rma-h-bar-${i}" style="width:100%"></div><div class="meter-mark" id="rma-h-mk-${i}" style="left:98%"></div></div>
+                      <div class="meter-track"><div class="meter-fill scale-bar accent" id="rma-h-bar-${i}" style="transform:scaleX(1)"></div><div class="meter-mark" id="rma-h-mk-${i}" style="left:98%"></div></div>
                     </div>
                   `).join('')}
                 </div>
@@ -194,7 +278,7 @@ export class RightDock {
             </div>
             <div class="inline-meter">
               <div class="ctrl-hdr"><span>剩余电量 SoC</span><span class="mono-val" id="af-soc">100.0%</span></div>
-              <div class="meter-track"><div class="meter-fill ok" id="af-soc-bar" style="width:100%"></div></div>
+              <div class="meter-track"><div class="meter-fill scale-bar ok" id="af-soc-bar" style="transform:scaleX(1)"></div></div>
             </div>
             <div class="oled-cavity data-box" style="margin-top:8px">
               <div class="dt-row"><span>负载电压</span><strong class="mono-val" id="af-volt">8.35 V</strong></div>
@@ -209,7 +293,7 @@ export class RightDock {
               <span class="sec-title">碳纤翼根弯矩与载荷包线</span>
               <span class="sec-meta" id="af-load-pct">0% 极限</span>
             </div>
-            <div class="meter-track"><div class="meter-fill ok" id="af-load-bar" style="width:0%"></div></div>
+            <div class="meter-track"><div class="meter-fill scale-bar ok" id="af-load-bar" style="transform:scaleX(0)"></div></div>
             <div class="oled-cavity data-box" style="margin-top:8px">
               <div class="dt-row"><span>前翼根弯矩 FL / FR</span><strong class="mono-val" id="af-bf">0.000 / 0.000 N·m</strong></div>
               <div class="dt-row"><span>后翼根弯矩 HL / HR</span><strong class="mono-val" id="af-bh">0.000 / 0.000 N·m</strong></div>
@@ -221,7 +305,7 @@ export class RightDock {
           <section class="panel-sec">
             <div class="sec-hdr">
               <span class="sec-title">500 Hz 抗混叠 IMU (12 Hz LPF)</span>
-              <span class="sec-meta" id="af-imu-tag">无噪声</span>
+              <span class="sec-meta" id="af-imu-tag">洁净信号</span>
             </div>
             <div class="oled-cavity data-box compact">
               <div class="dt-row"><span>陀螺原始 (rad/s)</span><code id="imu-g-raw">0.00, 0.00, 0.00</code></div>
@@ -279,7 +363,7 @@ export class RightDock {
           <section class="panel-sec">
             <div class="sec-hdr">
               <span class="sec-title">UVLM 标定与多任务基准</span>
-              <span class="sec-meta">SCIENCE</span>
+              <span class="sec-meta">标定基准</span>
             </div>
             <div class="scope-box oled-cavity"><canvas id="sc-uvlm-cv"></canvas></div>
             <div class="exp-box oled-cavity data-box" id="lab-exp-box" style="margin-top:8px">
@@ -289,46 +373,165 @@ export class RightDock {
         </div>
       </div>
     `;
+
+    this.tabBtns = this.el.querySelectorAll('.dock-tab');
+    this.paneTel = this.q('#rp-telemetry');
+    this.paneAir = this.q('#rp-airframe');
+    this.paneLab = this.q('#rp-lab');
+
+    this.kpiErr = this.q('#kpi-err');
+    this.kpiAir = this.q('#kpi-air');
+    this.kpiFdphi = this.q('#kpi-fdphi');
+    this.kpiDphiU = this.q('#kpi-dphi-u');
+    this.kpiAtt = this.q('#kpi-att');
+    this.kpiAoaU = this.q('#kpi-aoa-u');
+    this.kpiPwr = this.q('#kpi-pwr');
+    this.kpiLw = this.q('#kpi-lw');
+    this.rdWingDphi = this.q('#rd-wing-dphi');
+    for (let wi = 0; wi < 4; wi++) {
+      this.wingCells.push({
+        cell: this.q(`#rd-wc-${wi}`),
+        th: this.q(`#rd-wth-${wi}`),
+        bm: this.q(`#rd-wbm-${wi}`),
+        hp: this.q(`#rd-whp-${wi}`),
+        st: this.q(`#rd-wst-${wi}`),
+        hb: this.q(`#rd-whb-${wi}`),
+      });
+    }
+    this.rcBusSec = this.q('#rd-rc-bus-sec');
+    this.rcBusTag = this.q('#rd-rc-bus-tag');
+    this.rdLiftVal = this.q('#rd-lift-val');
+    this.rdLf = this.q('#rd-lf');
+    this.rdLh = this.q('#rd-lh');
+    this.rdRec = this.q('#rd-rec');
+    this.rdSt = this.q('#rd-st');
+    this.rdAlphaTag = this.q('#rd-alpha-tag');
+    this.resDrawer = this.q<HTMLDetailsElement>('#rd-res-drawer');
+    this.rmaDrawer = this.q<HTMLDetailsElement>('#rd-rma-drawer');
+    this.rmaBrief = this.q('#rd-rma-brief');
+    this.rmaWxE = this.q('#rma-wx-e');
+    this.rmaWxT = this.q('#rma-wx-t');
+    this.rmaWzE = this.q('#rma-wz-e');
+    this.rmaWzT = this.q('#rma-wz-t');
+    this.rmaTwE = this.q('#rma-tw-e');
+    this.rmaTwT = this.q('#rma-tw-t');
+    for (let i = 0; i < 4; i++) {
+      this.rmaWings.push({
+        txt: this.q(`#rma-h-txt-${i}`),
+        bar: this.q(`#rma-h-bar-${i}`),
+        mk: this.q(`#rma-h-mk-${i}`),
+      });
+    }
+
+    this.rdBattInf = this.q<HTMLInputElement>('#rd-batt-inf');
+    this.afSoc = this.q('#af-soc');
+    this.afSocBar = this.q('#af-soc-bar');
+    this.afVolt = this.q('#af-volt');
+    this.afCurr = this.q('#af-curr');
+    this.afTemp = this.q('#af-temp');
+    this.afEnd = this.q('#af-end');
+    this.afLoadPct = this.q('#af-load-pct');
+    this.afLoadBar = this.q('#af-load-bar');
+    this.afBf = this.q('#af-bf');
+    this.afBh = this.q('#af-bh');
+    this.afFlex = this.q('#af-flex');
+    this.afHealth = this.q('#af-health');
+    this.afImuTag = this.q('#af-imu-tag');
+    this.imuGRaw = this.q('#imu-g-raw');
+    this.imuGFlt = this.q('#imu-g-flt');
+    this.imuGObs = this.q('#imu-g-obs');
+    this.imuARaw = this.q('#imu-a-raw');
+    this.imuAFlt = this.q('#imu-a-flt');
+
+    this.labRecCount = this.q('#lab-rec-count');
+    this.labRecToggle = this.q<HTMLButtonElement>('#lab-rec-toggle');
+    this.labReplayPlay = this.q<HTMLButtonElement>('#lab-replay-play');
+    this.labReplayExit = this.q<HTMLButtonElement>('#lab-replay-exit');
+    this.labReplaySl = this.q<HTMLInputElement>('#lab-replay-sl');
+    this.labReplayLbl = this.q('#lab-replay-lbl');
+    this.labRecSummary = this.q('#lab-rec-summary');
+    this.labExpCsv = this.q<HTMLButtonElement>('#lab-exp-csv');
+    this.labExpJson = this.q<HTMLButtonElement>('#lab-exp-json');
+    this.labGhostBox = this.q('#lab-ghost-box');
+    this.labGhostTag = this.q('#lab-ghost-tag');
+    this.labExpBox = this.q('#lab-exp-box');
+
+    markDragAwareRange(this.labReplaySl);
+  }
+
+  private getScopeVisibility(f: SimFrame | null): ScopeVisibility {
+    if (this.store.rightCollapsed || this.store.zenMode) {
+      return { force: false, residual: false, rc: false, uvlm: false };
+    }
+    const tab = this.store.rightTab;
+    return {
+      force: tab === 'telemetry',
+      residual: tab === 'telemetry' && this.resDrawer.open,
+      rc: tab === 'telemetry' && f?.control_mode === 'rc',
+      uvlm: tab === 'lab',
+    };
   }
 
   private bind(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('.dock-tab').forEach((btn) => {
+    this.tabBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
         this.store.setUi({ rightTab: btn.dataset.rtab as RightDockTab });
         this.sound.click();
-        window.setTimeout(() => this.resizeScopes(), 30);
+        window.requestAnimationFrame(() => {
+          this.resizeScopes();
+          const f = this.store.activeFrame;
+          if (f) this.syncFrame(f, this.store.isReplaying, this.store.replaySlice);
+          if (this.store.rightTab === 'lab') {
+            this.syncRecorder();
+            if (this.store.ghost) this.syncGhost();
+          }
+        });
       });
     });
 
-    this.q('#rd-res-drawer').addEventListener('toggle', () => {
-      window.setTimeout(() => this.resizeScopes(), 25);
+    this.resDrawer.addEventListener('toggle', () => {
+      if (this.resDrawer.open) {
+        window.requestAnimationFrame(() => this.resizeScopes());
+      }
+    });
+
+    this.rmaDrawer.addEventListener('toggle', () => {
+      if (this.rmaDrawer.open && this.store.activeFrame) {
+        this.syncRmaTable(this.store.activeFrame);
+      }
     });
 
     this.q('#rd-batt-rst').addEventListener('click', () => {
+      if (!this.client.isOnline) {
+        this.store.showToast('测控链路未连接，无法换电', 'warn');
+        return;
+      }
       this.client.resetBattery();
       this.store.addLog('ok', 'SYS', '2S 450mAh LiPo 电池已更换至 100% SoC');
       this.store.showToast('已更换满电 2S LiPo 电池 (100%)', 'ok');
       this.sound.click(true);
     });
-    const infChk = this.q<HTMLInputElement>('#rd-batt-inf');
-    infChk.addEventListener('change', () => {
-      this.client.setInfiniteBattery(infChk.checked);
-      this.store.addLog('info', 'SYS', infChk.checked ? '已切换至无限电量台架模式' : '已恢复 2S LiPo 真实耗电与低电迫降保护');
-      this.store.showToast(infChk.checked ? '已开启无限电量模式' : '已恢复真实电池耗电', 'info');
+
+    this.rdBattInf.addEventListener('change', () => {
+      this.client.setInfiniteBattery(this.rdBattInf.checked);
+      this.store.addLog('info', 'SYS', this.rdBattInf.checked ? '已切换至无限电量台架模式' : '已恢复 2S LiPo 真实耗电与低电迫降保护');
+      this.store.showToast(this.rdBattInf.checked ? '已开启无限电量模式' : '已恢复真实电池耗电', 'info');
       this.sound.click();
     });
 
-    // Recorder & Auto-play Replay
-    this.q('#lab-rec-toggle').addEventListener('click', () => {
+    this.labRecToggle.addEventListener('click', () => {
       this.store.toggleRecording();
-      this.store.showToast(this.store.isRecording ? '开始录制飞行遥测帧' : `录制已停止 (${this.store.recordedFrames.length} 帧)`, this.store.isRecording ? 'warn' : 'ok');
+      this.store.showToast(
+        this.store.isRecording ? '开始录制飞行遥测帧' : `录制已停止 (${this.store.recordedFrames.length} 帧)`,
+        this.store.isRecording ? 'warn' : 'ok',
+      );
       this.sound.click(true);
     });
-    this.q('#lab-replay-play').addEventListener('click', () => {
+    this.labReplayPlay.addEventListener('click', () => {
       this.store.toggleReplayPlay();
       this.sound.click(true);
     });
-    this.q('#lab-replay-exit').addEventListener('click', () => {
+    this.labReplayExit.addEventListener('click', () => {
       this.store.setReplayMode(false);
       this.cb.onReplayExit();
       this.sound.click();
@@ -342,12 +545,11 @@ export class RightDock {
       this.cb.onReplayExit();
       this.sound.click();
     });
-    const slReplay = this.q<HTMLInputElement>('#lab-replay-sl');
-    slReplay.addEventListener('input', () => {
-      this.store.scrubReplay(Number(slReplay.value));
+    this.labReplaySl.addEventListener('input', () => {
+      this.store.scrubReplay(Number(this.labReplaySl.value));
     });
 
-    this.q('#lab-exp-csv').addEventListener('click', () => {
+    this.labExpCsv.addEventListener('click', () => {
       const frames = this.store.recordedFrames;
       if (frames.length === 0) return;
       const hdr = 't,mode,x,y,z,vx,vy,vz,pitch_deg,roll_deg,yaw_deg,freq_hz,dphi_deg,lift_N,thrust_N,power_W,elec_W,soc_pct,pos_err_m,stall_ratio,alpha_rl';
@@ -360,7 +562,7 @@ export class RightDock {
       downloadBlob(`odonata_m200_${Date.now()}.csv`, [hdr, ...rows].join('\n'), 'text/csv');
       this.sound.click(true);
     });
-    this.q('#lab-exp-json').addEventListener('click', () => {
+    this.labExpJson.addEventListener('click', () => {
       const frames = this.store.recordedFrames;
       if (frames.length === 0) return;
       downloadBlob(`odonata_m200_${Date.now()}.json`, JSON.stringify(frames, null, 2), 'application/json');
@@ -369,27 +571,45 @@ export class RightDock {
 
     this.q('#lab-ghost-save').addEventListener('click', () => this.cb.onSaveGhost());
     this.q('#lab-ghost-clear').addEventListener('click', () => this.cb.onClearGhost());
+
+    this.labExpBox.addEventListener('click', (ev) => {
+      const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('#lab-exp-retry');
+      if (!btn) return;
+      this.lastExpRendered = false;
+      this.labExpBox.innerHTML = '<div class="empty-note inline">正在重新读取实验结果...</div>';
+      void this.client.fetchExperimentsSummary();
+      this.sound.click();
+    });
   }
 
   public dispose(): void {
     this.scopes.dispose();
   }
 
+  public clearScopeHistory(): void {
+    this.scopes.clearHistory();
+  }
+
   public resizeScopes(): void {
     this.scopes.resize();
     const f = this.store.activeFrame;
     if (f) {
-      this.scopes.redrawCurrent(f, this.store.expSummary?.uvlm?.cruise_sweep ?? null, this.store.replaySlice);
+      this.scopes.redrawCurrent(
+        f,
+        this.store.expSummary?.uvlm?.cruise_sweep ?? null,
+        this.store.replaySlice,
+        this.getScopeVisibility(f),
+      );
     }
   }
 
   public syncUiTabs(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('.dock-tab').forEach((b) => {
+    this.tabBtns.forEach((b) => {
       b.classList.toggle('active', b.dataset.rtab === this.store.rightTab);
     });
-    this.q('#rp-telemetry').classList.toggle('active', this.store.rightTab === 'telemetry');
-    this.q('#rp-airframe').classList.toggle('active', this.store.rightTab === 'airframe');
-    this.q('#rp-lab').classList.toggle('active', this.store.rightTab === 'lab');
+    this.paneTel.classList.toggle('active', this.store.rightTab === 'telemetry');
+    this.paneAir.classList.toggle('active', this.store.rightTab === 'airframe');
+    this.paneLab.classList.toggle('active', this.store.rightTab === 'lab');
   }
 
   public syncRecorder(): void {
@@ -399,57 +619,52 @@ export class RightDock {
     const isRep = this.store.isReplaying;
     const isPlaying = this.store.replayPlaying;
 
-    this.q('#lab-rec-count').textContent = `${n} 帧 (${(n / 40).toFixed(1)}s)`;
-    const btnRec = this.q<HTMLButtonElement>('#lab-rec-toggle');
-    btnRec.textContent = isRec ? '停止录制' : '开始录制';
-    btnRec.classList.toggle('active', isRec);
+    setText(this.labRecCount, `${n} 帧 (${this.store.recordedDurationS.toFixed(1)}s)`);
+    setText(this.labRecToggle, isRec ? '停止录制' : '开始录制');
+    this.labRecToggle.classList.toggle('active', isRec);
 
-    const btnPlay = this.q<HTMLButtonElement>('#lab-replay-play');
-    btnPlay.disabled = n < 2;
-    btnPlay.textContent = isPlaying ? '暂停回放' : '播放回放';
-    btnPlay.classList.toggle('active', isPlaying);
+    this.labReplayPlay.disabled = n < 2;
+    setText(this.labReplayPlay, isPlaying ? '暂停回放' : '播放回放');
+    this.labReplayPlay.classList.toggle('active', isPlaying);
 
-    this.q<HTMLButtonElement>('#lab-replay-exit').disabled = !isRep;
-    this.q<HTMLButtonElement>('#lab-exp-csv').disabled = n === 0;
-    this.q<HTMLButtonElement>('#lab-exp-json').disabled = n === 0;
+    this.labReplayExit.disabled = !isRep;
+    this.labExpCsv.disabled = n === 0;
+    this.labExpJson.disabled = n === 0;
 
-    const sl = this.q<HTMLInputElement>('#lab-replay-sl');
+    const sl = this.labReplaySl;
     sl.max = String(Math.max(0, n - 1));
     sl.disabled = n < 2;
     if (isRep) {
       sl.value = String(this.store.replayIndex);
+      updateRangeFill(sl);
       const rf = frames[this.store.replayIndex];
-      this.q('#lab-replay-lbl').textContent = rf ? `#${this.store.replayIndex} · ${rf.t.toFixed(2)}s` : '回放';
+      setText(this.labReplayLbl, rf ? `#${this.store.replayIndex} · ${rf.t.toFixed(2)}s` : '回放');
     } else {
-      this.q('#lab-replay-lbl').textContent = '实时流';
+      sl.value = '0';
+      updateRangeFill(sl);
+      setText(this.labReplayLbl, '实时流');
     }
 
     if (n > 0) {
-      let sumErr = 0;
-      let sumPwr = 0;
-      let maxLoad = 0;
-      for (const fr of frames) {
-        sumErr += fr.telemetry.pos_err_m;
-        sumPwr += fr.telemetry.power_W;
-        if (fr.structural.root_load_pct > maxLoad) maxLoad = fr.structural.root_load_pct;
-      }
-      this.q('#lab-rec-summary').textContent =
-        `均误差 ${(sumErr / n).toFixed(2)}m · 均功耗 ${(sumPwr / n).toFixed(1)}W · 峰值翼载 ${maxLoad.toFixed(0)}%`;
+      const meanErr = this.store.recErrSum / n;
+      const meanPwr = this.store.recPowerSum / n;
+      setText(
+        this.labRecSummary,
+        `均误差 ${meanErr.toFixed(2)}m · 均功耗 ${meanPwr.toFixed(1)}W · 峰值翼载 ${this.store.recMaxLoad.toFixed(0)}%`,
+      );
     } else {
-      this.q('#lab-rec-summary').textContent = '尚未录制飞行数据';
+      setText(this.labRecSummary, '尚未录制飞行数据');
     }
   }
 
   public syncGhost(): void {
     const g = this.store.ghost;
-    const box = this.q('#lab-ghost-box');
-    const tag = this.q('#lab-ghost-tag');
     if (!g) {
-      tag.textContent = '未锁定';
-      box.innerHTML = '<div class="empty-note inline">先运行经典底座数秒并锁定基线，再切残差 RL 对比误差与功耗。</div>';
+      setText(this.labGhostTag, '未锁定');
+      this.labGhostBox.innerHTML = '<div class="empty-note inline">先运行经典底座数秒并锁定基线，再切残差 RL 对比误差与功耗。</div>';
       return;
     }
-    tag.textContent = g.label;
+    setText(this.labGhostTag, g.label);
     const n = Math.max(1, this.store.liveMetrics.n);
     const curErr = this.store.liveMetrics.posErr / n;
     const curPwr = this.store.liveMetrics.powerW / n;
@@ -459,21 +674,29 @@ export class RightDock {
     const dSt = curSt - g.meanStallPct;
 
     const fmtDelta = (d: number, unit: string, digits = 2) => {
-      const cls = d <= 0 ? 'ok-text' : 'danger-text';
+      const eps = Math.pow(10, -digits) * 0.5;
+      const cls = Math.abs(d) < eps ? 'muted' : (d < 0 ? 'ok-text' : 'danger-text');
       return `<span class="mono-val ${cls}">${fmtSigned(d, digits)}${unit}</span>`;
     };
 
-    box.innerHTML = `
-      <div class="dt-row head"><span>指标</span><span>基线 / 当前</span><span>变化 Δ</span></div>
-      <div class="dt-row"><span>位置误差</span><span class="mono-val">${g.meanPosErr.toFixed(2)} / <b>${curErr.toFixed(2)}m</b></span>${fmtDelta(dErr, 'm', 2)}</div>
-      <div class="dt-row"><span>气动功耗</span><span class="mono-val">${g.meanPowerW.toFixed(1)} / <b>${curPwr.toFixed(1)}W</b></span>${fmtDelta(dPwr, 'W', 1)}</div>
-      <div class="dt-row"><span>失速占比</span><span class="mono-val">${g.meanStallPct.toFixed(1)} / <b>${curSt.toFixed(1)}%</b></span>${fmtDelta(dSt, '%', 1)}</div>
+    this.labGhostBox.innerHTML = `
+      <div class="dt-row dt-3 head"><span>指标</span><span>基线 / 当前</span><span>变化 Δ</span></div>
+      <div class="dt-row dt-3"><span>位置误差</span><span class="mono-val">${g.meanPosErr.toFixed(2)} / <b>${curErr.toFixed(2)}m</b></span>${fmtDelta(dErr, 'm', 2)}</div>
+      <div class="dt-row dt-3"><span>气动功耗</span><span class="mono-val">${g.meanPowerW.toFixed(1)} / <b>${curPwr.toFixed(1)}W</b></span>${fmtDelta(dPwr, 'W', 1)}</div>
+      <div class="dt-row dt-3"><span>失速占比</span><span class="mono-val">${g.meanStallPct.toFixed(1)} / <b>${curSt.toFixed(1)}%</b></span>${fmtDelta(dSt, '%', 1)}</div>
     `;
   }
 
   public syncExperiments(): void {
     const exp = this.store.expSummary;
-    if (!exp || this.lastExpRendered) return;
+    if (!exp) {
+      if (this.store.expLoadFailed) {
+        this.labExpBox.innerHTML =
+          '<div class="empty-note inline">离线实验数据加载失败 <button class="inline-btn" id="lab-exp-retry" style="margin-left:6px">重试</button></div>';
+      }
+      return;
+    }
+    if (this.lastExpRendered) return;
     this.lastExpRendered = true;
 
     const parts: string[] = [];
@@ -487,150 +710,195 @@ export class RightDock {
       parts.push(`<div class="exp-line"><span>台架 SysID</span><code>τ=${(s.tau_s * 1000).toFixed(1)}ms · td=${(s.delay_s * 1000).toFixed(0)}ms · R²=${l.r2_lift}</code></div>`);
     }
     if (exp.rl_ablation) {
-      const agg = exp.rl_ablation.aggregated_results;
-      parts.push(`<div class="exp-line"><span>部署策略</span><code>${exp.rl_ablation.actor_params.toLocaleString()} params</code></div>`);
-      const rows = Object.keys(agg.asymmetric_residual_ppo || {}).map((tn) => {
-        const pr = agg.asymmetric_residual_ppo[tn];
-        const cl = agg.classical_baseline[tn];
-        return `<div class="dt-row"><span>${escHtml(tn)}</span><span class="mono-val">${pr.pos_err_m_mean.toFixed(3)}m</span><span class="mono-val ok-text">${pr.return_mean_mean.toFixed(0)} vs ${cl.return_mean_mean.toFixed(0)}</span></div>`;
-      }).join('');
-      if (rows) {
-        parts.push(`<div class="dt-row head" style="margin-top:5px"><span>基准任务</span><span>误差</span><span>RL vs 经典</span></div>${rows}`);
+      const rl = exp.rl_ablation;
+      const encInfo = rl.encoder_type ? ` · ${rl.encoder_type.toUpperCase()}-H${rl.history_len ?? 20}` : '';
+      parts.push(`<div class="exp-line"><span>部署策略</span><code>${(rl.actor_params ?? 0).toLocaleString()} params${encInfo}</code></div>`);
+
+      // Support both real rl_ablation_summary.json (asymmetric_residual / classical_base) and legacy aggregated_results
+      const rows: string[] = [];
+      if (rl.asymmetric_residual && rl.classical_base) {
+        for (const tn of Object.keys(rl.asymmetric_residual)) {
+          const pr = rl.asymmetric_residual[tn];
+          const cl = rl.classical_base[tn];
+          if (!pr || !cl) continue;
+          const errM = Number(pr.pos_err_m ?? 0);
+          const retRl = Number(pr.return_mean ?? 0);
+          const retCl = Number(cl.return_mean ?? 0);
+          const tLabel = EXP_TASK_ZH[tn] ?? tn;
+          rows.push(
+            `<div class="dt-row dt-3"><span>${escHtml(tLabel)}</span><span class="mono-val">${errM.toFixed(3)}m</span><span class="mono-val ok-text">${retRl.toFixed(0)} vs ${retCl.toFixed(0)}</span></div>`,
+          );
+        }
+      } else if (rl.aggregated_results?.asymmetric_residual_ppo && rl.aggregated_results?.classical_baseline) {
+        for (const tn of Object.keys(rl.aggregated_results.asymmetric_residual_ppo)) {
+          const pr = rl.aggregated_results.asymmetric_residual_ppo[tn];
+          const cl = rl.aggregated_results.classical_baseline[tn];
+          if (!pr || !cl) continue;
+          const tLabel = EXP_TASK_ZH[tn] ?? tn;
+          rows.push(
+            `<div class="dt-row dt-3"><span>${escHtml(tLabel)}</span><span class="mono-val">${Number(pr.pos_err_m_mean ?? 0).toFixed(3)}m</span><span class="mono-val ok-text">${Number(pr.return_mean_mean ?? 0).toFixed(0)} vs ${Number(cl.return_mean_mean ?? 0).toFixed(0)}</span></div>`,
+          );
+        }
+      }
+      if (rows.length > 0) {
+        parts.push(`<div class="dt-row dt-3 head" style="margin-top:5px"><span>基准任务</span><span>均误差</span><span>RL vs 经典</span></div>${rows.join('')}`);
       }
     }
-    this.q('#lab-exp-box').innerHTML = parts.join('') || '<div class="empty-note inline">暂无离线实验记录</div>';
+    this.labExpBox.innerHTML = parts.join('') || '<div class="empty-note inline">暂无离线实验记录</div>';
+  }
+
+  private syncRmaTable(f: SimFrame): void {
+    if (!f.rma) return;
+    setText(this.rmaWxE, f.rma.available ? fmtSigned(f.rma.wind_est_mps[0], 2) : '—');
+    setText(this.rmaWxT, fmtSigned(f.rma.wind_true_mps[0], 2));
+    setText(this.rmaWzE, f.rma.available ? fmtSigned(f.rma.wind_est_mps[2], 2) : '—');
+    setText(this.rmaWzT, fmtSigned(f.rma.wind_true_mps[2], 2));
+    setText(this.rmaTwE, f.rma.available ? f.rma.tw_est.toFixed(2) : '—');
+    setText(this.rmaTwT, f.rma.tw_true.toFixed(2));
+
+    for (let i = 0; i < 4; i++) {
+      const he = f.rma.available ? (f.rma.health_est[i] ?? 1) : 0;
+      const ht = f.rma.health_true[i] ?? 1;
+      const rw = this.rmaWings[i];
+      setText(rw.txt, f.rma.available ? `${Math.round(he * 100)}%` : '—');
+      rw.bar.style.transform = `scaleX(${Math.max(0, Math.min(1, he)).toFixed(3)})`;
+      setClass(rw.bar, `meter-fill scale-bar ${he < 0.7 ? 'danger' : 'accent'}`);
+      rw.mk.style.left = `${Math.max(2, Math.min(98, Math.round(ht * 100)))}%`;
+    }
   }
 
   public syncFrame(f: SimFrame, isReplay: boolean, replaySlice: SimFrame[] | null): void {
-    const rcSec = this.q('#rd-rc-bus-sec');
     const showRc = f.control_mode === 'rc';
-    if (rcSec.hidden === showRc) {
-      rcSec.hidden = !showRc;
-      if (showRc) window.setTimeout(() => this.scopes.resize(), 20);
-    }
-
-    this.scopes.pushAndDraw(f, this.store.expSummary?.uvlm?.cruise_sweep ?? null, isReplay ? (replaySlice ?? [f]) : null);
-
-    // Primary Semantic KPIs
-    const errEl = this.q('#kpi-err');
-    errEl.textContent = f.telemetry.pos_err_m.toFixed(2);
-    errEl.className = f.telemetry.pos_err_m > 1.2 ? 'danger-text' : (f.telemetry.pos_err_m > 0.45 ? 'warn-text' : 'ok-text');
-
-    this.q('#kpi-air').textContent = f.telemetry.airspeed_mps.toFixed(1);
-    this.q('#kpi-fdphi').textContent = f.f_act_hz.toFixed(1);
-    this.q('#kpi-dphi-u').textContent = `Hz · ${Math.round(f.dphi_actual_deg)}°`;
-    this.q('#kpi-att').textContent = `${f.euler_deg[0].toFixed(0)}° / ${f.euler_deg[1].toFixed(0)}°`;
-    const aoaEl = this.q('#kpi-aoa-u');
-    aoaEl.textContent = `AoA ${f.telemetry.max_aoa_deg.toFixed(0)}°`;
-    aoaEl.className = f.telemetry.max_aoa_deg > 28 ? 'danger-text' : (f.telemetry.max_aoa_deg > 22 ? 'warn-text' : '');
-
-    const pwrEl = this.q('#kpi-pwr');
-    pwrEl.textContent = f.telemetry.power_W.toFixed(1);
-    pwrEl.className = f.telemetry.power_W > 18 ? 'warn-text' : '';
-
-    const lwVal = f.telemetry.lift_total_N / Math.max(0.1, f.telemetry.weight_N);
-    const lwEl = this.q('#kpi-lw');
-    lwEl.textContent = lwVal.toFixed(2);
-    lwEl.className = (lwVal >= 0.85 && lwVal <= 1.25) ? 'ok-text' : (lwVal < 0.6 ? 'danger-text' : 'warn-text');
-
-    // Real-time 4-Wing Topology Card
-    this.q('#rd-wing-dphi').textContent = `ΔΦ ${Math.round(f.dphi_actual_deg)}° · 尾腹 ${fmtSigned(f.abd_act_deg[0] ?? 0, 0)}°/${fmtSigned(f.abd_act_deg[1] ?? 0, 0)}°`;
-    const wingStall = [false, false, false, false];
-    if (f.strips) {
-      for (const s of f.strips) {
-        if (s.st && s.w >= 0 && s.w < 4) wingStall[s.w] = true;
-      }
-    }
-    for (let wi = 0; wi < 4; wi++) {
-      const th = f.theta_act_deg[wi] ?? 0;
-      const hPct = Math.round((f.servo_health[wi] ?? 1) * 100);
-      const bm = f.structural.root_bending_Nm[wi] ?? 0;
-      const cell = this.q(`#rd-wc-${wi}`);
-      cell.classList.toggle('stalled', wingStall[wi]);
-      cell.classList.toggle('faulted', hPct < 95);
-      this.q(`#rd-wth-${wi}`).textContent = `${fmtSigned(th, 1)}°`;
-      this.q(`#rd-wbm-${wi}`).textContent = `${bm.toFixed(2)} N·m`;
-      const hpEl = this.q(`#rd-whp-${wi}`);
-      hpEl.textContent = wingStall[wi] ? 'STALL' : `${hPct}%`;
-      hpEl.className = wingStall[wi] || hPct < 95 ? 'danger-text' : 'ok-text';
-      const hb = this.q(`#rd-whb-${wi}`);
-      hb.style.width = `${hPct}%`;
-      hb.className = `meter-fill ${hPct < 70 ? 'danger' : (hPct < 95 ? 'warn' : 'ok')}`;
-    }
-
-    this.q('#rd-rc-bus-tag').textContent = `${f.rc.source.toUpperCase()} · RSSI ${f.rc.rssi_pct}%`;
-
-    this.q('#rd-lift-val').textContent = `${f.telemetry.lift_total_N.toFixed(2)} N`;
-    this.q('#rd-lf').textContent = f.telemetry.lift_fore_N.toFixed(2);
-    this.q('#rd-lh').textContent = f.telemetry.lift_hind_N.toFixed(2);
-    this.q('#rd-rec').textContent = fmtSigned(f.physics.recoil_y_N, 2);
-    this.q('#rd-st').textContent = `${Math.round(f.telemetry.stall_ratio * 100)}%`;
-
-    this.q('#rd-alpha-tag').textContent = `α_RL ${f.alpha_rl.toFixed(2)}`;
-
-    // Live RMA Estimator (updates both collapsed 1-line summary AND expanded table)
-    if (f.rma) {
-      const minHe = Math.min(...f.rma.health_est);
-      this.q('#rd-rma-brief').textContent = f.rma.available
-        ? `Wx${fmtSigned(f.rma.wind_est_mps[0], 1)} · Tw${f.rma.tw_est.toFixed(2)} · H${Math.round(minHe * 100)}%`
-        : '未加载';
-
-      this.q('#rma-wx-e').textContent = f.rma.available ? fmtSigned(f.rma.wind_est_mps[0], 2) : '—';
-      this.q('#rma-wx-t').textContent = fmtSigned(f.rma.wind_true_mps[0], 2);
-      this.q('#rma-wz-e').textContent = f.rma.available ? fmtSigned(f.rma.wind_est_mps[2], 2) : '—';
-      this.q('#rma-wz-t').textContent = fmtSigned(f.rma.wind_true_mps[2], 2);
-      this.q('#rma-tw-e').textContent = f.rma.available ? f.rma.tw_est.toFixed(2) : '—';
-      this.q('#rma-tw-t').textContent = f.rma.tw_true.toFixed(2);
-
-      for (let i = 0; i < 4; i++) {
-        const he = f.rma.available ? (f.rma.health_est[i] ?? 1) : 0;
-        const ht = f.rma.health_true[i] ?? 1;
-        this.q(`#rma-h-txt-${i}`).textContent = f.rma.available ? `${Math.round(he * 100)}%` : '—';
-        const bar = this.q(`#rma-h-bar-${i}`);
-        bar.style.width = `${Math.round(he * 100)}%`;
-        bar.className = `meter-fill ${he < 0.7 ? 'danger' : 'accent'}`;
-        this.q(`#rma-h-mk-${i}`).style.left = `${Math.max(2, Math.min(98, Math.round(ht * 100)))}%`;
+    if (this.rcBusSec.hidden === showRc) {
+      this.rcBusSec.hidden = !showRc;
+      if (showRc) {
+        window.requestAnimationFrame(() => this.resizeScopes());
       }
     }
 
-    // Tab 2: Powertrain
-    const pw = f.powertrain;
-    const infBatt = Boolean(f.session?.infinite_battery);
-    this.q<HTMLInputElement>('#rd-batt-inf').checked = infBatt;
-    this.q('#af-soc').textContent = infBatt ? '∞ (100%)' : `${pw.soc_pct.toFixed(1)}%`;
-    const socBar = this.q('#af-soc-bar');
-    socBar.style.width = `${Math.max(0, Math.min(100, pw.soc_pct))}%`;
-    socBar.className = `meter-fill ${pw.low_voltage ? 'danger' : (pw.soc_pct < 30 ? 'warn' : 'ok')}`;
-    this.q('#af-volt').textContent = `${pw.voltage_V.toFixed(2)} V`;
-    this.q('#af-volt').className = `mono-val ${pw.low_voltage ? 'danger-text' : ''}`;
-    this.q('#af-curr').textContent = `${pw.current_A.toFixed(2)} A · ${pw.elec_power_W.toFixed(1)} W`;
-    this.q('#af-temp').textContent = `${pw.motor_temp_C.toFixed(1)} °C`;
-    this.q('#af-end').textContent = `${pw.mah_used.toFixed(1)} mAh · ${pw.endurance_min.toFixed(1)} min`;
+    const vis = this.getScopeVisibility(f);
+    // Always record live force sample into O(1) ring buffer; only rasterize currently visible canvases
+    this.scopes.pushAndDraw(f, this.store.expSummary?.uvlm?.cruise_sweep ?? null, isReplay ? (replaySlice ?? [f]) : null, vis);
 
-    // Tab 2: Structural
-    const st = f.structural;
-    this.q('#af-load-pct').textContent = `${st.root_load_pct.toFixed(0)}% 极限`;
-    const loadBar = this.q('#af-load-bar');
-    loadBar.style.width = `${Math.min(100, st.root_load_pct)}%`;
-    loadBar.className = `meter-fill ${st.root_load_pct > 85 ? 'danger' : (st.root_load_pct > 60 ? 'warn' : 'ok')}`;
-    this.q('#af-bf').textContent = `${st.root_bending_Nm[0].toFixed(3)} / ${st.root_bending_Nm[1].toFixed(3)} N·m`;
-    this.q('#af-bh').textContent = `${st.root_bending_Nm[2].toFixed(3)} / ${st.root_bending_Nm[3].toFixed(3)} N·m`;
-    this.q('#af-flex').textContent = `${st.wing_bend_deg[0].toFixed(1)}° / ${st.wing_bend_deg[2].toFixed(1)}°`;
-    const minH = Math.min(...f.servo_health);
-    const hEl = this.q('#af-health');
-    hEl.textContent = minH < 0.95 ? `单翼降效 (${Math.round(minH * 100)}%)` : '100% 正常';
-    hEl.className = `mono-val ${minH < 0.95 ? 'danger-text' : 'ok-text'}`;
+    if (this.store.rightCollapsed || this.store.zenMode) return;
 
-    // Tab 2: Anti-Aliased IMU
-    const sn = f.sensors;
-    this.q('#af-imu-tag').textContent = sn.noise_on ? '含噪模拟' : '洁净信号';
-    this.q('#imu-g-raw').textContent = sn.gyro_true.map((v) => v.toFixed(2)).join(', ');
-    this.q('#imu-g-flt').textContent = (sn.gyro_filt ?? sn.gyro_true).map((v) => v.toFixed(2)).join(', ');
-    this.q('#imu-g-obs').textContent = sn.gyro_meas.map((v) => v.toFixed(2)).join(', ');
-    this.q('#imu-a-raw').textContent = sn.accel_true.map((v) => v.toFixed(1)).join(', ');
-    this.q('#imu-a-flt').textContent = (sn.accel_filt ?? sn.accel_true).map((v) => v.toFixed(1)).join(', ');
+    const tab = this.store.rightTab;
 
-    if (this.store.ghost && this.store.liveMetrics.n % 10 === 0) {
+    if (tab === 'telemetry') {
+      // Primary Semantic KPIs
+      setText(this.kpiErr, f.telemetry.pos_err_m.toFixed(2));
+      setClass(this.kpiErr, f.telemetry.pos_err_m > 1.2 ? 'danger-text' : (f.telemetry.pos_err_m > 0.45 ? 'warn-text' : 'ok-text'));
+
+      setText(this.kpiAir, f.telemetry.airspeed_mps.toFixed(1));
+      setText(this.kpiFdphi, f.f_act_hz.toFixed(1));
+      setText(this.kpiDphiU, `Hz · ${Math.round(f.dphi_actual_deg)}°`);
+      setText(this.kpiAtt, `${f.euler_deg[0].toFixed(0)}°/${f.euler_deg[1].toFixed(0)}°`);
+      setText(this.kpiAoaU, `α ${f.telemetry.max_aoa_deg.toFixed(0)}°`);
+      setClass(this.kpiAoaU, f.telemetry.max_aoa_deg > 28 ? 'danger-text' : (f.telemetry.max_aoa_deg > 22 ? 'warn-text' : ''));
+
+      setText(this.kpiPwr, f.telemetry.power_W.toFixed(1));
+      setClass(this.kpiPwr, f.telemetry.power_W > 18 ? 'warn-text' : '');
+
+      const lwVal = f.telemetry.lift_total_N / Math.max(0.1, f.telemetry.weight_N);
+      setText(this.kpiLw, lwVal.toFixed(2));
+      setClass(this.kpiLw, (lwVal >= 0.85 && lwVal <= 1.25) ? 'ok-text' : (lwVal < 0.6 ? 'danger-text' : 'warn-text'));
+
+      // Real-time 4-Wing Topology Card (separate STALL tag from servo health %)
+      setText(this.rdWingDphi, `尾腹 ${fmtSigned(f.abd_act_deg[0] ?? 0, 0)}° / ${fmtSigned(f.abd_act_deg[1] ?? 0, 0)}°`);
+      const wingStall = [false, false, false, false];
+      if (f.strips && f.strips.length > 0) {
+        for (let i = 0; i < f.strips.length; i++) {
+          const s = f.strips[i];
+          if (s.st && s.w >= 0 && s.w < 4) wingStall[s.w] = true;
+        }
+      } else if (f.telemetry.stall_ratio > 0.25) {
+        wingStall[0] = wingStall[1] = wingStall[2] = wingStall[3] = true;
+      }
+      for (let wi = 0; wi < 4; wi++) {
+        const th = f.theta_act_deg[wi] ?? 0;
+        const hRatio = Math.max(0, Math.min(1, f.servo_health[wi] ?? 1));
+        const hPct = Math.round(hRatio * 100);
+        const bm = f.structural.root_bending_Nm[wi] ?? 0;
+        const wc = this.wingCells[wi];
+        wc.cell.classList.toggle('stalled', wingStall[wi]);
+        wc.cell.classList.toggle('faulted', hPct < 95);
+        wc.st.hidden = !wingStall[wi];
+        setText(wc.th, `${fmtSigned(th, 1)}°`);
+        setText(wc.bm, `${bm.toFixed(2)} N·m`);
+        setText(wc.hp, `${hPct}%`);
+        setClass(wc.hp, hPct < 95 ? 'danger-text' : 'ok-text');
+        wc.hb.style.transform = `scaleX(${hRatio.toFixed(3)})`;
+        setClass(wc.hb, `meter-fill scale-bar ${hPct < 70 ? 'danger' : (hPct < 95 ? 'warn' : 'ok')}`);
+      }
+
+      if (showRc) {
+        const srcZh = RC_SRC_ZH[f.rc.source] ?? f.rc.source.toUpperCase();
+        setText(this.rcBusTag, `${srcZh} · RSSI ${f.rc.rssi_pct}%`);
+      }
+
+      setText(this.rdLiftVal, `${f.telemetry.lift_total_N.toFixed(2)} N`);
+      setText(this.rdLf, f.telemetry.lift_fore_N.toFixed(2));
+      setText(this.rdLh, f.telemetry.lift_hind_N.toFixed(2));
+      setText(this.rdRec, fmtSigned(f.physics.recoil_y_N, 2));
+      setText(this.rdSt, `${Math.round(f.telemetry.stall_ratio * 100)}%`);
+      setText(this.rdAlphaTag, `α_RL ${f.alpha_rl.toFixed(2)}`);
+
+      if (f.rma) {
+        const minHe = Math.min(...f.rma.health_est);
+        setText(
+          this.rmaBrief,
+          f.rma.available
+            ? `Wx${fmtSigned(f.rma.wind_est_mps[0], 1)} · Tw${f.rma.tw_est.toFixed(2)} · H${Math.round(minHe * 100)}%`
+            : '未加载',
+        );
+        if (this.rmaDrawer.open) {
+          this.syncRmaTable(f);
+        }
+      }
+      return;
+    }
+
+    if (tab === 'airframe') {
+      // Tab 2: Powertrain (unified battery thresholds with TopBar: <15% or lowV danger, <30% warn)
+      const pw = f.powertrain;
+      const infBatt = Boolean(f.session?.infinite_battery);
+      this.rdBattInf.checked = infBatt;
+      setText(this.afSoc, infBatt ? '∞ (100%)' : `${pw.soc_pct.toFixed(1)}%`);
+      const socNorm = Math.max(0, Math.min(1, pw.soc_pct / 100));
+      this.afSocBar.style.transform = `scaleX(${socNorm.toFixed(3)})`;
+      setClass(this.afSocBar, `meter-fill scale-bar ${pw.low_voltage || pw.soc_pct < 15 ? 'danger' : (pw.soc_pct < 30 ? 'warn' : 'ok')}`);
+      setText(this.afVolt, `${pw.voltage_V.toFixed(2)} V`);
+      setClass(this.afVolt, `mono-val ${pw.low_voltage ? 'danger-text' : ''}`);
+      setText(this.afCurr, `${pw.current_A.toFixed(2)} A · ${pw.elec_power_W.toFixed(1)} W`);
+      setText(this.afTemp, `${pw.motor_temp_C.toFixed(1)} °C`);
+      setText(this.afEnd, `${pw.mah_used.toFixed(1)} mAh · ${pw.endurance_min.toFixed(1)} min`);
+
+      // Tab 2: Structural
+      const st = f.structural;
+      setText(this.afLoadPct, `${st.root_load_pct.toFixed(0)}% 极限`);
+      this.afLoadBar.style.transform = `scaleX(${Math.max(0, Math.min(1, st.root_load_pct / 100)).toFixed(3)})`;
+      setClass(this.afLoadBar, `meter-fill scale-bar ${st.root_load_pct > 85 ? 'danger' : (st.root_load_pct > 60 ? 'warn' : 'ok')}`);
+      setText(this.afBf, `${st.root_bending_Nm[0].toFixed(3)} / ${st.root_bending_Nm[1].toFixed(3)} N·m`);
+      setText(this.afBh, `${st.root_bending_Nm[2].toFixed(3)} / ${st.root_bending_Nm[3].toFixed(3)} N·m`);
+      setText(this.afFlex, `${st.wing_bend_deg[0].toFixed(1)}° / ${st.wing_bend_deg[2].toFixed(1)}°`);
+      const minH = Math.min(...f.servo_health);
+      setText(this.afHealth, minH < 0.95 ? `单翼降效 (${Math.round(minH * 100)}%)` : '100% 正常');
+      setClass(this.afHealth, `mono-val ${minH < 0.95 ? 'danger-text' : 'ok-text'}`);
+
+      // Tab 2: Anti-Aliased IMU
+      const sn = f.sensors;
+      setText(this.afImuTag, sn.noise_on ? '含噪模拟' : '洁净信号');
+      const gf = sn.gyro_filt ?? sn.gyro_true;
+      const af = sn.accel_filt ?? sn.accel_true;
+      setText(this.imuGRaw, `${sn.gyro_true[0].toFixed(2)}, ${sn.gyro_true[1].toFixed(2)}, ${sn.gyro_true[2].toFixed(2)}`);
+      setText(this.imuGFlt, `${gf[0].toFixed(2)}, ${gf[1].toFixed(2)}, ${gf[2].toFixed(2)}`);
+      setText(this.imuGObs, `${sn.gyro_meas[0].toFixed(2)}, ${sn.gyro_meas[1].toFixed(2)}, ${sn.gyro_meas[2].toFixed(2)}`);
+      setText(this.imuARaw, `${sn.accel_true[0].toFixed(1)}, ${sn.accel_true[1].toFixed(1)}, ${sn.accel_true[2].toFixed(1)}`);
+      setText(this.imuAFlt, `${af[0].toFixed(1)}, ${af[1].toFixed(1)}, ${af[2].toFixed(1)}`);
+      return;
+    }
+
+    if (tab === 'lab' && this.store.ghost && this.store.liveMetrics.n % 10 === 0) {
       this.syncGhost();
     }
   }

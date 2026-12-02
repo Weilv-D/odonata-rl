@@ -1,4 +1,5 @@
 import type { RCArmState, RCFlightSubMode, RCTelemetry } from '../types';
+import { setText } from './dom';
 
 export interface RCInputPayload {
   type: 'rc_input';
@@ -26,13 +27,28 @@ export interface RCStickVisualRefs {
   keyBadges?: NodeListOf<HTMLElement> | null;
 }
 
+const RC_PREVENT_CODES = new Set([
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+  'PageUp',
+  'PageDown',
+  'Space',
+]);
+
+function applyDeadzone(v: number, dz = 0.08): number {
+  const a = Math.abs(v);
+  if (a <= dz) return 0;
+  return Math.sign(v) * ((a - dz) / (1 - dz));
+}
+
 /**
  * Unified 8-Channel RC Input Controller:
- * - Dynamic gimbal travel automatically computed from actual DOM well/knob geometry (zero hardcoded 30px!)
- * - Independent left/right multi-touch drag state (never clobbers simultaneous dual-stick input)
- * - Smooth exponential keyboard slew ramping for natural, non-twitchy W/A/S/D/Q/E/R/F flight feel
- * - Live SVG deflection vector lines, axis readouts, throttle gauge, and active key highlighting
- * - Gamepad API hot-plug support
+ * - Zero forced synchronous reflows: caches gimbal travel radius on resize/layout change
+ * - Safe key bindings: W/A/S/D/Q/E/R/F (plus ShiftLeft/PageUp climb, KeyC/PageDown descend; never binds Ctrl!)
+ * - Independent left/right multi-touch drag state & GPU-composited transforms
+ * - Smooth exponential keyboard slew ramping + Gamepad deadzone support
  */
 export class RCCockpit {
   public active = false;
@@ -55,18 +71,25 @@ export class RCCockpit {
   private keys = new Set<string>();
   private gamepadName: string | null = null;
   private gamepadActive = false;
+  private gamepadIdleTicks = 0;
   private leftDragging = false;
   private rightDragging = false;
   private onEmit: (payload: RCInputPayload) => void;
   private onGamepadStatus: (name: string | null) => void;
 
   private refs: RCStickVisualRefs | null = null;
-  private lastRendered: { roll: number; pitch: number; throttle: number; yaw: number } = {
-    roll: 0,
-    pitch: 0,
-    throttle: 0.5,
-    yaw: 0,
+  private cachedLeftMaxTravel = 52;
+  private cachedRightMaxTravel = 52;
+  private geomDirty = true;
+  private lastRendered = {
+    roll: Number.NaN,
+    pitch: Number.NaN,
+    throttle: Number.NaN,
+    yaw: Number.NaN,
+    leftDrag: false,
+    rightDrag: false,
   };
+  private wasActive = false;
   private tickTimer: number;
 
   private readonly onKeyDown: (e: KeyboardEvent) => void;
@@ -83,6 +106,7 @@ export class RCCockpit {
     this.onGamepadStatus = onGamepadStatus;
 
     this.onKeyDown = (e: KeyboardEvent) => {
+      if (!this.active) return;
       if (
         e.target instanceof HTMLInputElement
         || e.target instanceof HTMLTextAreaElement
@@ -90,26 +114,23 @@ export class RCCockpit {
       ) {
         return;
       }
-      if (
-        this.active
-        && (e.code === 'ArrowUp' || e.code === 'ArrowDown' || e.code === 'ArrowLeft' || e.code === 'ArrowRight')
-      ) {
+      // Never intercept browser modifier combos (Ctrl+W, Ctrl+R, etc.)
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (RC_PREVENT_CODES.has(e.code)) {
         e.preventDefault();
       }
-      this.keys.add(e.code);
-      this.syncKeyHighlights();
+      if (!this.keys.has(e.code)) {
+        this.keys.add(e.code);
+        this.syncKeyHighlights();
+      }
     };
     this.onKeyUp = (e: KeyboardEvent) => {
-      this.keys.delete(e.code);
-      this.syncKeyHighlights();
+      if (this.keys.delete(e.code)) {
+        this.syncKeyHighlights();
+      }
     };
     this.onBlur = () => {
-      this.keys.clear();
-      this.kRollCur = 0;
-      this.kPitchCur = 0;
-      this.kYawCur = 0;
-      this.kThrCur = 0;
-      this.syncKeyHighlights();
+      this.clearKeyboardState();
     };
     this.onGpConn = (e: GamepadEvent) => {
       this.gamepadName = e.gamepad.id;
@@ -129,6 +150,15 @@ export class RCCockpit {
     this.tickTimer = window.setInterval(() => this.tick(), 33); // 30 Hz RC link
   }
 
+  public clearKeyboardState(): void {
+    this.keys.clear();
+    this.kRollCur = 0;
+    this.kPitchCur = 0;
+    this.kYawCur = 0;
+    this.kThrCur = 0;
+    this.syncKeyHighlights();
+  }
+
   public dispose(): void {
     window.clearInterval(this.tickTimer);
     window.removeEventListener('keydown', this.onKeyDown);
@@ -138,9 +168,9 @@ export class RCCockpit {
     window.removeEventListener('gamepaddisconnected', this.onGpDisc);
   }
 
-  public syncSwitchesFromTelemetry(rc: RCTelemetry): void {
-    // Only sync auxiliary switches when backend source is external (SBUS/CRSF/HIL)
-    if (rc.source === 'sbus' || rc.source === 'crsf' || rc.source === 'hil') {
+  public syncSwitchesFromTelemetry(rc: RCTelemetry, forceSync = false): void {
+    // Sync on external hardware link (SBUS/CRSF/HIL) OR upon entering RC mode so stale UI switches never clobber backend
+    if (forceSync || rc.source === 'sbus' || rc.source === 'crsf' || rc.source === 'hil') {
       this.flightMode = rc.submode;
       this.alphaSwitch = rc.alpha_switch;
       this.dphiDeg = rc.dphi_knob_deg;
@@ -152,14 +182,14 @@ export class RCCockpit {
     this.flightMode = mode;
     if (mode === 'pos_hold') {
       this.vThrottle = 0.5;
-      this.renderKnobs(this.vRoll, this.vPitch, this.vThrottle, this.vYaw);
+      this.renderKnobs(this.vRoll, this.vPitch, this.vThrottle, this.vYaw, true);
     }
     this.emitImmediate();
   }
 
   public centerThrottle(): void {
     this.vThrottle = 0.5;
-    this.renderKnobs(this.vRoll, this.vPitch, this.vThrottle, this.vYaw);
+    this.renderKnobs(this.vRoll, this.vPitch, this.vThrottle, this.vYaw, true);
     this.emitImmediate();
   }
 
@@ -178,9 +208,33 @@ export class RCCockpit {
     this.emitImmediate();
   }
 
+  /** Batch-measure stick geometry once on layout/resize (eliminates per-frame forced reflows). */
   public refreshStickGeometry(): void {
-    const r = this.lastRendered;
-    this.renderKnobs(r.roll, r.pitch, r.throttle, r.yaw);
+    this.geomDirty = true;
+    this.measureStickGeometryIfVisible();
+    if (Number.isFinite(this.lastRendered.roll)) {
+      this.renderKnobs(
+        this.lastRendered.roll,
+        this.lastRendered.pitch,
+        this.lastRendered.throttle,
+        this.lastRendered.yaw,
+        true,
+      );
+    }
+  }
+
+  private measureStickGeometryIfVisible(): boolean {
+    if (!this.refs) return false;
+    const { leftWell, leftKnob, rightWell, rightKnob } = this.refs;
+    const lww = leftWell.clientWidth;
+    const rww = rightWell.clientWidth;
+    if (lww === 0 || rww === 0) return false; // Overlay is hidden -> skip work
+    const lkw = leftKnob.clientWidth || 44;
+    const rkw = rightKnob.clientWidth || 44;
+    this.cachedLeftMaxTravel = Math.max(22, (lww - lkw) * 0.45);
+    this.cachedRightMaxTravel = Math.max(22, (rww - rkw) * 0.45);
+    this.geomDirty = false;
+    return true;
   }
 
   private emitImmediate(): void {
@@ -201,25 +255,21 @@ export class RCCockpit {
 
   public bindVirtualSticks(refs: RCStickVisualRefs): void {
     this.refs = refs;
+    this.geomDirty = true;
     this.setupStickDrag(refs.leftWell, refs.leftKnob, true);
     this.setupStickDrag(refs.rightWell, refs.rightKnob, false);
-    this.renderKnobs(0, 0, 0.5, 0);
-  }
-
-  private computeMaxTravelPx(well: HTMLElement, knob: HTMLElement): number {
-    const ww = well.clientWidth || well.getBoundingClientRect().width || 152;
-    const kw = knob.clientWidth || knob.getBoundingClientRect().width || 44;
-    return Math.max(22, (ww - kw) * 0.45);
+    this.renderKnobs(0, 0, 0.5, 0, true);
   }
 
   private setupStickDrag(well: HTMLElement, knob: HTMLElement, isLeft: boolean): void {
     let pointerId: number | null = null;
+    let cachedRect: DOMRect | null = null;
 
     const update = (ev: PointerEvent) => {
-      const r = well.getBoundingClientRect();
+      const r = cachedRect ?? well.getBoundingClientRect();
       const cx = r.left + r.width * 0.5;
       const cy = r.top + r.height * 0.5;
-      const maxR = this.computeMaxTravelPx(well, knob);
+      const maxR = isLeft ? this.cachedLeftMaxTravel : this.cachedRightMaxTravel;
       let nx = (ev.clientX - cx) / maxR;
       let ny = -(ev.clientY - cy) / maxR;
       const mag = Math.hypot(nx, ny);
@@ -242,6 +292,8 @@ export class RCCockpit {
       ev.preventDefault();
       ev.stopPropagation();
       pointerId = ev.pointerId;
+      this.measureStickGeometryIfVisible();
+      cachedRect = well.getBoundingClientRect();
       if (isLeft) this.leftDragging = true;
       else this.rightDragging = true;
       this.gamepadActive = false;
@@ -260,6 +312,7 @@ export class RCCockpit {
     const end = (ev: PointerEvent) => {
       if (pointerId !== ev.pointerId) return;
       pointerId = null;
+      cachedRect = null;
       if (isLeft) this.leftDragging = false;
       else this.rightDragging = false;
       well.classList.remove('dragging');
@@ -270,7 +323,7 @@ export class RCCockpit {
         this.vRoll = 0;
         this.vPitch = 0;
       }
-      this.renderKnobs(this.vRoll, this.vPitch, this.vThrottle, this.vYaw);
+      this.renderKnobs(this.vRoll, this.vPitch, this.vThrottle, this.vYaw, true);
     };
 
     well.addEventListener('pointerup', end);
@@ -291,17 +344,41 @@ export class RCCockpit {
     });
   }
 
-  private renderKnobs(roll: number, pitch: number, throttle: number, yaw: number): void {
-    this.lastRendered = { roll, pitch, throttle, yaw };
+  private renderKnobs(roll: number, pitch: number, throttle: number, yaw: number, force = false): void {
     if (!this.refs) return;
+    const prev = this.lastRendered;
+    if (
+      !force
+      && Math.abs(roll - prev.roll) < 0.002
+      && Math.abs(pitch - prev.pitch) < 0.002
+      && Math.abs(throttle - prev.throttle) < 0.002
+      && Math.abs(yaw - prev.yaw) < 0.002
+      && this.leftDragging === prev.leftDrag
+      && this.rightDragging === prev.rightDrag
+    ) {
+      return;
+    }
 
-    const { leftWell, leftKnob, leftVec, leftReadout, leftThrFill, rightWell, rightKnob, rightVec, rightReadout } = this.refs;
+    if (this.geomDirty) {
+      if (!this.measureStickGeometryIfVisible()) return;
+    }
 
-    // Left stick: Yaw (-X) & Throttle (+Y)
-    const maxL = this.computeMaxTravelPx(leftWell, leftKnob);
+    this.lastRendered = {
+      roll,
+      pitch,
+      throttle,
+      yaw,
+      leftDrag: this.leftDragging,
+      rightDrag: this.rightDragging,
+    };
+
+    const { leftKnob, leftVec, leftReadout, leftThrFill, rightKnob, rightVec, rightReadout } = this.refs;
+
+    // Left stick: Yaw (-X) & Throttle (+Y) — zero DOM layout reads!
+    const maxL = this.cachedLeftMaxTravel;
     const lx = -yaw * maxL;
     const ly = -(throttle * 2 - 1) * maxL;
-    leftKnob.style.transform = `translate(${lx.toFixed(1)}px, ${ly.toFixed(1)}px)`;
+    leftKnob.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0)`;
     const leftActive = this.leftDragging || Math.abs(yaw) > 0.03 || Math.abs(throttle - 0.5) > 0.03;
     leftKnob.classList.toggle('active', leftActive);
     if (leftVec) {
@@ -312,18 +389,18 @@ export class RCCockpit {
       leftVec.style.opacity = leftActive ? '0.9' : '0.18';
     }
     if (leftThrFill) {
-      leftThrFill.style.height = `${Math.round(throttle * 100)}%`;
+      leftThrFill.style.transform = `scaleY(${Math.max(0, Math.min(1, throttle)).toFixed(3)})`;
     }
     if (leftReadout) {
       const yTxt = yaw >= 0 ? `+${yaw.toFixed(2)}` : yaw.toFixed(2);
-      leftReadout.textContent = `油门 ${Math.round(throttle * 100)}% · 偏航 ${yTxt}`;
+      setText(leftReadout, `油门 ${Math.round(throttle * 100)}% · 偏航 ${yTxt}`);
     }
 
     // Right stick: Roll (+X) & Pitch (+Y)
-    const maxR = this.computeMaxTravelPx(rightWell, rightKnob);
+    const maxR = this.cachedRightMaxTravel;
     const rx = roll * maxR;
     const ry = -pitch * maxR;
-    rightKnob.style.transform = `translate(${rx.toFixed(1)}px, ${ry.toFixed(1)}px)`;
+    rightKnob.style.transform = `translate3d(${rx.toFixed(1)}px, ${ry.toFixed(1)}px, 0)`;
     const rightActive = this.rightDragging || Math.abs(roll) > 0.03 || Math.abs(pitch) > 0.03;
     rightKnob.classList.toggle('active', rightActive);
     if (rightVec) {
@@ -336,7 +413,7 @@ export class RCCockpit {
     if (rightReadout) {
       const pTxt = pitch >= 0 ? `+${pitch.toFixed(2)}` : pitch.toFixed(2);
       const rTxt = roll >= 0 ? `+${roll.toFixed(2)}` : roll.toFixed(2);
-      rightReadout.textContent = `俯仰 ${pTxt} · 滚转 ${rTxt}`;
+      setText(rightReadout, `俯仰 ${pTxt} · 滚转 ${rTxt}`);
     }
   }
 
@@ -348,12 +425,20 @@ export class RCCockpit {
         this.gamepadName = gp.id;
         this.onGamepadStatus(this.gamepadName);
       }
-      const lx = gp.axes[0] ?? 0;
-      const ly = -(gp.axes[1] ?? 0);
-      const rx = gp.axes[2] ?? 0;
-      const ry = -(gp.axes[3] ?? 0);
-      const moved = Math.abs(lx) > 0.06 || Math.abs(ly) > 0.06 || Math.abs(rx) > 0.06 || Math.abs(ry) > 0.06;
-      if (moved) this.gamepadActive = true;
+      const lx = applyDeadzone(gp.axes[0] ?? 0, 0.08);
+      const ly = applyDeadzone(-(gp.axes[1] ?? 0), 0.08);
+      const rx = applyDeadzone(gp.axes[2] ?? 0, 0.08);
+      const ry = applyDeadzone(-(gp.axes[3] ?? 0), 0.08);
+      const moved = lx !== 0 || ly !== 0 || rx !== 0 || ry !== 0;
+      if (moved) {
+        this.gamepadActive = true;
+        this.gamepadIdleTicks = 0;
+      } else if (this.gamepadActive) {
+        this.gamepadIdleTicks += 1;
+        if (this.gamepadIdleTicks > 45) {
+          this.gamepadActive = false;
+        }
+      }
       if (this.gamepadActive && !this.leftDragging && !this.rightDragging) {
         return {
           roll: rx,
@@ -367,7 +452,14 @@ export class RCCockpit {
   }
 
   private tick(): void {
-    if (!this.active) return;
+    if (!this.active) {
+      if (this.wasActive) {
+        this.wasActive = false;
+        this.clearKeyboardState();
+      }
+      return;
+    }
+    this.wasActive = true;
 
     const gp = this.pollGamepad();
     let roll = this.vRoll;
@@ -387,8 +479,9 @@ export class RCCockpit {
     if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) { tRoll -= 1; kbUsed = true; }
     if (this.keys.has('KeyQ')) { tYaw += 1; kbUsed = true; }
     if (this.keys.has('KeyE')) { tYaw -= 1; kbUsed = true; }
-    if (this.keys.has('KeyR') || this.keys.has('ShiftLeft')) { tThr += 1; kbUsed = true; }
-    if (this.keys.has('KeyF') || this.keys.has('ControlLeft')) { tThr -= 1; kbUsed = true; }
+    if (this.keys.has('KeyR') || this.keys.has('ShiftLeft') || this.keys.has('PageUp')) { tThr += 1; kbUsed = true; }
+    // Never bind ControlLeft (prevents Ctrl+W closing browser tab or Ctrl+R reloading!)
+    if (this.keys.has('KeyF') || this.keys.has('KeyC') || this.keys.has('PageDown')) { tThr -= 1; kbUsed = true; }
 
     // Smooth slew for keyboard axes (snappy yet non-jerky)
     const ramp = (cur: number, target: number) => {

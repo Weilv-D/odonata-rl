@@ -12,6 +12,7 @@ function createSoftParticleTexture(): THREE.CanvasTexture {
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, 64, 64);
   const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
   tex.needsUpdate = true;
   return tex;
 }
@@ -110,11 +111,13 @@ export class AirflowVisuals {
   private thermalHelixGroup = new THREE.Group();
 
   // Camera-facing Smooth Flight Trajectory Ribbon + Dashed Ground Track
-  private readonly MAX_TRAIL = 340;
+  public readonly MAX_TRAIL = 360;
   private trailRibbonGeo: THREE.BufferGeometry;
   private trailRibbonMat: THREE.ShaderMaterial;
   private groundTrackGeo: THREE.BufferGeometry;
   private groundTrackLine: THREE.Line;
+  private lastFlapHz = 12;
+  private lastTrailSamples: { x: number; y: number; z: number; color: [number, number, number] }[] = [];
 
   // 4 Refined Translucent Wing-Aggregate Lift & Thrust Vectors (no spiky porcupine clutter)
   private liftVecs: { group: THREE.Group; shaft: THREE.Mesh; head: THREE.Mesh; mat: THREE.MeshBasicMaterial }[] = [];
@@ -303,6 +306,7 @@ export class AirflowVisuals {
       this.groundTrackGeo,
       new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.24 }),
     );
+    this.groundTrackLine.frustumCulled = false;
     this.trailGroup.add(this.groundTrackLine);
     scene.add(this.trailGroup);
 
@@ -382,9 +386,12 @@ export class AirflowVisuals {
     flapHz: number,
     isStall: boolean,
     advance: boolean,
+    dt = 0.025,
   ): void {
     camera.getWorldPosition(this._camPos);
+    this.lastFlapHz = flapHz;
     const flapFade = THREE.MathUtils.clamp(flapHz / 4.0, 0.0, 1.0);
+    const scaleDt = THREE.MathUtils.clamp(dt / 0.025, 0.2, 2.5);
 
     for (let wi = 0; wi < 4; wi++) {
       const rb = this.ribbons[wi];
@@ -393,9 +400,9 @@ export class AirflowVisuals {
         const nextValid = Math.min(rb.pts.length, rb.validCount + 1);
         for (let k = nextValid - 1; k > 0; k--) {
           const prev = rb.pts[k - 1];
-          rb.pts[k].x = prev.x + windWorld[0] * 0.017;
-          rb.pts[k].y = Math.max(0.05, prev.y - 0.016 + windWorld[1] * 0.014);
-          rb.pts[k].z = prev.z + windWorld[2] * 0.017;
+          rb.pts[k].x = prev.x + windWorld[0] * 0.017 * scaleDt;
+          rb.pts[k].y = Math.max(0.05, prev.y + (-0.016 + windWorld[1] * 0.014) * scaleDt);
+          rb.pts[k].z = prev.z + windWorld[2] * 0.017 * scaleDt;
           rb.pts[k].st = prev.st;
         }
         rb.pts[0].x = tip.x;
@@ -476,6 +483,7 @@ export class AirflowVisuals {
     windWorld: [number, number, number],
     simT: number,
     advance: boolean,
+    dt = 0.025,
   ): void {
     camera.getWorldPosition(this._camPos);
     const [px, py, pz] = craftPos;
@@ -504,30 +512,36 @@ export class AirflowVisuals {
     const colArr = this.windGeo.attributes.aColor.array as Float32Array;
     const alpArr = this.windGeo.attributes.aAlpha.array as Float32Array;
 
-    const KEEP_OUT_R = 0.78;
+    const KEEP_OUT_R = 0.82;
+    const scaleDt = THREE.MathUtils.clamp(dt / 0.025, 0.2, 2.5);
 
     for (let i = 0; i < this.WIND_N; i++) {
       const st = this.windStreaks[i];
       if (advance) {
-        const step = 0.022 * st.speedMul;
+        const step = 0.022 * st.speedMul * scaleDt;
         st.x += fx * step;
         st.y += fy * step;
         st.z += fz * step;
       }
 
-      const dx = st.x - px;
-      const dy = st.y - py;
-      const dz = st.z - pz;
-      const dist = Math.hypot(dx, dy, dz);
+      let dx = st.x - px;
+      let dy = st.y - py;
+      let dz = st.z - pz;
+      let dist = Math.hypot(dx, dy, dz);
 
       if (dist > 4.6 || st.y < 0.18 || st.y > py + 3.2) {
-        st.x = px + (Math.random() - 0.5) * 6.4 - nx * 2.4;
-        st.y = Math.max(0.28, py + (Math.random() - 0.5) * 2.8);
-        st.z = pz + (Math.random() - 0.5) * 6.4 - nz * 2.4;
+        // Respawn smoothly upwind inside sphere r <= 4.1m and recompute distance immediately (no flash inside keep-out)
+        st.x = px + (Math.random() - 0.5) * 4.6 - nx * 1.9;
+        st.y = Math.max(0.28, py + (Math.random() - 0.5) * 2.4);
+        st.z = pz + (Math.random() - 0.5) * 4.6 - nz * 1.9;
+        dx = st.x - px;
+        dy = st.y - py;
+        dz = st.z - pz;
+        dist = Math.hypot(dx, dy, dz);
       }
 
       // Smooth keep-out fade around craft so wind streaks NEVER obstruct the dragonfly!
-      const centerClear = THREE.MathUtils.smoothstep(dist, KEEP_OUT_R * 0.75, KEEP_OUT_R * 1.45);
+      const centerClear = THREE.MathUtils.smoothstep(dist, KEEP_OUT_R * 0.85, KEEP_OUT_R * 1.55);
       const outerFade = 1.0 - THREE.MathUtils.smoothstep(dist, 2.8, 4.5);
       const pulse = 0.65 + 0.35 * Math.sin(simT * 2.4 + st.phase);
       const alpha = visFade * centerClear * outerFade * pulse * 0.72;
@@ -579,18 +593,20 @@ export class AirflowVisuals {
     center: [number, number],
     simT: number,
     advance: boolean,
+    dt = 0.025,
   ): void {
     this.thermalGroup.visible = visible;
     if (!visible) return;
     this.thermalGroup.position.set(center[0], 0, center[1]);
     this.thermalUniforms.uTime.value = simT;
     if (advance) {
-      this.thermalHelixGroup.rotation.y += 0.012;
+      const scaleDt = THREE.MathUtils.clamp(dt / 0.025, 0.2, 2.5);
+      this.thermalHelixGroup.rotation.y += 0.012 * scaleDt;
       const pa = this.thermalPartGeo.attributes.position.array as Float32Array;
       for (let i = 0; i < this.thermalParticles.length; i++) {
         const tp = this.thermalParticles[i];
-        tp.y = (tp.y + tp.speed) % 9.2;
-        tp.angle += tp.angVel;
+        tp.y = (tp.y + tp.speed * scaleDt) % 9.2;
+        tp.angle += tp.angVel * scaleDt;
         pa[i * 3] = Math.cos(tp.angle) * tp.radius;
         pa[i * 3 + 1] = tp.y;
         pa[i * 3 + 2] = Math.sin(tp.angle) * tp.radius;
@@ -599,11 +615,21 @@ export class AirflowVisuals {
     }
   }
 
+  public refreshBillboards(camera: THREE.Camera): void {
+    if (this.trailGroup.visible && this.lastTrailSamples.length >= 2) {
+      this.updateFlightTrailRibbon(camera, this.lastTrailSamples, true);
+    }
+    if (this.vortexGroup.visible) {
+      this.updateVortexRibbons(camera, [], [0, 0, 0], this.lastFlapHz, false, false, 0.025);
+    }
+  }
+
   public updateFlightTrailRibbon(
     camera: THREE.Camera,
     samples: { x: number; y: number; z: number; color: [number, number, number] }[],
     show: boolean,
   ): void {
+    this.lastTrailSamples = samples;
     this.trailGroup.visible = show;
     if (!show || samples.length < 2) {
       this.trailRibbonGeo.setDrawRange(0, 0);
@@ -717,12 +743,17 @@ export class AirflowVisuals {
   ): void {
     this.waypointGroup.visible = visible && waypoints.length > 0;
     if (!this.waypointGroup.visible) return;
-    const sig = `${patrol ? 1 : 0}:${activeIdx}:${JSON.stringify(waypoints)}`;
+    let sig = `${patrol ? 1 : 0}:${activeIdx}:${waypoints.length}`;
+    for (let i = 0; i < waypoints.length; i++) {
+      const wp = waypoints[i];
+      sig += `|${wp[0]},${wp[1]},${wp[2]}`;
+    }
     if (sig === this.lastWpSig) return;
     this.lastWpSig = sig;
 
     while (this.waypointGroup.children.length > 0) {
-      const ch = this.waypointGroup.children.pop()!;
+      const ch = this.waypointGroup.children[this.waypointGroup.children.length - 1];
+      this.waypointGroup.remove(ch);
       ch.traverse((o) => {
         const m = o as THREE.Mesh;
         if (m.geometry) m.geometry.dispose();
@@ -756,6 +787,7 @@ export class AirflowVisuals {
         stemGeo,
         new THREE.LineBasicMaterial({ color, transparent: true, opacity: isActive ? 0.45 : 0.22 }),
       );
+      stem.frustumCulled = false;
       g.add(stem);
 
       // Elevated diamond beacon
@@ -768,5 +800,28 @@ export class AirflowVisuals {
 
       this.waypointGroup.add(g);
     });
+  }
+
+  public dispose(): void {
+    while (this.waypointGroup.children.length > 0) {
+      const ch = this.waypointGroup.children[this.waypointGroup.children.length - 1];
+      this.waypointGroup.remove(ch);
+      ch.traverse((o) => {
+        const m = o as THREE.Mesh;
+        if (m.geometry) m.geometry.dispose();
+        if (m.material) {
+          const mats = Array.isArray(m.material) ? m.material : [m.material];
+          for (const mt of mats) mt.dispose();
+        }
+      });
+    }
+    this.vortexMat.dispose();
+    this.windMat.dispose();
+    this.trailRibbonMat.dispose();
+    this.windGeo.dispose();
+    this.thermalPartGeo.dispose();
+    this.trailRibbonGeo.dispose();
+    this.groundTrackGeo.dispose();
+    for (const r of this.ribbons) r.geo.dispose();
   }
 }

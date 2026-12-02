@@ -10,7 +10,7 @@ import type {
 } from '../types';
 import type { RCCockpit } from './RCCockpit';
 import { HudOverlay } from './HudOverlay';
-import { escHtml } from './dom';
+import { escHtml, setClass, setText } from './dom';
 
 export interface ViewportHudCallbacks {
   onSelectCamera: (cam: CameraPreset) => void;
@@ -42,14 +42,19 @@ const TASK_ZH: Record<number, string> = {
   4: '自由包线',
 };
 
+const RC_MODE_ZH: Record<RCFlightSubMode, string> = {
+  pos_hold: '定点悬停',
+  stabilize: '增稳自稳',
+  glide: '无动力滑翔',
+};
+
+function clean0(v: number, d: number): string {
+  return (Math.abs(v) < 0.5 * Math.pow(10, -d) ? 0 : v).toFixed(d);
+}
+
 /**
- * Flight-Test 3D Viewport HUD:
- * - Top-left status chip + wind compass + contextual waypoint hint + debounced annunciators
- * - Top-right enlarged aviation instruments (196px / 248px toggleable) with radar range control & quick close
- * - Ergonomic Mode-2 RC dual-stick cockpit (split-corner default or center-docked, 152px / 188px sticks,
- *   live deflection vector, throttle meter, keycap feedback, CH6 α_RL switch, idle/kill quick-arm prompt)
- * - Two-pill responsive bottom camera & visual layer bar (zero horizontal scroll clipping) + chase recenter pill
- * - Independent left/right edge dock collapse handles + non-intrusive action toast
+ * Flight-Test 3D Viewport HUD with cached DOM refs, unwrapped wind compass,
+ * replay-safe annunciators, and collision-free responsive layout.
  */
 export class ViewportHud {
   private el: HTMLElement;
@@ -61,6 +66,45 @@ export class ViewportHud {
 
   private lastAlertSig = '';
   private toastTimer: number | null = null;
+  private toastHideTimer: number | null = null;
+  private lastInstVis = false;
+  private lastInstSize: string = 'md';
+  private lastWindAngDeg: number | null = null;
+
+  // Cached DOM references (zero per-frame querySelector overhead)
+  private btnToggleL!: HTMLButtonElement;
+  private btnToggleR!: HTMLButtonElement;
+  private vpTask!: HTMLElement;
+  private vpEnv!: HTMLElement;
+  private vpClock!: HTMLElement;
+  private vpAlt!: HTMLElement;
+  private vpIas!: HTMLElement;
+  private vpPose!: HTMLElement;
+  private vpWind!: HTMLElement;
+  private vpWindSvg!: HTMLElement;
+  private vpWpTip!: HTMLElement;
+  private vpWpTipTxt!: HTMLElement;
+  private vpAnnuncRail!: HTMLElement;
+  private vpToast!: HTMLElement;
+  private vpEventCard!: HTMLElement;
+  private vpInstruments!: HTMLElement;
+  private vpRadarRng!: HTMLButtonElement;
+  private vpInstSize!: HTMLButtonElement;
+  private vpRcRestore!: HTMLButtonElement;
+  private vpRcOverlay!: HTMLElement;
+  private rcOvLcd!: HTMLElement;
+  private rcOvLayout!: HTMLButtonElement;
+  private rcOvSize!: HTMLButtonElement;
+  private rcSafetyBanner!: HTMLElement;
+  private rcSafetyTxt!: HTMLElement;
+  private rcSafetyFix!: HTMLButtonElement;
+  private vpRecenter!: HTMLButtonElement;
+  private vpTrailCol!: HTMLSelectElement;
+  private camBtns!: NodeListOf<HTMLButtonElement>;
+  private layerBtns!: NodeListOf<HTMLButtonElement>;
+  private ovRcmBtns!: NodeListOf<HTMLButtonElement>;
+  private ovAlphaBtns!: NodeListOf<HTMLButtonElement>;
+  private ovArmBtns!: NodeListOf<HTMLButtonElement>;
 
   constructor(
     viewportEl: HTMLElement,
@@ -80,6 +124,7 @@ export class ViewportHud {
 
   public dispose(): void {
     if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
+    if (this.toastHideTimer !== null) window.clearTimeout(this.toastHideTimer);
     this.overlay.dispose();
   }
 
@@ -106,7 +151,7 @@ export class ViewportHud {
             <span class="chip-sep"></span>
             <span class="chip-metric"><em>IAS</em> <b id="vp-ias">0.0m/s</b></span>
             <span class="chip-sep"></span>
-            <span class="chip-metric" title="机体系坐标 (X, Z)"><em>XZ</em> <b id="vp-pose">0.0, 0.0</b></span>
+            <span class="chip-metric" title="世界系坐标 (X, Z) 单位 m"><em>XZ</em> <b id="vp-pose">0.0, 0.0</b></span>
             <span class="chip-sep"></span>
             <span class="wind-compass" title="当前来流风向与风速">
               <svg class="wind-arrow-svg" id="vp-wind-svg" viewBox="0 0 16 16" aria-hidden="true">
@@ -148,7 +193,7 @@ export class ViewportHud {
             <canvas id="vp-horizon-cv"></canvas>
           </div>
           <div class="inst-card oled-cavity radar" title="点击指派 3D 航点 (Shift+点击追加，滚轮缩放量程)">
-            <span class="inst-badge">航点雷达</span>
+            <span class="inst-badge corner">航点雷达</span>
             <canvas id="vp-radar-cv"></canvas>
           </div>
         </div>
@@ -170,7 +215,7 @@ export class ViewportHud {
           <div class="rc-gimbal-wrap">
             <div class="rc-thr-meter" title="油门通道 CH3">
               <div class="rc-thr-midline"></div>
-              <div class="rc-thr-fill" id="rc-thr-fill" style="height:50%"></div>
+              <div class="rc-thr-fill" id="rc-thr-fill" style="transform:scaleY(0.5)"></div>
             </div>
             <div class="gimbal-well" id="rc-stick-l" title="拖拽控制油门与偏航；双击油门回中">
               <svg class="gimbal-svg" viewBox="0 0 100 100" aria-hidden="true">
@@ -180,8 +225,8 @@ export class ViewportHud {
                 <line x1="8" y1="50" x2="92" y2="50" class="g-axis"/>
                 <line x1="50" y1="50" x2="50" y2="50" class="g-vec" id="rc-vec-l"/>
               </svg>
-              <span class="g-key top" data-rc-key="KeyR,ShiftLeft">R ↑</span>
-              <span class="g-key bot" data-rc-key="KeyF,ControlLeft">F ↓</span>
+              <span class="g-key top" data-rc-key="KeyR,ShiftLeft,PageUp">R ↑</span>
+              <span class="g-key bot" data-rc-key="KeyF,KeyC,PageDown">F ↓</span>
               <span class="g-key lft" data-rc-key="KeyQ">Q ↺</span>
               <span class="g-key rgt" data-rc-key="KeyE">E ↻</span>
               <div class="gimbal-knob" id="rc-knob-l"><span class="knob-core"></span></div>
@@ -193,7 +238,7 @@ export class ViewportHud {
         <!-- Center RC Telemetry & Quick-Switch Console -->
         <div class="rc-center-hub">
           <div class="rc-hub-top">
-            <div class="rc-readout oled-cavity" id="rc-ov-lcd">POS-HOLD · α=1.0 · ARMED</div>
+            <div class="rc-readout oled-cavity" id="rc-ov-lcd">定点悬停 · α=1.00 · 已解锁</div>
             <div class="rc-hub-tools">
               <button class="inst-mini-btn" id="rc-ov-layout" title="切换左右分体 / 底部居中布局">居中</button>
               <button class="inst-mini-btn" id="rc-ov-size" title="切换摇杆尺寸 (标准 / 加大)">加大</button>
@@ -210,9 +255,9 @@ export class ViewportHud {
             <div class="rc-sw-group">
               <span class="rc-sw-lbl">CH5 模式</span>
               <div class="seg-3 compact">
-                <button class="seg-opt active" data-ov-rcm="pos_hold">POS</button>
-                <button class="seg-opt" data-ov-rcm="stabilize">STAB</button>
-                <button class="seg-opt" data-ov-rcm="glide">GLIDE</button>
+                <button class="seg-opt active" data-ov-rcm="pos_hold">定点</button>
+                <button class="seg-opt" data-ov-rcm="stabilize">增稳</button>
+                <button class="seg-opt" data-ov-rcm="glide">滑翔</button>
               </div>
             </div>
             <div class="rc-sw-group">
@@ -226,9 +271,9 @@ export class ViewportHud {
             <div class="rc-sw-group">
               <span class="rc-sw-lbl">CH8 安全</span>
               <div class="seg-3 compact">
-                <button class="seg-opt danger-opt" data-ov-arm="kill">KILL</button>
-                <button class="seg-opt active" data-ov-arm="armed">ARM</button>
-                <button class="seg-opt" data-ov-arm="rth">RTH</button>
+                <button class="seg-opt danger-opt" data-ov-arm="kill">停机</button>
+                <button class="seg-opt active" data-ov-arm="armed">解锁</button>
+                <button class="seg-opt" data-ov-arm="rth">返航</button>
               </div>
             </div>
           </div>
@@ -292,13 +337,47 @@ export class ViewportHud {
     `;
     this.el.insertAdjacentHTML('beforeend', html);
 
+    this.btnToggleL = this.q<HTMLButtonElement>('#vp-toggle-left');
+    this.btnToggleR = this.q<HTMLButtonElement>('#vp-toggle-right');
+    this.vpTask = this.q('#vp-task');
+    this.vpEnv = this.q('#vp-env');
+    this.vpClock = this.q('#vp-clock');
+    this.vpAlt = this.q('#vp-alt');
+    this.vpIas = this.q('#vp-ias');
+    this.vpPose = this.q('#vp-pose');
+    this.vpWind = this.q('#vp-wind');
+    this.vpWindSvg = this.q('#vp-wind-svg');
+    this.vpWpTip = this.q('#vp-wp-tip');
+    this.vpWpTipTxt = this.q('#vp-wp-tip-txt');
+    this.vpAnnuncRail = this.q('#vp-annunc-rail');
+    this.vpToast = this.q('#vp-toast');
+    this.vpEventCard = this.q('#vp-event-card');
+    this.vpInstruments = this.q('#vp-instruments');
+    this.vpRadarRng = this.q<HTMLButtonElement>('#vp-radar-rng');
+    this.vpInstSize = this.q<HTMLButtonElement>('#vp-inst-size');
+    this.vpRcRestore = this.q<HTMLButtonElement>('#vp-rc-restore');
+    this.vpRcOverlay = this.q('#vp-rc-overlay');
+    this.rcOvLcd = this.q('#rc-ov-lcd');
+    this.rcOvLayout = this.q<HTMLButtonElement>('#rc-ov-layout');
+    this.rcOvSize = this.q<HTMLButtonElement>('#rc-ov-size');
+    this.rcSafetyBanner = this.q('#rc-safety-banner');
+    this.rcSafetyTxt = this.q('#rc-safety-txt');
+    this.rcSafetyFix = this.q<HTMLButtonElement>('#rc-safety-fix');
+    this.vpRecenter = this.q<HTMLButtonElement>('#vp-recenter');
+    this.vpTrailCol = this.q<HTMLSelectElement>('#vp-trail-col');
+    this.camBtns = this.el.querySelectorAll('#vp-cam-btns .bar-btn');
+    this.layerBtns = this.el.querySelectorAll('.layer-strip .bar-btn');
+    this.ovRcmBtns = this.el.querySelectorAll('[data-ov-rcm]');
+    this.ovAlphaBtns = this.el.querySelectorAll('[data-ov-alpha]');
+    this.ovArmBtns = this.el.querySelectorAll('[data-ov-arm]');
+
     this.overlay = new HudOverlay(
       this.q<HTMLCanvasElement>('#vp-horizon-cv'),
       this.q<HTMLCanvasElement>('#vp-radar-cv'),
     );
     this.overlay.getWaypointAltM = () => this.store.waypointAltM;
     this.overlay.onRadarRangeChange = (rng) => {
-      this.q('#vp-radar-rng').textContent = `±${rng}m`;
+      setText(this.vpRadarRng, `±${rng}m`);
     };
 
     this.rcCockpit.bindVirtualSticks({
@@ -316,43 +395,40 @@ export class ViewportHud {
   }
 
   private bind(): void {
-    // Independent left / right dock collapse handles
-    this.q('#vp-toggle-left').addEventListener('click', () => {
+    this.btnToggleL.addEventListener('click', () => {
       this.store.setUi({ leftCollapsed: !this.store.leftCollapsed });
       this.sound.click();
     });
-    this.q('#vp-toggle-right').addEventListener('click', () => {
+    this.btnToggleR.addEventListener('click', () => {
       this.store.setUi({ rightCollapsed: !this.store.rightCollapsed });
       this.sound.click();
     });
 
-    // Instrument toolbar controls
-    this.q('#vp-radar-rng').addEventListener('click', () => {
+    this.vpRadarRng.addEventListener('click', () => {
       const rng = this.overlay.cycleRadarRange();
       this.store.showToast(`雷达量程切换至 ±${rng} m`, 'info');
       this.sound.click();
     });
-    this.q('#vp-inst-size').addEventListener('click', () => {
+    this.vpInstSize.addEventListener('click', () => {
       const next = this.store.instrumentSize === 'md' ? 'lg' : 'md';
       this.store.setUi({ instrumentSize: next });
-      this.store.showToast(next === 'lg' ? '仪表盘已切换至大屏模式 (248px)' : '仪表盘已切换至标准模式 (196px)', 'info');
+      this.store.showToast(next === 'lg' ? '仪表盘已切换至大屏模式' : '仪表盘已切换至标准模式', 'info');
       this.sound.click();
     });
     this.q('#vp-inst-close').addEventListener('click', () => {
       this.cb.onToggleLayer('instruments');
     });
 
-    // Camera & layer bar
-    this.el.querySelectorAll<HTMLButtonElement>('#vp-cam-btns .bar-btn').forEach((btn) => {
+    this.camBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
         this.cb.onSelectCamera(btn.dataset.cam as CameraPreset);
       });
     });
-    this.q('#vp-recenter').addEventListener('click', () => {
+    this.vpRecenter.addEventListener('click', () => {
       this.cb.onRecenterCamera();
     });
 
-    this.el.querySelectorAll<HTMLButtonElement>('.layer-strip .bar-btn').forEach((btn) => {
+    this.layerBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
         this.cb.onToggleLayer(
           btn.dataset.layer as 'vectors' | 'wind' | 'vortex' | 'cpMap' | 'trails' | 'refPath' | 'instruments',
@@ -360,13 +436,11 @@ export class ViewportHud {
       });
     });
 
-    const selCol = this.q<HTMLSelectElement>('#vp-trail-col');
-    selCol.addEventListener('change', () => {
-      this.cb.onTrailColorChange(selCol.value as TrailColorMode);
+    this.vpTrailCol.addEventListener('change', () => {
+      this.cb.onTrailColorChange(this.vpTrailCol.value as TrailColorMode);
     });
 
-    // RC Cockpit controls
-    this.q('#vp-rc-restore').addEventListener('click', () => {
+    this.vpRcRestore.addEventListener('click', () => {
       this.store.setUi({ showRcOverlay: true });
       this.sound.click();
     });
@@ -374,16 +448,16 @@ export class ViewportHud {
       this.store.setUi({ showRcOverlay: false });
       this.sound.click();
     });
-    this.q('#rc-ov-layout').addEventListener('click', () => {
+    this.rcOvLayout.addEventListener('click', () => {
       const next = this.store.rcLayout === 'split' ? 'docked' : 'split';
       this.store.setUi({ rcLayout: next });
       this.store.showToast(next === 'split' ? '摇杆已切换至左右分体悬浮' : '摇杆已切换至底部居中联体', 'info');
       this.sound.click();
     });
-    this.q('#rc-ov-size').addEventListener('click', () => {
+    this.rcOvSize.addEventListener('click', () => {
       const next = this.store.rcStickSize === 'md' ? 'lg' : 'md';
       this.store.setUi({ rcStickSize: next });
-      this.store.showToast(next === 'lg' ? '遥控摇杆已切换至加大尺寸 (188px)' : '遥控摇杆已切换至标准尺寸 (152px)', 'info');
+      this.store.showToast(next === 'lg' ? '遥控摇杆已切换至加大尺寸' : '遥控摇杆已切换至标准尺寸', 'info');
       this.sound.click();
     });
     this.q('#rc-thr-mid').addEventListener('click', () => {
@@ -391,28 +465,33 @@ export class ViewportHud {
       this.store.showToast('油门已回中 (50%)', 'info');
       this.sound.click();
     });
-    this.q('#rc-safety-fix').addEventListener('click', () => {
+    this.rcSafetyFix.addEventListener('click', () => {
       const f = this.store.activeFrame;
-      if (f?.rc.arm_state === 'kill') {
+      const wasKilled = f?.rc.arm_state === 'kill';
+      const needsTakeoff = f?.flight_phase === 'IDLE' || f?.flight_phase === 'CRASHED';
+      if (wasKilled) {
         this.rcCockpit.setArmState('armed');
       }
-      if (f?.flight_phase === 'IDLE' || f?.flight_phase === 'CRASHED') {
+      if (needsTakeoff) {
         this.cb.onFlightAction('takeoff');
       }
-      this.store.showToast('已解锁并执行起飞', 'ok');
+      this.store.showToast(
+        needsTakeoff ? (wasKilled ? '已解锁并执行起飞' : '已执行自动起飞') : '已解锁电机，可推杆飞行',
+        'ok',
+      );
       this.sound.click(true);
     });
 
-    this.el.querySelectorAll<HTMLButtonElement>('[data-ov-rcm]').forEach((btn) => {
+    this.ovRcmBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
         const m = btn.dataset.ovRcm as RCFlightSubMode;
         this.rcCockpit.setFlightMode(m);
-        this.store.showToast(`RC 模式切换: ${m.toUpperCase()}`, 'info');
+        this.store.showToast(`RC 模式切换: ${RC_MODE_ZH[m]}`, 'info');
         this.sound.click();
       });
     });
 
-    this.el.querySelectorAll<HTMLButtonElement>('[data-ov-alpha]').forEach((btn) => {
+    this.ovAlphaBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
         const v = Number(btn.dataset.ovAlpha);
         this.cb.onSetRcAlpha(v);
@@ -421,16 +500,17 @@ export class ViewportHud {
       });
     });
 
-    this.el.querySelectorAll<HTMLButtonElement>('[data-ov-arm]').forEach((btn) => {
+    this.ovArmBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
         const arm = btn.dataset.ovArm as RCArmState;
         this.rcCockpit.setArmState(arm);
-        this.store.showToast(`CH8 状态: ${arm.toUpperCase()}`, arm === 'kill' ? 'warn' : 'info');
+        const lbl = arm === 'kill' ? '停机锁定 (KILL)' : (arm === 'rth' ? '自动返航 (RTH)' : '电机解锁 (ARMED)');
+        this.store.showToast(`CH8 状态: ${lbl}`, arm === 'kill' ? 'warn' : 'info');
         this.sound.click(true);
       });
     });
 
-    this.q('#vp-event-card').addEventListener('click', (ev) => {
+    this.vpEventCard.addEventListener('click', (ev) => {
       const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-ev-act]');
       if (!btn) return;
       const act = btn.dataset.evAct;
@@ -445,56 +525,60 @@ export class ViewportHud {
 
   public syncToast(): void {
     const t = this.store.toast;
-    const el = this.q('#vp-toast');
+    const el = this.vpToast;
+    if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
+    if (this.toastHideTimer !== null) window.clearTimeout(this.toastHideTimer);
     if (!t) {
+      el.classList.remove('show');
       el.hidden = true;
       return;
     }
-    el.textContent = t.text;
-    el.className = `vp-toast ${t.tone} show`;
+    setText(el, t.text);
+    el.className = `vp-toast ${t.tone}`;
     el.hidden = false;
-    if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
+    window.requestAnimationFrame(() => {
+      el.classList.add('show');
+    });
     this.toastTimer = window.setTimeout(() => {
       el.classList.remove('show');
-      window.setTimeout(() => {
+      this.toastHideTimer = window.setTimeout(() => {
         if (!el.classList.contains('show')) el.hidden = true;
       }, 220);
     }, 2100);
   }
 
   public syncUi(): void {
-    // Edge dock handles
-    const btnL = this.q('#vp-toggle-left');
-    const btnR = this.q('#vp-toggle-right');
-    btnL.textContent = this.store.leftCollapsed ? '▸' : '◂';
-    btnL.classList.toggle('collapsed', this.store.leftCollapsed);
-    btnR.textContent = this.store.rightCollapsed ? '◂' : '▸';
-    btnR.classList.toggle('collapsed', this.store.rightCollapsed);
+    setText(this.btnToggleL, this.store.leftCollapsed ? '▸' : '◂');
+    this.btnToggleL.classList.toggle('collapsed', this.store.leftCollapsed);
+    setText(this.btnToggleR, this.store.rightCollapsed ? '◂' : '▸');
+    this.btnToggleR.classList.toggle('collapsed', this.store.rightCollapsed);
 
-    // Camera buttons & recenter pill
-    this.el.querySelectorAll<HTMLButtonElement>('#vp-cam-btns .bar-btn').forEach((b) => {
+    this.camBtns.forEach((b) => {
       b.classList.toggle('active', b.dataset.cam === this.store.cameraPreset);
     });
     const showRecenter = this.store.cameraPreset === 'chase' && this.store.cameraUserOrbiting;
-    this.q('#vp-recenter').hidden = !showRecenter;
+    this.vpRecenter.hidden = !showRecenter;
 
-    // Layer buttons
     const layers = this.store.layers;
-    this.el.querySelectorAll<HTMLButtonElement>('.layer-strip .bar-btn').forEach((b) => {
+    this.layerBtns.forEach((b) => {
       const k = b.dataset.layer as keyof typeof layers;
       b.classList.toggle('active', Boolean(layers[k]));
     });
-    const trailSel = this.q<HTMLSelectElement>('#vp-trail-col');
-    trailSel.value = layers.trailColor;
-    trailSel.hidden = !layers.trails;
+    if (this.vpTrailCol.value !== layers.trailColor) {
+      this.vpTrailCol.value = layers.trailColor;
+    }
+    this.vpTrailCol.hidden = !layers.trails;
 
-    // Instruments container size & visibility
-    const instEl = this.q('#vp-instruments');
-    instEl.hidden = !layers.instruments;
-    instEl.classList.toggle('size-md', this.store.instrumentSize === 'md');
-    instEl.classList.toggle('size-lg', this.store.instrumentSize === 'lg');
-    this.q('#vp-inst-size').textContent = this.store.instrumentSize === 'lg' ? '标准' : '放大';
-    if (layers.instruments) {
+    // Instruments container size & visibility (only trigger canvas resize when visibility or size actually changed)
+    const instChanged = layers.instruments !== this.lastInstVis || this.store.instrumentSize !== this.lastInstSize;
+    this.lastInstVis = layers.instruments;
+    this.lastInstSize = this.store.instrumentSize;
+
+    this.vpInstruments.hidden = !layers.instruments;
+    this.vpInstruments.classList.toggle('size-md', this.store.instrumentSize === 'md');
+    this.vpInstruments.classList.toggle('size-lg', this.store.instrumentSize === 'lg');
+    setText(this.vpInstSize, this.store.instrumentSize === 'lg' ? '标准' : '放大');
+    if (layers.instruments && instChanged) {
       window.requestAnimationFrame(() => {
         this.overlay.resize();
         const f = this.store.activeFrame;
@@ -504,51 +588,49 @@ export class ViewportHud {
 
     // Waypoint contextual hint
     const pm = this.store.primaryMode;
-    const wpTip = this.q('#vp-wp-tip');
-    wpTip.hidden = pm !== 'waypoint';
+    this.vpWpTip.hidden = pm !== 'waypoint';
     if (pm === 'waypoint') {
       const modeTxt = this.store.waypointClickMode === 'append' ? '追加巡航点' : '单点直飞';
-      this.q('#vp-wp-tip-txt').textContent = `单击地面或雷达 → ${modeTxt} (Y=${this.store.waypointAltM.toFixed(1)}m) · 拖拽旋转视角`;
+      setText(this.vpWpTipTxt, `单击地面或雷达 → ${modeTxt} (Y=${this.store.waypointAltM.toFixed(1)}m) · 拖拽旋转视角`);
     }
 
     // RC Cockpit layout, size & visibility
     const isRc = this.store.activeFrame?.control_mode === 'rc';
-    const rcOverlay = this.q('#vp-rc-overlay');
     const showRc = Boolean(isRc && this.store.showRcOverlay);
-    rcOverlay.hidden = !showRc;
-    rcOverlay.classList.toggle('layout-split', this.store.rcLayout === 'split');
-    rcOverlay.classList.toggle('layout-docked', this.store.rcLayout === 'docked');
-    rcOverlay.classList.toggle('stick-md', this.store.rcStickSize === 'md');
-    rcOverlay.classList.toggle('stick-lg', this.store.rcStickSize === 'lg');
-    this.q('#rc-ov-layout').textContent = this.store.rcLayout === 'split' ? '居中' : '分体';
-    this.q('#rc-ov-size').textContent = this.store.rcStickSize === 'lg' ? '标准' : '加大';
-    this.q('#vp-rc-restore').hidden = !(isRc && !this.store.showRcOverlay);
+    const prevLayout = this.vpRcOverlay.className;
+    this.vpRcOverlay.hidden = !showRc;
+    this.vpRcOverlay.classList.toggle('layout-split', this.store.rcLayout === 'split');
+    this.vpRcOverlay.classList.toggle('layout-docked', this.store.rcLayout === 'docked');
+    this.vpRcOverlay.classList.toggle('stick-md', this.store.rcStickSize === 'md');
+    this.vpRcOverlay.classList.toggle('stick-lg', this.store.rcStickSize === 'lg');
+    setText(this.rcOvLayout, this.store.rcLayout === 'split' ? '居中' : '分体');
+    setText(this.rcOvSize, this.store.rcStickSize === 'lg' ? '标准' : '加大');
+    this.vpRcRestore.hidden = !(isRc && !this.store.showRcOverlay);
 
-    if (showRc) {
+    if (showRc && prevLayout !== this.vpRcOverlay.className) {
       window.requestAnimationFrame(() => this.rcCockpit.refreshStickGeometry());
     }
   }
 
-  public syncFrame(f: SimFrame, liveTrail: [number, number, number][]): void {
+  public syncFrame(f: SimFrame, liveTrail?: [number, number, number][]): void {
     if (f.ref_path) this.overlay.setReferencePath(f.ref_path);
     if (this.store.layers.instruments) {
       this.overlay.draw(f, liveTrail);
     }
 
-    const clean0 = (v: number, d: number) => (Math.abs(v) < 0.5 * Math.pow(10, -d) ? 0 : v).toFixed(d);
-
     let title = TASK_ZH[f.task_id] ?? f.task_name;
-    if (f.control_mode === 'rc') title = `RC · ${f.rc.submode.toUpperCase()}`;
+    if (f.control_mode === 'rc') title = `RC · ${RC_MODE_ZH[f.rc.submode] ?? f.rc.submode.toUpperCase()}`;
     else if (f.control_mode === 'waypoint') title = '航点自主巡航';
     else if (f.control_mode === 'manual') title = '风洞测力台架';
 
-    const alerts = this.store.activeAlerts;
+    // Use visibleAlerts (automatically empty during Replay so live alerts never leak!)
+    const alerts = this.store.visibleAlerts;
     const hasAlert = (id: string) => alerts.some((a) => a.id === id);
 
     let envLabel = '悬停';
     let envCls = 'ok';
     if (this.store.isReplaying) {
-      envLabel = '回放';
+      envLabel = '历史回放';
       envCls = 'info';
     } else if (f.flight_phase === 'CRASHED') {
       envLabel = '坠机暂停';
@@ -582,25 +664,31 @@ export class ViewportHud {
       envCls = 'ok';
     }
 
-    this.q('#vp-task').textContent = title;
-    const envEl = this.q('#vp-env');
-    envEl.textContent = envLabel;
-    envEl.className = `chip-env ${envCls}`;
-    this.q('#vp-clock').textContent = `T+${f.t.toFixed(1)}s`;
-    this.q('#vp-alt').textContent = `${clean0(f.pos[1], 2)}m`;
-    this.q('#vp-ias').textContent = `${f.telemetry.airspeed_mps.toFixed(1)}m/s`;
-    this.q('#vp-pose').textContent = `${clean0(f.pos[0], 1)}, ${clean0(f.pos[2], 1)}`;
+    setText(this.vpTask, title);
+    setText(this.vpEnv, envLabel);
+    setClass(this.vpEnv, `chip-env ${envCls}`);
+    setText(this.vpClock, `T+${f.t.toFixed(1)}s`);
+    setText(this.vpAlt, `${clean0(f.pos[1], 2)}m`);
+    setText(this.vpIas, `${f.telemetry.airspeed_mps.toFixed(1)}m/s`);
+    setText(this.vpPose, `${clean0(f.pos[0], 1)}, ${clean0(f.pos[2], 1)}`);
 
-    // Inline Wind Compass rotation & speed
+    // Inline Wind Compass with continuous unwrapped angle (eliminates 358 deg wrap spin!)
     const wx = f.wind_world[0];
     const wz = f.wind_world[2];
     const wMag = Math.hypot(wx, f.wind_world[1], wz);
-    this.q('#vp-wind').textContent = `${wMag.toFixed(1)} m/s`;
-    const windSvg = this.q('#vp-wind-svg');
-    const windAngDeg = (Math.atan2(-wx, wz) * 180) / Math.PI;
-    windSvg.style.transform = `rotate(${Math.round(windAngDeg)}deg)`;
-    windSvg.style.opacity = wMag > 0.15 ? '1' : '0.3';
-    windSvg.style.color = wMag > 2.4 ? 'var(--warn)' : 'var(--accent)';
+    setText(this.vpWind, `${wMag.toFixed(1)} m/s`);
+    const rawDeg = (Math.atan2(-wx, wz) * 180) / Math.PI;
+    if (this.lastWindAngDeg === null) {
+      this.lastWindAngDeg = rawDeg;
+    } else {
+      let delta = rawDeg - (this.lastWindAngDeg % 360);
+      while (delta > 180) delta -= 360;
+      while (delta < -180) delta += 360;
+      this.lastWindAngDeg += delta;
+    }
+    this.vpWindSvg.style.transform = `rotate(${this.lastWindAngDeg.toFixed(1)}deg)`;
+    this.vpWindSvg.style.opacity = wMag > 0.15 ? '1' : '0.3';
+    this.vpWindSvg.style.color = wMag > 2.4 ? 'var(--warn)' : 'var(--accent)';
 
     // Render debounced annunciators
     const displayAlerts: { key: string; label: string; severity: string }[] = alerts.map((a) => ({
@@ -609,81 +697,89 @@ export class ViewportHud {
       severity: a.severity,
     }));
     if (this.store.isReplaying) {
-      displayAlerts.unshift({ key: 'replay', label: '历史时间轴回放', severity: 'info' });
+      displayAlerts.unshift({ key: 'replay', label: '历史时间轴回放 · 实时控制已暂停', severity: 'info' });
     }
     const sig = displayAlerts.map((a) => `${a.key}:${a.label}`).join('|');
     if (sig !== this.lastAlertSig) {
       this.lastAlertSig = sig;
-      this.q('#vp-annunc-rail').innerHTML = displayAlerts
+      this.vpAnnuncRail.innerHTML = displayAlerts
         .map((a) => `<span class="annunc ${a.severity}">${escHtml(a.label)}</span>`)
         .join('');
     }
 
-    if (hasAlert('failsafe') || hasAlert('stall')) this.sound.alertBeep(true);
-    else if (hasAlert('low_batt')) this.sound.alertBeep(false);
+    if (!this.store.isReplaying) {
+      if (hasAlert('failsafe') || hasAlert('stall')) this.sound.alertBeep(true);
+      else if (hasAlert('low_batt')) this.sound.alertBeep(false);
+    }
 
     // Sync Waypoint contextual tip on mode transitions too
-    const wpTip = this.q('#vp-wp-tip');
     const isWp = f.control_mode === 'waypoint';
-    wpTip.hidden = !isWp;
+    this.vpWpTip.hidden = !isWp;
     if (isWp) {
       const modeTxt = this.store.waypointClickMode === 'append' ? '追加巡航点' : '单点直飞';
-      this.q('#vp-wp-tip-txt').textContent = `单击地面或雷达 → ${modeTxt} (Y=${this.store.waypointAltM.toFixed(1)}m) · 拖拽旋转视角`;
+      setText(this.vpWpTipTxt, `单击地面或雷达 → ${modeTxt} (Y=${this.store.waypointAltM.toFixed(1)}m) · 拖拽旋转视角`);
     }
 
     // Sync RC overlay & safety banner
     const isRc = f.control_mode === 'rc';
     const showRc = isRc && this.store.showRcOverlay;
-    const rcEl = this.q('#vp-rc-overlay');
-    const wasRcHidden = rcEl.hidden;
-    rcEl.hidden = !showRc;
-    this.q('#vp-rc-restore').hidden = !(isRc && !this.store.showRcOverlay);
+    const wasRcHidden = this.vpRcOverlay.hidden;
+    this.vpRcOverlay.hidden = !showRc;
+    this.vpRcRestore.hidden = !(isRc && !this.store.showRcOverlay);
     if (showRc && wasRcHidden) {
       window.requestAnimationFrame(() => this.rcCockpit.refreshStickGeometry());
     }
 
     if (showRc) {
-      const lcd = this.q('#rc-ov-lcd');
-      lcd.textContent = f.rc.failsafe
-        ? 'FAILSAFE · 经典缓降'
-        : `${f.rc.submode.toUpperCase()} · α=${f.alpha_rl.toFixed(2)} · ${f.rc.arm_state.toUpperCase()}`;
-      lcd.classList.toggle('danger-lcd', f.rc.failsafe || f.rc.arm_state === 'kill');
+      const armZh = f.rc.arm_state === 'kill' ? '停机' : (f.rc.arm_state === 'rth' ? '返航' : '解锁');
+      setText(
+        this.rcOvLcd,
+        f.rc.failsafe
+          ? '失控保护 · 经典缓降'
+          : `${RC_MODE_ZH[f.rc.submode] ?? f.rc.submode} · α=${f.alpha_rl.toFixed(2)} · ${armZh}`,
+      );
+      this.rcOvLcd.classList.toggle('danger-lcd', f.rc.failsafe || f.rc.arm_state === 'kill');
 
-      this.el.querySelectorAll<HTMLButtonElement>('[data-ov-rcm]').forEach((b) => {
+      this.ovRcmBtns.forEach((b) => {
         b.classList.toggle('active', b.dataset.ovRcm === f.rc.submode);
       });
-      this.el.querySelectorAll<HTMLButtonElement>('[data-ov-arm]').forEach((b) => {
+      this.ovArmBtns.forEach((b) => {
         b.classList.toggle('active', b.dataset.ovArm === f.rc.arm_state);
       });
       const aSw = f.rc.alpha_switch;
-      this.el.querySelectorAll<HTMLButtonElement>('[data-ov-alpha]').forEach((b) => {
+      this.ovAlphaBtns.forEach((b) => {
         const target = Number(b.dataset.ovAlpha);
         const match = target === 0 ? aSw < 0.25 : (target === 1 ? aSw > 0.75 : (aSw >= 0.25 && aSw <= 0.75));
         b.classList.toggle('active', match);
       });
 
-      const needsAction = f.rc.arm_state === 'kill' || f.flight_phase === 'IDLE';
-      const banner = this.q('#rc-safety-banner');
-      banner.hidden = !needsAction;
+      const needsAction = f.rc.arm_state === 'kill' || f.flight_phase === 'IDLE' || f.flight_phase === 'CRASHED';
+      this.rcSafetyBanner.hidden = !needsAction;
       if (needsAction) {
-        this.q('#rc-safety-txt').textContent = f.rc.arm_state === 'kill'
-          ? 'CH8 处于 KILL 停机态，电机已锁定'
-          : '飞行器地面待命中，请先起飞再推杆';
-        this.q('#rc-safety-fix').textContent = f.rc.arm_state === 'kill' ? '一键解锁' : '一键起飞';
+        if (f.flight_phase === 'CRASHED') {
+          setText(this.rcSafetyTxt, '飞行器已坠机暂停，请先复飞解锁');
+          setText(this.rcSafetyFix, '复飞并解锁');
+        } else if (f.rc.arm_state === 'kill') {
+          setText(this.rcSafetyTxt, 'CH8 处于停机锁定态，电机无输出');
+          setText(this.rcSafetyFix, f.flight_phase === 'IDLE' ? '解锁并起飞' : '一键解锁');
+        } else {
+          setText(this.rcSafetyTxt, '飞行器地面待命中，请先起飞再推杆');
+          setText(this.rcSafetyFix, '一键起飞');
+        }
       }
     }
 
     // Contextual Crash or Timed Benchmark Scorecard card
-    const card = this.q('#vp-event-card');
+    const card = this.vpEventCard;
     const br = f.benchmark_result;
     if (!this.store.isReplaying && br && br.completed) {
-      const sig = `bench:${br.elapsed_s}:${br.survived}:${br.mean_pos_err_m}`;
-      if (card.dataset.sig !== sig || card.hidden) {
-        card.dataset.sig = sig;
+      const sigEv = `bench:${br.elapsed_s}:${br.survived}:${br.mean_pos_err_m}`;
+      if (card.dataset.sig !== sigEv || card.hidden) {
+        card.dataset.sig = sigEv;
         card.hidden = false;
         card.innerHTML = `
           <div class="ev-hdr">
-            <span class="ev-badge ${br.survived ? 'ok' : 'danger'}">${br.survived ? '评测完成 · PASS' : '评测中止 · CRASH'}</span>
+            <span class="ev-badge ${br.survived ? 'ok' : 'danger'}">${br.survived ? '评测完成 · 通过' : '评测中止 · 坠机'}</span>
             <span class="ev-sub">${escHtml(br.task_name)} · ${br.duration_s.toFixed(0)}s</span>
           </div>
           <div class="ev-meta">${escHtml(br.policy_label)} · α_eff = ${br.alpha_rl.toFixed(2)}${br.crash_reason ? ` · ${escHtml(br.crash_reason)}` : ''}</div>
@@ -701,9 +797,9 @@ export class ViewportHud {
         `;
       }
     } else if (!this.store.isReplaying && f.flight_phase === 'CRASHED') {
-      const sig = `crash:${f.crash_reason}:${this.store.recordedFrames.length >= 2 ? 1 : 0}`;
-      if (card.dataset.sig !== sig || card.hidden) {
-        card.dataset.sig = sig;
+      const sigEv = `crash:${f.crash_reason}:${this.store.recordedFrames.length >= 2 ? 1 : 0}`;
+      if (card.dataset.sig !== sigEv || card.hidden) {
+        card.dataset.sig = sigEv;
         card.hidden = false;
         card.innerHTML = `
           <div class="ev-hdr">

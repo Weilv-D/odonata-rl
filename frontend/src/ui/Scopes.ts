@@ -1,21 +1,53 @@
 import type { SimFrame, UVLMSweepPoint } from '../types';
 
-/** Precision flat-surface telemetry oscilloscopes with ResizeObserver & crisp readable typography. */
-export class ScopesRenderer {
-  private forceCanvas: HTMLCanvasElement;
-  private resCanvas: HTMLCanvasElement;
-  private rcCanvas: HTMLCanvasElement;
-  private uvlmCanvas: HTMLCanvasElement;
+export interface ScopeVisibility {
+  force: boolean;
+  residual: boolean;
+  rc: boolean;
+  uvlm: boolean;
+}
 
-  private histTotal: number[] = [];
-  private histFore: number[] = [];
-  private histHind: number[] = [];
-  private histRecoil: number[] = [];
+const RES_LABELS = ['Δf', 'ΔΦ', 'θFL', 'θFR', 'θHL', 'θHR', 'AbP', 'AbY'] as const;
+const RC_NAMES = ['CH1 ROL', 'CH2 PIT', 'CH3 THR', 'CH4 YAW', 'CH5 MOD', 'CH6 αRL', 'CH7 ΔΦ ', 'CH8 ARM'] as const;
+const DEFAULT_RC_PWM = [1500, 1500, 1500, 1500, 1000, 2000, 1500, 1500];
+
+/** Precision flat-surface telemetry oscilloscopes with ring buffers, visibility gating & cached contexts. */
+export class ScopesRenderer {
+  private readonly forceCanvas: HTMLCanvasElement;
+  private readonly resCanvas: HTMLCanvasElement;
+  private readonly rcCanvas: HTMLCanvasElement;
+  private readonly uvlmCanvas: HTMLCanvasElement;
+  private readonly forceCtx: CanvasRenderingContext2D | null;
+  private readonly resCtx: CanvasRenderingContext2D | null;
+  private readonly rcCtx: CanvasRenderingContext2D | null;
+  private readonly uvlmCtx: CanvasRenderingContext2D | null;
+
   private readonly maxLen = 140;
+  private readonly histTotal: Float32Array;
+  private readonly histFore: Float32Array;
+  private readonly histHind: Float32Array;
+  private readonly histRecoil: Float32Array;
+  private ringHead = 0;
+  private ringCount = 0;
+
+  // Scratch replay buffers (zero per-frame allocations)
+  private readonly repTotal: Float32Array;
+  private readonly repFore: Float32Array;
+  private readonly repHind: Float32Array;
+  private readonly repRecoil: Float32Array;
+
+  // Cached canvas DPR per canvas & UVLM bounds
+  private dpr = 1;
+  private cachedUvlmRef: UVLMSweepPoint[] | null = null;
+  private uvlmLMin = 0;
+  private uvlmLMax = 3;
+  private uvlmRMax = 1;
+  private lastUvlmDPhi = -999;
 
   private lastFrame: SimFrame | null = null;
   private lastUvlm: UVLMSweepPoint[] | null = null;
   private lastReplaySlice: SimFrame[] | null = null;
+  private lastVis: ScopeVisibility = { force: true, residual: false, rc: false, uvlm: false };
   private resizeObserver: ResizeObserver | null = null;
 
   constructor(
@@ -28,13 +60,27 @@ export class ScopesRenderer {
     this.resCanvas = resCanvas;
     this.rcCanvas = rcCanvas;
     this.uvlmCanvas = uvlmCanvas;
+    this.forceCtx = forceCanvas.getContext('2d');
+    this.resCtx = resCanvas.getContext('2d');
+    this.rcCtx = rcCanvas.getContext('2d');
+    this.uvlmCtx = uvlmCanvas.getContext('2d');
+
+    this.histTotal = new Float32Array(this.maxLen);
+    this.histFore = new Float32Array(this.maxLen);
+    this.histHind = new Float32Array(this.maxLen);
+    this.histRecoil = new Float32Array(this.maxLen);
+    this.repTotal = new Float32Array(this.maxLen);
+    this.repFore = new Float32Array(this.maxLen);
+    this.repHind = new Float32Array(this.maxLen);
+    this.repRecoil = new Float32Array(this.maxLen);
+
     this.resize();
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
-        this.resize();
-        if (this.lastFrame) {
-          this.redrawCurrent(this.lastFrame, this.lastUvlm, this.lastReplaySlice);
+        if (this.resize() && this.lastFrame) {
+          this.lastUvlmDPhi = -999;
+          this.redrawCurrent(this.lastFrame, this.lastUvlm, this.lastReplaySlice, this.lastVis);
         }
       });
       for (const cv of [this.forceCanvas, this.resCanvas, this.rcCanvas, this.uvlmCanvas]) {
@@ -48,95 +94,133 @@ export class ScopesRenderer {
     this.resizeObserver = null;
   }
 
-  public resize(): void {
+  /** Batched DOM read-then-write resize (zero interleaved layout reflows). Returns true if any backing store changed. */
+  public resize(): boolean {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    for (const cv of [this.forceCanvas, this.resCanvas, this.rcCanvas, this.uvlmCanvas]) {
-      const r = cv.getBoundingClientRect();
+    const canvases = [this.forceCanvas, this.resCanvas, this.rcCanvas, this.uvlmCanvas];
+    const rects = canvases.map((cv) => cv.getBoundingClientRect());
+    let changed = dpr !== this.dpr;
+    this.dpr = dpr;
+    for (let i = 0; i < canvases.length; i++) {
+      const r = rects[i];
       if (r.width > 0 && r.height > 0) {
         const nw = Math.round(r.width * dpr);
         const nh = Math.round(r.height * dpr);
-        if (cv.width !== nw || cv.height !== nh) {
-          cv.width = nw;
-          cv.height = nh;
+        if (canvases[i].width !== nw || canvases[i].height !== nh) {
+          canvases[i].width = nw;
+          canvases[i].height = nh;
+          changed = true;
         }
       }
     }
+    return changed;
   }
 
   public clearHistory(): void {
-    this.histTotal = [];
-    this.histFore = [];
-    this.histHind = [];
-    this.histRecoil = [];
+    this.ringHead = 0;
+    this.ringCount = 0;
+    this.lastUvlmDPhi = -999;
   }
 
   public pushAndDraw(
     frame: SimFrame,
     uvlmCruise: UVLMSweepPoint[] | null,
     replaySlice: SimFrame[] | null = null,
+    vis: ScopeVisibility = this.lastVis,
   ): void {
     this.lastFrame = frame;
     this.lastUvlm = uvlmCruise;
     this.lastReplaySlice = replaySlice;
+    this.lastVis = vis;
 
-    if (replaySlice !== null) {
-      const slice = replaySlice.slice(-this.maxLen);
-      this.drawForceScope(
-        frame.telemetry.weight_N,
-        slice.map((s) => s.telemetry.lift_total_N),
-        slice.map((s) => s.telemetry.lift_fore_N),
-        slice.map((s) => s.telemetry.lift_hind_N),
-        slice.map((s) => s.physics?.recoil_y_N ?? 0),
-      );
-    } else {
-      this.histTotal.push(frame.telemetry.lift_total_N);
-      this.histFore.push(frame.telemetry.lift_fore_N);
-      this.histHind.push(frame.telemetry.lift_hind_N);
-      this.histRecoil.push(frame.physics?.recoil_y_N ?? 0);
-      if (this.histTotal.length > this.maxLen) {
-        this.histTotal.shift();
-        this.histFore.shift();
-        this.histHind.shift();
-        this.histRecoil.shift();
-      }
-      this.drawForceScope(frame.telemetry.weight_N, this.histTotal, this.histFore, this.histHind, this.histRecoil);
+    // Always push live force sample into O(1) ring buffer so switching tabs shows full history
+    if (replaySlice === null) {
+      this.histTotal[this.ringHead] = frame.telemetry.lift_total_N;
+      this.histFore[this.ringHead] = frame.telemetry.lift_fore_N;
+      this.histHind[this.ringHead] = frame.telemetry.lift_hind_N;
+      this.histRecoil[this.ringHead] = frame.physics?.recoil_y_N ?? 0;
+      this.ringHead = (this.ringHead + 1) % this.maxLen;
+      if (this.ringCount < this.maxLen) this.ringCount += 1;
     }
-    this.drawResidualScope(frame.res_action, frame.alpha_rl);
-    this.drawRCScope(frame.rc?.pwm ?? [1500, 1500, 1500, 1500, 1000, 2000, 1500, 1500], frame.rc?.failsafe ?? false);
-    this.drawUVLMScope(uvlmCruise, frame.dphi_actual_deg);
+
+    this.drawVisible(frame, uvlmCruise, replaySlice, vis);
   }
 
   public redrawCurrent(
     frame: SimFrame,
     uvlmCruise: UVLMSweepPoint[] | null,
     replaySlice: SimFrame[] | null = null,
+    vis: ScopeVisibility = this.lastVis,
   ): void {
     this.lastFrame = frame;
     this.lastUvlm = uvlmCruise;
     this.lastReplaySlice = replaySlice;
-    if (replaySlice !== null) {
-      this.pushAndDraw(frame, uvlmCruise, replaySlice);
-      return;
+    this.lastVis = vis;
+    this.lastUvlmDPhi = -999;
+    this.drawVisible(frame, uvlmCruise, replaySlice, vis);
+  }
+
+  private drawVisible(
+    frame: SimFrame,
+    uvlmCruise: UVLMSweepPoint[] | null,
+    replaySlice: SimFrame[] | null,
+    vis: ScopeVisibility,
+  ): void {
+    if (vis.force) {
+      if (replaySlice !== null) {
+        const n = Math.min(this.maxLen, replaySlice.length);
+        const start = replaySlice.length - n;
+        for (let i = 0; i < n; i++) {
+          const s = replaySlice[start + i];
+          this.repTotal[i] = s.telemetry.lift_total_N;
+          this.repFore[i] = s.telemetry.lift_fore_N;
+          this.repHind[i] = s.telemetry.lift_hind_N;
+          this.repRecoil[i] = s.physics?.recoil_y_N ?? 0;
+        }
+        this.drawForceScope(frame.telemetry.weight_N, this.repTotal, this.repFore, this.repHind, this.repRecoil, n, 0);
+      } else {
+        const start = this.ringCount < this.maxLen ? 0 : this.ringHead;
+        this.drawForceScope(
+          frame.telemetry.weight_N,
+          this.histTotal,
+          this.histFore,
+          this.histHind,
+          this.histRecoil,
+          this.ringCount,
+          start,
+        );
+      }
     }
-    this.drawForceScope(frame.telemetry.weight_N, this.histTotal, this.histFore, this.histHind, this.histRecoil);
-    this.drawResidualScope(frame.res_action, frame.alpha_rl);
-    this.drawRCScope(frame.rc?.pwm ?? [1500, 1500, 1500, 1500, 1000, 2000, 1500, 1500], frame.rc?.failsafe ?? false);
-    this.drawUVLMScope(uvlmCruise, frame.dphi_actual_deg);
+    if (vis.residual) {
+      this.drawResidualScope(frame.res_action, frame.alpha_rl);
+    }
+    if (vis.rc) {
+      this.drawRCScope(frame.rc?.pwm ?? DEFAULT_RC_PWM, frame.rc?.failsafe ?? false);
+    }
+    if (vis.uvlm) {
+      const dphiRounded = Math.round(frame.dphi_actual_deg * 2) * 0.5;
+      if (uvlmCruise !== this.cachedUvlmRef || dphiRounded !== this.lastUvlmDPhi) {
+        this.lastUvlmDPhi = dphiRounded;
+        this.drawUVLMScope(uvlmCruise, frame.dphi_actual_deg);
+      }
+    }
   }
 
   private drawForceScope(
     weightN: number,
-    sTotal: number[],
-    sFore: number[],
-    sHind: number[],
-    sRecoil: number[],
+    sTotal: Float32Array,
+    sFore: Float32Array,
+    sHind: Float32Array,
+    sRecoil: Float32Array,
+    count: number,
+    startIdx: number,
   ): void {
-    const ctx = this.forceCanvas.getContext('2d');
+    const ctx = this.forceCtx;
     if (!ctx) return;
     const w = this.forceCanvas.width;
     const h = this.forceCanvas.height;
     if (!w || !h) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = this.dpr;
     ctx.clearRect(0, 0, w, h);
 
     const padL = 32 * dpr;
@@ -147,13 +231,14 @@ export class ScopesRenderer {
     const ph = h - padT - padB;
     const yMin = -1.2;
     const yMax = 5.0;
-    const mapY = (v: number) => padT + ph * (1 - Math.max(0, Math.min(1, (v - yMin) / (yMax - yMin))));
+    const invSpan = 1 / (yMax - yMin);
+    const mapY = (v: number) => padT + ph * (1 - Math.max(0, Math.min(1, (v - yMin) * invSpan)));
 
     // Horizontal reference gridlines
     ctx.strokeStyle = 'rgba(255,255,255,0.07)';
     ctx.lineWidth = 1 * dpr;
     ctx.font = `500 ${9.5 * dpr}px "JetBrains Mono", monospace`;
-    ctx.fillStyle = '#8b99ab';
+    ctx.fillStyle = '#9aa8ba';
     ctx.textAlign = 'right';
     for (const v of [0, 2, 4]) {
       const yy = mapY(v);
@@ -176,14 +261,16 @@ export class ScopesRenderer {
     ctx.stroke();
     ctx.restore();
 
-    const drawSeries = (arr: number[], color: string, lw: number) => {
-      if (arr.length < 2) return;
+    const denom = this.maxLen - 1;
+    const drawSeries = (arr: Float32Array, color: string, lw: number) => {
+      if (count < 2) return;
       ctx.strokeStyle = color;
       ctx.lineWidth = lw * dpr;
       ctx.beginPath();
-      for (let i = 0; i < arr.length; i++) {
-        const x = padL + (i / (this.maxLen - 1)) * pw;
-        const y = mapY(arr[i]);
+      for (let i = 0; i < count; i++) {
+        const idx = (startIdx + i) % this.maxLen;
+        const x = padL + (i / denom) * pw;
+        const y = mapY(arr[idx]);
         if (i === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       }
@@ -203,15 +290,14 @@ export class ScopesRenderer {
   }
 
   private drawResidualScope(resAction: number[], alphaRl: number): void {
-    const ctx = this.resCanvas.getContext('2d');
+    const ctx = this.resCtx;
     if (!ctx) return;
     const w = this.resCanvas.width;
     const h = this.resCanvas.height;
     if (!w || !h) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = this.dpr;
     ctx.clearRect(0, 0, w, h);
 
-    const labels = ['Δf', 'ΔΦ', 'θFL', 'θFR', 'θHL', 'θHR', 'AbP', 'AbY'];
     const padL = 8 * dpr;
     const padR = 8 * dpr;
     const padT = 12 * dpr;
@@ -229,6 +315,8 @@ export class ScopesRenderer {
 
     const step = pw / 8;
     const barW = Math.max(8 * dpr, step * 0.54);
+    ctx.font = `600 ${9.0 * dpr}px "JetBrains Mono", monospace`;
+    ctx.textAlign = 'center';
     for (let i = 0; i < 8; i++) {
       const val = (resAction[i] ?? 0) * alphaRl;
       const cx = padL + i * step + step * 0.5;
@@ -237,54 +325,52 @@ export class ScopesRenderer {
       ctx.fillRect(cx - barW * 0.5, bh >= 0 ? midY - bh : midY, barW, Math.max(1.2 * dpr, Math.abs(bh)));
 
       ctx.fillStyle = '#9aa8ba';
-      ctx.font = `600 ${9.0 * dpr}px "JetBrains Mono", monospace`;
-      ctx.textAlign = 'center';
-      ctx.fillText(labels[i], cx, h - 5 * dpr);
+      ctx.fillText(RES_LABELS[i], cx, h - 5 * dpr);
     }
 
     if (alphaRl <= 0.01) {
-      ctx.fillStyle = 'rgba(148, 163, 184, 0.72)';
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.78)';
       ctx.font = `500 ${9.5 * dpr}px "Inter", "Noto Sans SC", sans-serif`;
-      ctx.textAlign = 'center';
       ctx.fillText('经典底座模式（Δu_RL = 0）', w * 0.5, padT + ph * 0.25);
     }
   }
 
   private drawRCScope(pwms: number[], failsafe: boolean): void {
-    const ctx = this.rcCanvas.getContext('2d');
+    const ctx = this.rcCtx;
     if (!ctx) return;
     const w = this.rcCanvas.width;
     const h = this.rcCanvas.height;
     if (!w || !h) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = this.dpr;
     ctx.clearRect(0, 0, w, h);
 
-    const names = ['CH1 ROL', 'CH2 PIT', 'CH3 THR', 'CH4 YAW', 'CH5 MOD', 'CH6 αRL', 'CH7 ΔΦ ', 'CH8 ARM'];
     const padL = 56 * dpr;
     const padR = 42 * dpr;
     const padT = 5 * dpr;
     const padB = 5 * dpr;
     const rowH = (h - padT - padB) / 8;
-    const barW = w - padL - padR;
+    const barW = Math.max(10 * dpr, w - padL - padR);
+    const barH = Math.max(2 * dpr, rowH - 7 * dpr);
+    const barPadY = Math.max(1 * dpr, (rowH - barH) * 0.5);
 
+    ctx.font = `600 ${9.0 * dpr}px "JetBrains Mono", monospace`;
     for (let i = 0; i < 8; i++) {
       const val = pwms[i] ?? 1500;
       const norm = Math.max(0, Math.min(1, (val - 1000) / 1000));
       const y = padT + i * rowH;
 
       ctx.fillStyle = failsafe ? '#f87171' : '#9aa8ba';
-      ctx.font = `600 ${9.0 * dpr}px "JetBrains Mono", monospace`;
       ctx.textAlign = 'left';
-      ctx.fillText(names[i], 4 * dpr, y + rowH * 0.72);
+      ctx.fillText(RC_NAMES[i], 4 * dpr, y + rowH * 0.72);
 
       ctx.fillStyle = 'rgba(255,255,255,0.07)';
-      ctx.fillRect(padL, y + 3.5 * dpr, barW, rowH - 7 * dpr);
+      ctx.fillRect(padL, y + barPadY, barW, barH);
 
       ctx.fillStyle = 'rgba(255,255,255,0.24)';
-      ctx.fillRect(padL + barW * 0.5, y + 2 * dpr, 1 * dpr, rowH - 4 * dpr);
+      ctx.fillRect(padL + barW * 0.5, y + 2 * dpr, 1 * dpr, Math.max(2 * dpr, rowH - 4 * dpr));
 
       ctx.fillStyle = failsafe ? '#ef4444' : (i < 4 ? '#38bdf8' : '#34d399');
-      ctx.fillRect(padL, y + 3.5 * dpr, barW * norm, rowH - 7 * dpr);
+      ctx.fillRect(padL, y + barPadY, barW * norm, barH);
 
       ctx.fillStyle = '#e2e8f0';
       ctx.textAlign = 'right';
@@ -293,15 +379,15 @@ export class ScopesRenderer {
   }
 
   private drawUVLMScope(cruise: UVLMSweepPoint[] | null, currentDPhi: number): void {
-    const ctx = this.uvlmCanvas.getContext('2d');
+    const ctx = this.uvlmCtx;
     if (!ctx) return;
     const w = this.uvlmCanvas.width;
     const h = this.uvlmCanvas.height;
     if (!w || !h) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = this.dpr;
     ctx.clearRect(0, 0, w, h);
 
-    const padL = 24 * dpr;
+    const padL = 30 * dpr;
     const padR = 10 * dpr;
     const padT = 10 * dpr;
     const padB = 22 * dpr;
@@ -309,19 +395,31 @@ export class ScopesRenderer {
     const ph = h - padT - padB;
 
     if (!cruise || cruise.length === 0) {
-      ctx.fillStyle = '#8b99ab';
+      ctx.fillStyle = '#9aa8ba';
       ctx.font = `500 ${10 * dpr}px "JetBrains Mono", monospace`;
       ctx.textAlign = 'center';
       ctx.fillText('等待 UVLM 标定曲线...', w * 0.5, h * 0.5);
       return;
     }
 
+    if (cruise !== this.cachedUvlmRef) {
+      this.cachedUvlmRef = cruise;
+      let lMin = Infinity;
+      let lMax = -Infinity;
+      let rMax = 1.0;
+      for (let i = 0; i < cruise.length; i++) {
+        const pt = cruise[i];
+        if (pt.mean_lift_total < lMin) lMin = pt.mean_lift_total;
+        if (pt.mean_lift_total > lMax) lMax = pt.mean_lift_total;
+        if (pt.lift_ripple_rms > rMax) rMax = pt.lift_ripple_rms;
+      }
+      this.uvlmLMin = lMin - 0.15;
+      this.uvlmLMax = lMax + 0.15;
+      this.uvlmRMax = rMax;
+    }
+
     const mapX = (deg: number) => padL + (deg / 180) * pw;
-    const lVals = cruise.map((c) => c.mean_lift_total);
-    const rVals = cruise.map((c) => c.lift_ripple_rms);
-    const lMin = Math.min(...lVals) - 0.15;
-    const lMax = Math.max(...lVals) + 0.15;
-    const rMax = Math.max(...rVals, 1.0);
+    const lSpan = Math.max(0.2, this.uvlmLMax - this.uvlmLMin);
 
     ctx.strokeStyle = 'rgba(255,255,255,0.08)';
     ctx.lineWidth = 1 * dpr;
@@ -333,26 +431,35 @@ export class ScopesRenderer {
       ctx.stroke();
     }
 
+    // Y-axis lift scale ticks
+    ctx.font = `500 ${8.8 * dpr}px "JetBrains Mono", monospace`;
+    ctx.fillStyle = '#8d9cb0';
+    ctx.textAlign = 'right';
+    ctx.fillText(`${this.uvlmLMax.toFixed(1)}`, padL - 4 * dpr, padT + 7 * dpr);
+    ctx.fillText(`${this.uvlmLMin.toFixed(1)}`, padL - 4 * dpr, h - padB);
+
     ctx.strokeStyle = 'rgba(56, 189, 248, 0.82)';
     ctx.lineWidth = 1.6 * dpr;
     ctx.beginPath();
-    cruise.forEach((p, i) => {
+    for (let i = 0; i < cruise.length; i++) {
+      const p = cruise[i];
       const x = mapX(p.dphi_deg);
-      const y = padT + ph * (1 - p.lift_ripple_rms / (rMax * 1.1));
+      const y = padT + ph * (1 - p.lift_ripple_rms / (this.uvlmRMax * 1.1));
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
-    });
+    }
     ctx.stroke();
 
     ctx.strokeStyle = '#34d399';
     ctx.lineWidth = 2.1 * dpr;
     ctx.beginPath();
-    cruise.forEach((p, i) => {
+    for (let i = 0; i < cruise.length; i++) {
+      const p = cruise[i];
       const x = mapX(p.dphi_deg);
-      const y = padT + ph * (1 - (p.mean_lift_total - lMin) / Math.max(0.2, lMax - lMin));
+      const y = padT + ph * (1 - (p.mean_lift_total - this.uvlmLMin) / lSpan);
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
-    });
+    }
     ctx.stroke();
 
     const curX = mapX(Math.max(0, Math.min(180, currentDPhi)));
@@ -364,8 +471,8 @@ export class ScopesRenderer {
     ctx.stroke();
 
     ctx.font = `600 ${9.0 * dpr}px "JetBrains Mono", monospace`;
-    ctx.fillStyle = '#34d399'; ctx.textAlign = 'left'; ctx.fillText('升力 L(ΔΦ)', padL + 2 * dpr, h - 6 * dpr);
-    ctx.fillStyle = '#38bdf8'; ctx.fillText('脉动 RMS', padL + 78 * dpr, h - 6 * dpr);
-    ctx.fillStyle = '#f5a623'; ctx.textAlign = 'right'; ctx.fillText(`当前 ${Math.round(currentDPhi)}°`, w - padR, h - 6 * dpr);
+    ctx.fillStyle = '#34d399'; ctx.textAlign = 'left'; ctx.fillText('升力 L', padL + 2 * dpr, h - 6 * dpr);
+    ctx.fillStyle = '#38bdf8'; ctx.fillText('脉动', padL + pw * 0.36, h - 6 * dpr);
+    ctx.fillStyle = '#f5a623'; ctx.textAlign = 'right'; ctx.fillText(`ΔΦ ${Math.round(currentDPhi)}°`, w - padR, h - 6 * dpr);
   }
 }
