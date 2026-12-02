@@ -106,7 +106,8 @@ def test_session_fault_persistence_wind_restore_and_timescale() -> None:
 
     # 1) Task 3 (Stall+Fault) mid-flight FR fault must stay active across subsequent frames
     sess.handle_message({"type": "reset", "task_id": 3})
-    for _ in range(90):  # 90 * 0.02s = 1.80s > 1.5s fault trigger
+    n_frames_180 = int(round(1.80 * sess.stream_hz))  # 1.80s > 1.5s fault trigger at any stream_hz
+    for _ in range(n_frames_180):
         f = sess.step_and_pack()
     assert f["servo_health"][1] < 0.5
     f_next = sess.step_and_pack()
@@ -119,13 +120,16 @@ def test_session_fault_persistence_wind_restore_and_timescale() -> None:
     sess.handle_message({"type": "set_params", "control_mode": "residual_rl", "free_flight": True})
     assert abs(float(sess.env.sim.wind_base[0, 2].item())) < 1e-6
 
-    # 3) Slow-motion time_scale=0.25 (round(10*0.25)=2 substeps/frame) keeps ep_time synced & gust active
+    # 3) Slow-motion time_scale=0.25 keeps 50 Hz ep_time synced & gust active across sub-control frames
     sess.handle_message({"type": "reset", "task_id": 0})
     sess.handle_message({"type": "set_params", "time_scale": 0.25})
     sess.handle_message({"type": "trigger_gust", "magnitude": 3.0, "angle_deg": 0.0, "duration_s": 1.0})
-    for _ in range(4):
+    substeps_base = max(1, int(round(1.0 / (sess.stream_hz * sess.env.sim.dt))))
+    sub_per_frame = max(1, int(round(substeps_base * 0.25)))
+    frames_per_ctrl = sess.env.substeps // sub_per_frame
+    for _ in range(frames_per_ctrl - 1):
         f_mid = sess.step_and_pack()
-    assert abs(f_mid["t"] - 0.016) < 1e-4
+    assert f_mid["t"] < 0.020
     assert abs(f_mid["ep_t"] - 0.0) < 1e-4
     f_slow = sess.step_and_pack()
     assert abs(f_slow["t"] - 0.020) < 1e-4
@@ -190,7 +194,8 @@ def test_rc_timescale_rth_alpha_and_boundary_shear_telemetry() -> None:
     yaw_before = sess.rc_hold_yaw
     sess.step_and_pack()
     dyaw = sess.rc_hold_yaw - yaw_before
-    assert abs(dyaw - 1.9 * 0.04) < 1e-4
+    dt_eff_expected = 2.0 / sess.stream_hz
+    assert abs(dyaw - 1.9 * dt_eff_expected) < 1e-4
 
     # 2) RTH + STABILIZE reports consistent alpha_rl when paused vs running
     sess_rth = LiveDigitalTwinSession()
@@ -305,7 +310,7 @@ def test_console_v2_continuous_lifecycle_benchmark_battery_and_policies() -> Non
     sess.handle_message({"type": "set_params", "run_mode": "continuous"})
     sess.handle_message({"type": "reset", "task_id": 0})
     sess.env.ep_time[0] = 9.96
-    for _ in range(5):
+    for _ in range(int(round(0.10 * sess.stream_hz))):
         f_cont = sess.step_and_pack()
     assert f_cont["ep_t"] > 10.04
     assert f_cont["flight_phase"] == "FLYING"
@@ -314,7 +319,7 @@ def test_console_v2_continuous_lifecycle_benchmark_battery_and_policies() -> Non
     # 3) Explicit Timed Benchmark mode pauses on completion with a structured scorecard
     sess.handle_message({"type": "start_benchmark", "task_id": 0, "duration_s": 5.0})
     sess.env.ep_time[0] = 4.96
-    for _ in range(4):
+    for _ in range(int(round(0.08 * sess.stream_hz))):
         f_bm = sess.step_and_pack()
     assert f_bm["running"] is False
     assert f_bm["benchmark_result"] is not None

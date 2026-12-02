@@ -196,6 +196,8 @@ export interface SimFrame {
   ep_t: number;
   running: boolean;
   time_scale: number;
+  stream_hz?: number;
+  rust_accel?: boolean;
   control_mode: ControlMode;
   primary_mode?: 'auto' | 'rc' | 'waypoint' | 'wind_tunnel';
   flight_phase: FlightPhase;

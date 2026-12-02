@@ -22,7 +22,7 @@ export class ScopesRenderer {
   private readonly rcCtx: CanvasRenderingContext2D | null;
   private readonly uvlmCtx: CanvasRenderingContext2D | null;
 
-  private readonly maxLen = 140;
+  private readonly maxLen = 280;
   private readonly histTotal: Float32Array;
   private readonly histFore: Float32Array;
   private readonly histHind: Float32Array;

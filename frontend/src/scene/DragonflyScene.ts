@@ -2460,7 +2460,7 @@ export class DragonflyScene {
       this.rig.updateFromFrame(frame, this.showCpMap);
       this.targetPosePos.copy(this.rig.craftRoot.position);
       this.targetPoseQuat.copy(this.rig.craftRoot.quaternion);
-      const wallDt = THREE.MathUtils.clamp((nowWall - this.lastFrameWallMs) * 0.001, 0.012, 0.075);
+      const wallDt = THREE.MathUtils.clamp((nowWall - this.lastFrameWallMs) * 0.001, 0.008, 0.075);
       this.frameIntervalS = this.frameIntervalS * 0.72 + wallDt * 0.28;
       this.poseElapsedS = 0;
       this.poseInterpActive = true;

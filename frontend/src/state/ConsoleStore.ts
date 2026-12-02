@@ -50,7 +50,7 @@ export interface ToastMessage {
 
 type Listener = (ev: StoreEvent) => void;
 
-const MAX_RECORD_FRAMES = 3000;
+const MAX_RECORD_FRAMES = 6000;
 const MAX_LOGS = 400;
 
 function formatWallTime(): string {
