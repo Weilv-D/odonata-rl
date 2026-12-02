@@ -191,6 +191,7 @@ pub struct RustUbetSim {
     feath_lpf_alpha: f32,
     dmah_scale: f32,
     motor_therm_alpha: f32,
+    bus_power_alpha: f32,
     batt_cap_mah: f32,
 
     // IMU 2nd-order Butterworth LPF coeffs
@@ -487,6 +488,7 @@ impl RustUbetSim {
             feath_lpf_alpha: scalars[43],
             dmah_scale: scalars[44],
             motor_therm_alpha: scalars[45],
+            bus_power_alpha: 1.0 - (-dt / 0.12f32).exp(),
             batt_cap_mah: if scalars.len() > 46 { scalars[46] } else { 450.0 },
 
             inertia_vec,
@@ -1732,7 +1734,9 @@ impl RustUbetSim {
                     + self.theta_act[2].abs()
                     + self.theta_act[3].abs());
             let p_servo = 0.65 + 2.4 * mean_abs_th;
-            let p_elec = self.last_power * (1.0 / 0.72) + p_servo + 1.40;
+            let p_elec_inst = self.last_power * (1.0 / 0.72) + p_servo + 1.40;
+            // DC-bus capacitor & rotor-inertia smoothing (tau = 0.12 s) filters intra-stroke power spikes
+            let p_elec = self.elec_power_w + (p_elec_inst - self.elec_power_w) * self.bus_power_alpha;
             let v_oc = 6.60 + 1.75 * self.batt_soc;
             let r_int = 0.085f32;
             let disc = (v_oc * v_oc - (4.0 * r_int) * p_elec).max(0.0);

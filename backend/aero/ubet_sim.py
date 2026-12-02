@@ -304,6 +304,7 @@ class VectorizedDragonflySim:
         self._hover_sup_extra = 86.0 * DEG2RAD
         self._dmah_scale = 1000.0 * (self.dt / 3600.0)
         self._motor_therm_alpha = self.dt / 35.0
+        self._bus_power_alpha = 1.0 - math.exp(-self.dt / 0.12)
 
         # Reference landing-gear uprighting pitch (0.08 rad nose-up) for singularity-free cross-product torque
         self._gear_cos_pref = math.cos(0.08)
@@ -1790,7 +1791,9 @@ class VectorizedDragonflySim:
         if update_battery:
             p_aero_now = self.last_power
             p_servo = 0.65 + 2.4 * torch.abs(self.theta_act).mean(dim=-1)
-            p_elec = p_aero_now * (1.0 / 0.72) + p_servo + 1.40  # motor/ESC eta=72%, avionics=1.4W
+            p_elec_inst = p_aero_now * (1.0 / 0.72) + p_servo + 1.40  # motor/ESC eta=72%, avionics=1.4W
+            # DC-bus capacitor & rotor-inertia smoothing (tau = 0.12 s) filters intra-stroke power spikes
+            p_elec = self.elec_power_w + (p_elec_inst - self.elec_power_w) * self._bus_power_alpha
             v_oc = 6.60 + 1.75 * self.batt_soc
             r_int = 0.085
             disc = torch.clamp(v_oc * v_oc - (4.0 * r_int) * p_elec, min=0.0)

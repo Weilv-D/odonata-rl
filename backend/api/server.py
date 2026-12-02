@@ -510,6 +510,8 @@ class LiveDigitalTwinSession:
         self._land_anchor: List[float] = [0.0, 0.125, 0.0]
         self._land_yaw: float = 0.0
         self._low_batt_landing: bool = False
+        self._batt_volt_filt: float = 8.35
+        self._low_volt_s: float = 0.0
         self.infinite_battery: bool = False
         self._payload_needs_sanitize: bool = False
 
@@ -953,6 +955,8 @@ class LiveDigitalTwinSession:
         sim.elec_power_w[0] = st["elec"]
         sim.motor_temp_c[0] = st["temp"]
         sim.endurance_min[0] = st["end"]
+        self._batt_volt_filt = float(st["volt"])
+        self._low_volt_s = 0.0
         self._patch_fast_sim()
 
     def _reset_battery(self) -> None:
@@ -966,6 +970,8 @@ class LiveDigitalTwinSession:
         sim.motor_temp_c[:] = 26.0
         sim.endurance_min[:] = 12.0
         self._low_batt_landing = False
+        self._batt_volt_filt = 8.35
+        self._low_volt_s = 0.0
         self._patch_fast_sim()
         # Recover cleanly to FLYING when user swaps battery / enables infinite battery during low-batt auto-landing
         if was_low_batt_landing and self.flight_phase == "LANDING" and not self.emergency_killed:
@@ -1112,6 +1118,8 @@ class LiveDigitalTwinSession:
         self.emergency_killed = False
         self._payload_needs_sanitize = False
         self._low_batt_landing = False
+        self._batt_volt_filt = float(self.env.sim.batt_voltage_v[0].item())
+        self._low_volt_s = 0.0
         self._t3_auto_fault_fired = False
         self._t3_auto_fault_wing = -1
         self._reset_benchmark_accumulators()
@@ -1384,8 +1392,12 @@ class LiveDigitalTwinSession:
         sim = self.env.sim
         soc = float(sim.batt_soc[0].item())
         volt = float(sim.batt_voltage_v[0].item())
-        if soc <= 0.05 or volt <= 6.70:
+        if soc <= 0.05 or (soc <= 0.12 and volt <= 6.60):
             self._reset_battery()
+        else:
+            # Re-seed BMS voltage filter from current OCV/bus voltage so takeoff starts with clean debounce state
+            self._batt_volt_filt = max(volt, 6.60 + 1.75 * soc - 0.15)
+            self._low_volt_s = 0.0
 
     def _arm_rc_for_flight(self, *, ensure_hover_authority: bool = False) -> None:
         """Clear RC CH8 kill/rth locks and forced failsafe on explicit takeoff/reset/abort commands."""
@@ -2493,7 +2505,7 @@ class LiveDigitalTwinSession:
         self.last_goal_speed = round(float(goal.target_speed[0].item()), 2)
         self.last_glide_flag = bool(goal.glide_flag[0].item() > 0.5)
 
-    def _check_crash_and_battery(self) -> None:
+    def _check_crash_and_battery(self, dt_eff: float = 0.01) -> None:
         """Evaluate NaN/Inf divergence, crash conditions, and realistic 2S LiPo low-voltage auto-landing."""
         sim = self.env.sim
 
@@ -2530,15 +2542,27 @@ class LiveDigitalTwinSession:
         if self.flight_phase in ("IDLE", "CRASHED"):
             return
 
-        # 1) Realistic 2S LiPo cutoff -> automatic safe landing
+        # 1) Realistic 2S LiPo cutoff -> automatic safe landing (filtered voltage + 1.5 s persistence prevents false sag aborts)
         if self.infinite_battery:
             sim.batt_soc[0] = 1.0
             sim.batt_mah_used[0] = 0.0
             sim.batt_voltage_v[0] = 8.35
+            self._batt_volt_filt = 8.35
+            self._low_volt_s = 0.0
         elif not self._low_batt_landing and not self.emergency_killed and self.flight_phase in ("FLYING", "TAKEOFF", "RTH"):
             soc = float(sim.batt_soc[0].item())
-            volt = float(sim.batt_voltage_v[0].item())
-            if soc <= 0.015 or volt <= 6.55:
+            volt_raw = float(sim.batt_voltage_v[0].item())
+            dt_b = max(0.0, float(dt_eff))
+            if dt_b > 0.0:
+                k_v = 1.0 - math.exp(-dt_b / 0.40)
+                self._batt_volt_filt += (volt_raw - self._batt_volt_filt) * k_v
+            else:
+                self._batt_volt_filt = volt_raw
+            if self._batt_volt_filt <= 6.55 and (soc <= 0.15 or self._batt_volt_filt <= 6.20):
+                self._low_volt_s += dt_b
+            else:
+                self._low_volt_s = max(0.0, self._low_volt_s - 2.0 * dt_b)
+            if soc <= 0.015 or self._low_volt_s >= 1.50:
                 self._low_batt_landing = True
                 self._land_anchor = [float(sim.pos[0, 0]), float(sim.pos[0, 1]), float(sim.pos[0, 2])]
                 _, _, y_now = quat_to_euler_yxz(sim.quat)
@@ -2956,7 +2980,7 @@ class LiveDigitalTwinSession:
                                         self._finalize_benchmark(survived=True)
                                         break
 
-            self._check_crash_and_battery()
+            self._check_crash_and_battery(dt_eff)
 
         self._state_dirty = False
         eff_alpha_report, alpha_reason = self._effective_alpha_and_reason()

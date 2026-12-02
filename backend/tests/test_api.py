@@ -760,7 +760,8 @@ def test_takeoff_and_recovery_state_machine_invariants() -> None:
     f_ch8 = _step_until(s_ch8, 260, hb=True)
     assert f_ch8["flight_phase"] == "FLYING" and f_ch8["pos"][1] > 1.7
 
-    # 3) Depleted battery IDLE -> takeoff auto-swaps battery and reaches FLYING
+    # 3) Depleted battery IDLE -> takeoff auto-swaps battery and reaches FLYING;
+    #    healthy mid/low SoC (43% & 10%) MUST take off cleanly without false voltage-sag auto-landing!
     s_bat = LiveDigitalTwinSession()
     s_bat.handle_message({"type": "flight_action", "action": "reset_ground"})
     cap = float(s_bat.env.sim.batt_cap_mah)
@@ -773,6 +774,23 @@ def test_takeoff_and_recovery_state_machine_invariants() -> None:
     f_bat = _step_until(s_bat, 260)
     assert f_bat["flight_phase"] == "FLYING" and f_bat["pos"][1] > 1.7
     assert f_bat["powertrain"]["soc_pct"] > 90.0
+
+    for mid_soc in (0.43, 0.10):
+        s_mid = LiveDigitalTwinSession()
+        s_mid.handle_message({"type": "flight_action", "action": "reset_ground"})
+        cap_m = float(s_mid.env.sim.batt_cap_mah)
+        s_mid.env.sim.batt_soc[0] = mid_soc
+        s_mid.env.sim.batt_mah_used[0] = (1.0 - mid_soc) * cap_m
+        s_mid.env.sim.batt_voltage_v[0] = 6.60 + 1.75 * mid_soc
+        s_mid._patch_fast_sim()
+        s_mid.step_and_pack()
+        s_mid.handle_message({"type": "flight_action", "action": "takeoff"})
+        f_mid = _step_until(s_mid, 280)
+        assert f_mid["flight_phase"] == "FLYING" and f_mid["pos"][1] > 1.7, (
+            f"Mid-SoC {mid_soc:.0%} takeoff aborted! phase={f_mid['flight_phase']} y={f_mid['pos'][1]:.2f}"
+        )
+        assert f_mid["session"]["low_batt_landing"] is False
+        assert f_mid["powertrain"]["soc_pct"] < mid_soc * 100.0 + 1.0  # preserved realistic battery (no fake swap)
 
     # 4a) RC CH8=RTH + failsafe_forced in IDLE -> takeoff clears both and stays FLYING
     s_rth = LiveDigitalTwinSession()
