@@ -588,30 +588,73 @@ def test_alpha_override_reasons_lifecycle_stall_and_rc_hardware_guard() -> None:
     assert sess_tm.free_flight is True
     assert sess_tm.control_mode in ("residual_rl", "classical")
 
+    # start_benchmark must also force free_flight=True from tethered classical mode and tolerate NaN task_id
+    sess_tm.handle_message({"type": "set_params", "control_mode": "classical", "free_flight": False})
+    assert sess_tm.free_flight is False
+    sess_tm.handle_message({"type": "start_benchmark", "task_id": float("nan"), "duration_s": 8.0})
+    assert sess_tm.free_flight is True
+    assert sess_tm.run_mode == "timed"
+    assert 0 <= sess_tm.task_id <= 3
+
+
+def test_cors_origin_regex_inline_flags_and_fullmatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_build_cors_origin_regex must never crash on inline (?i) flags and _is_origin_allowed must use fullmatch."""
+    import re
+
+    import backend.api.server as srv
+
+    monkeypatch.setenv("ODONATA_ALLOWED_ORIGIN_REGEX", r"(?i)^https://foo\.example\.com$")
+    combined = srv._build_cors_origin_regex()
+    pat = re.compile(combined)
+    assert pat.fullmatch("http://127.0.0.1:8080") is not None
+    assert pat.fullmatch("https://FOO.example.com") is not None
+    assert pat.fullmatch("https://foo.example.com.evil.com") is None
+
+    # Unanchored regex must still reject suffix-spoofed origins in both HTTP (fullmatch) and WS (_is_origin_allowed)
+    monkeypatch.setenv("ODONATA_ALLOWED_ORIGIN_REGEX", r"https://app\.example\.com")
+    assert srv._is_origin_allowed("https://app.example.com") is True
+    assert srv._is_origin_allowed("https://app.example.com.evil.com") is False
+
+    # Invalid regex must fall back gracefully to local-only regex without raising
+    monkeypatch.setenv("ODONATA_ALLOWED_ORIGIN_REGEX", r"(?m)^https://bad[unclosed")
+    assert srv._build_cors_origin_regex() == srv._LOCAL_ORIGIN_REGEX
+
 
 def test_ws_async_policy_hotswap_nonblocking_and_generation_safe(monkeypatch: pytest.MonkeyPatch) -> None:
     """B-P1-02 & T-G02: Slow off-lock policy load MUST NOT block emergency_kill in _receiver(),
-    and a stale slow policy load finishing after select_policy('classical') MUST NOT overwrite classical."""
+    and a stale slow policy load with a REAL non-None policy object finishing after select_policy('classical')
+    or set_params(alpha_rl=0.0) MUST NOT overwrite the newer user selection."""
     import threading
     import time
 
     import backend.api.server as srv
+    from backend.rl.ppo import AsymmetricResidualActorCritic
+
+    # Build a real, non-None policy object so removing the generation guard WILL genuinely fail this test!
+    dummy_pol = AsymmetricResidualActorCritic(
+        actor_obs_dim=41 * 20,
+        critic_obs_dim=41 + 14,
+        action_dim=8,
+        frame_dim=41,
+        history_len=20,
+        encoder_type="gru",
+    )
 
     load_started = threading.Event()
     release_load = threading.Event()
     orig_prepare = LiveDigitalTwinSession.prepare_policy_load
 
     def _slow_prepare(self: LiveDigitalTwinSession, pid: str, force_refresh: bool = False):
-        if pid == "run:slow_mock":
+        if pid in ("run:slow_mock", "run:slow_mock_2"):
             load_started.set()
             release_load.wait(timeout=5.0)
             return {
-                "pid": "run:slow_mock",
+                "pid": pid,
                 "auto": False,
-                "catalog": self.available_policies,
-                "entry": {"id": "run:slow_mock", "label": "Slow Mock", "base_mode": "residual"},
-                "policy": self.policy,
-                "fast_actor": self._fast_actor,
+                "catalog": [{"id": "classical", "label": "Stale Snapshot", "compatible": True}],
+                "entry": {"id": pid, "label": "Slow Mock", "base_mode": "residual"},
+                "policy": dummy_pol,
+                "fast_actor": None,
                 "error": "",
             }
         return orig_prepare(self, pid, force_refresh=force_refresh)
@@ -650,3 +693,17 @@ def test_ws_async_policy_hotswap_nonblocking_and_generation_safe(monkeypatch: py
         for _ in range(5):
             latest = ws.receive_json()
         assert latest["policy_id"] == "classical", f"Stale slow policy overwrote classical: {latest['policy_id']}"
+
+        # 4) Start a second slow load, then cancel via set_params(alpha_rl=0.0) -> stale policy MUST NOT re-enable RL!
+        load_started.clear()
+        release_load.clear()
+        ws.send_json({"type": "select_policy", "policy_id": "run:slow_mock_2"})
+        assert load_started.wait(timeout=3.0)
+        ws.send_json({"type": "set_params", "alpha_rl": 0.0})
+        time.sleep(0.03)
+        release_load.set()
+        time.sleep(0.08)
+        for _ in range(5):
+            latest = ws.receive_json()
+        assert latest["policy_id"] == "classical", f"Stale slow policy overwrote alpha_rl=0.0: {latest['policy_id']}"
+        assert float(latest["alpha_rl"]) <= 1e-6

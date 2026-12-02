@@ -2700,6 +2700,7 @@ export class DragonflyScene {
     advance: boolean;
     simDt: number;
   } | null = null;
+  private nonVortexBillboardsFresh = false;
   private readonly lastCamPos = new THREE.Vector3(999, 999, 999);
   private readonly lastCamQuat = new THREE.Quaternion();
   private readonly lastShadowSnap = new Float64Array(15);
@@ -3412,17 +3413,27 @@ export class DragonflyScene {
     }
 
     let didRebuildVortexBillboard = false;
+    let vortexDeferred = false;
     this.flow.vortexGroup.visible = this.showVortex;
     if (this.showVortex) {
       if (this.poseInterpActive || this.isSimRunning) {
-        // V-P2-01: Defer vortex advance into render() post-interpolation so tail nodes never lag 1 frame and GPU buffers upload ONCE
-        this.pendingVortexStep = {
-          windWorld: frame.wind_world,
-          flapHz: frame.f_act_hz,
-          isStall: frame.telemetry.stall_ratio > 0.22,
-          advance: advanceFlow,
-          simDt,
-        };
+        // V-P2-01: Defer vortex advance into render() post-interpolation & post-camera so tail nodes never lag and upload ONCE
+        if (this.pendingVortexStep) {
+          this.pendingVortexStep.windWorld = frame.wind_world;
+          this.pendingVortexStep.flapHz = frame.f_act_hz;
+          this.pendingVortexStep.isStall = frame.telemetry.stall_ratio > 0.22;
+          this.pendingVortexStep.advance = this.pendingVortexStep.advance || advanceFlow;
+          this.pendingVortexStep.simDt = Math.min(0.1, this.pendingVortexStep.simDt + (advanceFlow ? simDt : 0));
+        } else {
+          this.pendingVortexStep = {
+            windWorld: frame.wind_world,
+            flapHz: frame.f_act_hz,
+            isStall: frame.telemetry.stall_ratio > 0.22,
+            advance: advanceFlow,
+            simDt,
+          };
+        }
+        vortexDeferred = true;
       } else {
         this.pendingVortexStep = null;
         this.flow.updateVortexRibbons(
@@ -3462,14 +3473,13 @@ export class DragonflyScene {
       this.sceneDirty = true;
     }
 
-    // V-P1-03: Only mark billboards fresh when ALL active billboard layers rebuilt against current camera
+    // V-P1-03: Track billboard freshness across both immediate & deferred-vortex paths to prevent same-frame double GPU uploads
     const anyVisibleBillboard = this.showTrails || this.showVortex || this.showWind;
-    const allVisibleRebuilt =
-      anyVisibleBillboard &&
+    const nonVortexFresh =
       (!this.showTrails || didRebuildTrailBillboard) &&
-      (!this.showVortex || didRebuildVortexBillboard) &&
       (!this.showWind || didRebuildWindBillboard);
-    if (allVisibleRebuilt) {
+    this.nonVortexBillboardsFresh = nonVortexFresh;
+    if (!vortexDeferred && anyVisibleBillboard && nonVortexFresh && (!this.showVortex || didRebuildVortexBillboard)) {
       this.billboardsFreshThisFrame = true;
       this.lastBillboardCamPos.copy(this.camera.position);
     }
@@ -3824,36 +3834,8 @@ export class DragonflyScene {
           this.rig.craftRoot.quaternion,
         );
       }
-      if (this.showVortex) {
-        if (this.pendingVortexStep) {
-          const vs = this.pendingVortexStep;
-          this.pendingVortexStep = null;
-          this.flow.updateVortexRibbons(
-            this.camera,
-            this.rig.wingTipWorlds,
-            vs.windWorld,
-            vs.flapHz,
-            vs.isStall,
-            vs.advance,
-            vs.simDt,
-          );
-        } else {
-          this.flow.syncVortexHeads(this.camera, this.rig.wingTipWorlds);
-        }
-      }
       this.sceneDirty = true;
     } else if (this.showVortex && this.pendingVortexStep) {
-      const vs = this.pendingVortexStep;
-      this.pendingVortexStep = null;
-      this.flow.updateVortexRibbons(
-        this.camera,
-        this.rig.wingTipWorlds,
-        vs.windWorld,
-        vs.flapHz,
-        vs.isStall,
-        vs.advance,
-        vs.simDt,
-      );
       this.sceneDirty = true;
     }
 
@@ -3912,6 +3894,7 @@ export class DragonflyScene {
 
     if (!needRender) {
       this.billboardsFreshThisFrame = false;
+      this.nonVortexBillboardsFresh = false;
       return;
     }
 
@@ -3919,12 +3902,42 @@ export class DragonflyScene {
     this.lastCamQuat.copy(this.camera.quaternion);
     this.sceneDirty = false;
 
+    // V-P2-01: Execute deferred wingtip vortex step AFTER interpolation AND camera update (zero lag, single GPU upload)
+    let didUpdateVortexInRender = false;
+    if (this.showVortex) {
+      if (this.pendingVortexStep) {
+        const vs = this.pendingVortexStep;
+        this.pendingVortexStep = null;
+        this.flow.updateVortexRibbons(
+          this.camera,
+          this.rig.wingTipWorlds,
+          vs.windWorld,
+          vs.flapHz,
+          vs.isStall,
+          vs.advance,
+          vs.simDt,
+        );
+        didUpdateVortexInRender = true;
+      } else if (interpolatedThisFrame) {
+        this.flow.syncVortexHeads(this.camera, this.rig.wingTipWorlds);
+        didUpdateVortexInRender = true;
+      }
+    } else {
+      this.pendingVortexStep = null;
+    }
+
+    if (didUpdateVortexInRender && this.nonVortexBillboardsFresh) {
+      this.billboardsFreshThisFrame = true;
+      this.lastBillboardCamPos.copy(this.camera.position);
+    }
+
     // Keep camera-facing trail/vortex/wind billboards aligned when orbiting (avoid duplicate same-frame rebuild)
     if (!this.billboardsFreshThisFrame && this.camera.position.distanceToSquared(this.lastBillboardCamPos) > 0.0025) {
       this.flow.refreshBillboards(this.camera);
       this.lastBillboardCamPos.copy(this.camera.position);
     }
     this.billboardsFreshThisFrame = false;
+    this.nonVortexBillboardsFresh = false;
 
     if (this.shadowNeedsUpdate && (this.shadowForceImmediate || now - this.lastShadowUpdateMs >= 33)) {
       this.renderer.shadowMap.needsUpdate = true;

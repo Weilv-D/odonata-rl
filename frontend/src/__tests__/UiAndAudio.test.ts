@@ -161,13 +161,19 @@ describe('ScopesRenderer, HudOverlay, SoundEngine & ConsoleStore replay ref_path
     const orangeWhenCleared = rCv.ctx.strokeStyles.filter((s) => s.includes('245, 166, 35, 0.88')).length;
     expect(orangeWhenCleared).toBe(0);
 
-    // F-P2-01: Radar click respects synced waypointBounds from /api/config
-    hud.waypointBounds = { xz: [-20, 20], y: [0.5, 10] };
+    // F-P2-01: Radar click genuinely clamps against synced waypointBounds (both high altitude >8.5 and low <0.6)
+    hud.waypointBounds = { xz: [-20, 20], y: [0.5, 9.5] };
+    hud.getWaypointAltM = () => 12.0;
     hud.draw(makeMockFrame({ pos: [0, 0.1, 0], t: 2.5 }), { data: new Float32Array(0), count: 0 });
     picked.length = 0;
     rCv.cv.dispatchEvent(new MouseEvent('click', { clientX: 215, clientY: 5, shiftKey: false, bubbles: true }));
     expect(picked).toHaveLength(1);
-    expect(picked[0].pos[1]).toBeGreaterThanOrEqual(0.5);
+    expect(picked[0].pos[1]).toBe(9.5);
+    hud.getWaypointAltM = () => 0.1;
+    picked.length = 0;
+    rCv.cv.dispatchEvent(new MouseEvent('click', { clientX: 215, clientY: 5, shiftKey: false, bubbles: true }));
+    expect(picked).toHaveLength(1);
+    expect(picked[0].pos[1]).toBe(0.5);
 
     hud.dispose();
   });
@@ -207,7 +213,7 @@ describe('ScopesRenderer, HudOverlay, SoundEngine & ConsoleStore replay ref_path
         target_alt: [0.6, 8.5],
         target_yaw_deg: [-180, 180],
       },
-      alpha_rl: [0.0, 1.0],
+      alpha_rl: [0.1, 0.9],
       waypoint_xz: [-20.0, 20.0],
       waypoint_y: [0.5, 10.0],
     });
@@ -215,6 +221,7 @@ describe('ScopesRenderer, HudOverlay, SoundEngine & ConsoleStore replay ref_path
 
     const feSpd = host.querySelector('#fe-spd') as HTMLInputElement;
     const feAlt = host.querySelector('#fe-alt') as HTMLInputElement;
+    const alphaSl = host.querySelector('#ld-alpha-sl') as HTMLInputElement;
     const wpX = host.querySelector('#wp-in-x') as HTMLInputElement;
     const wpY = host.querySelector('#wp-in-y') as HTMLInputElement;
     const wpZ = host.querySelector('#wp-in-z') as HTMLInputElement;
@@ -222,6 +229,9 @@ describe('ScopesRenderer, HudOverlay, SoundEngine & ConsoleStore replay ref_path
     expect(feAlt.min).toBe('0.6');
     expect(feAlt.max).toBe('8.5');
     expect(feSpd.style.getPropertyValue('--range-pct')).not.toBe('');
+    expect(alphaSl.min).toBe('0.1');
+    expect(alphaSl.max).toBe('0.9');
+    expect(alphaSl.style.getPropertyValue('--range-pct')).not.toBe('');
     expect(wpX.max).toBe('20');
     expect(wpY.max).toBe('10');
 

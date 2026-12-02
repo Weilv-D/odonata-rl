@@ -444,7 +444,7 @@ def test_rust_input_validation_raises_value_error() -> None:
     # RustClassicalController constructor validation (B-P1-01 & T-H03):
     # - coll_lift_assist_rad == 0.0 (index 42) is VALID and MUST succeed!
     # - kd_yaw == 0 (index 31), notch_q == 0 (index 43), t_int == 0 (index 20), bad dp_opt len, equal dphi blend MUST raise ValueError!
-    def _make_rctrl(u_g=None, dp_o=None, gs_v=None, cp_v=None):
+    def _make_rctrl(u_g=None, dp_o=None, gs_v=None, cp_v=None, lim6_v=None, row_s_v=None):
         return odonata_fast.RustClassicalController(
             int(mdl.n_u), int(mdl.n_f),
             u_g if u_g is not None else mdl.u_grid.detach().cpu().reshape(-1).tolist(),
@@ -472,8 +472,8 @@ def test_rust_input_validation_raises_value_error() -> None:
             cp_v if cp_v is not None else ctrl_params_valid,
             [True, True, True],
             [float(x) for x in ctrl_py._inertia.detach().cpu().tolist()],
-            [float(x) for x in ctrl_py._lim6.detach().cpu().tolist()],
-            [float(x) for x in ctrl_py._row_scale.detach().cpu().tolist()],
+            lim6_v if lim6_v is not None else [float(x) for x in ctrl_py._lim6.detach().cpu().tolist()],
+            row_s_v if row_s_v is not None else [float(x) for x in ctrl_py._row_scale.detach().cpu().tolist()],
         )
 
     # Valid zero coll_lift_assist_rad (index 42) must succeed (fails if B-P1-01 off-by-two bug returns!)
@@ -491,11 +491,19 @@ def test_rust_input_validation_raises_value_error() -> None:
     bad_gs[9] = bad_gs[8]  # dphi_blend_end == dphi_blend_start -> div-by-zero
     with pytest.raises(ValueError):
         _make_rctrl(gs_v=bad_gs)
-    for bad_cp_idx in (0, 1, 20, 21, 25, 27, 29, 31, 37, 38, 43, 54):
+    for bad_cp_idx in (0, 1, 7, 19, 20, 21, 25, 27, 29, 31, 37, 38, 41, 43, 47, 54):
         bad_cp = list(ctrl_params_valid)
         bad_cp[bad_cp_idx] = 0.0
         with pytest.raises(ValueError):
             _make_rctrl(cp_v=bad_cp)
+    bad_lim6 = [float(x) for x in ctrl_py._lim6.detach().cpu().tolist()]
+    bad_lim6[5] = 0.0
+    with pytest.raises(ValueError):
+        _make_rctrl(lim6_v=bad_lim6)
+    bad_row_scale = [float(x) for x in ctrl_py._row_scale.detach().cpu().tolist()]
+    bad_row_scale[2] = 0.0
+    with pytest.raises(ValueError):
+        _make_rctrl(row_s_v=bad_row_scale)
 
     # Bad RustGruActor weight dimension & negative rms_var must raise ValueError
     with pytest.raises(ValueError):

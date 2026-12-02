@@ -323,7 +323,7 @@ export class LeftDock {
                   <button class="seg-opt active" data-wcm="direct">单点直飞</button>
                   <button class="seg-opt" data-wcm="append">追加巡航点</button>
                 </div>
-                <input class="flat-range" type="range" id="ld-wp-alt" min="0.8" max="6.0" step="0.2" value="2.2" style="margin-top:7px" />
+                <input class="flat-range" type="range" id="ld-wp-alt" min="0.5" max="9.0" step="0.2" value="2.2" style="margin-top:7px" />
               </div>
             </section>
 
@@ -333,9 +333,9 @@ export class LeftDock {
                 <span class="sec-meta" id="ld-wp-count">4 航点</span>
               </div>
               <div class="wp-add-row">
-                <label class="axis-inp" title="X 轴坐标 (m)"><span>X</span><input class="num-inp" type="number" id="wp-in-x" value="2.0" step="0.5" min="-18" max="18" /></label>
-                <label class="axis-inp" title="Y 飞行高度 (m)"><span>Y</span><input class="num-inp" type="number" id="wp-in-y" value="2.2" step="0.2" min="0.6" max="8.5" /></label>
-                <label class="axis-inp" title="Z 轴坐标 (m)"><span>Z</span><input class="num-inp" type="number" id="wp-in-z" value="3.0" step="0.5" min="-18" max="18" /></label>
+                <label class="axis-inp" title="X 轴坐标 (m)"><span>X</span><input class="num-inp" type="number" id="wp-in-x" value="2.0" step="0.5" min="-20" max="20" /></label>
+                <label class="axis-inp" title="Y 飞行高度 (m)"><span>Y</span><input class="num-inp" type="number" id="wp-in-y" value="2.2" step="0.2" min="0.5" max="9.0" /></label>
+                <label class="axis-inp" title="Z 轴坐标 (m)"><span>Z</span><input class="num-inp" type="number" id="wp-in-z" value="3.0" step="0.5" min="-20" max="20" /></label>
                 <button class="action-btn accent" id="ld-wp-add">添加</button>
               </div>
               <div class="wp-list" id="ld-wp-list" style="margin-top:7px"></div>
@@ -1085,7 +1085,7 @@ export class LeftDock {
       setRange('#wt-abdp', m.abd_pitch_deg);
       setRange('#wt-abdy', m.abd_yaw_deg);
     }
-    setRange('#ld-alpha', b.alpha_rl);
+    setRange('#ld-alpha-sl', b.alpha_rl);
     setRange('#env-turb', b.turb_sigma);
     setRange('#env-wx', b.wind_base);
     setRange('#env-wz', b.wind_base);

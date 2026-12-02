@@ -307,6 +307,8 @@ impl RustClassicalController {
         let positive_divisors = [
             ("control_dt", ctrl_params[0]),
             ("mass", ctrl_params[1]),
+            ("k_vel[1]", ctrl_params[7]),
+            ("t_sched", ctrl_params[19]),
             ("t_int", ctrl_params[20]),
             ("t_track", ctrl_params[21]),
             ("t_relax", ctrl_params[25]),
@@ -315,7 +317,9 @@ impl RustClassicalController {
             ("kd_yaw", ctrl_params[31]),
             ("t_int_pitch", ctrl_params[37]),
             ("t_track_pitch", ctrl_params[38]),
+            ("yaw_wing_budget_rad", ctrl_params[41]),
             ("notch_q", ctrl_params[43]),
+            ("k_roll", ctrl_params[47]),
             ("glide_blend_tau", ctrl_params[54]),
         ];
         for (name, val) in positive_divisors {
@@ -328,6 +332,16 @@ impl RustClassicalController {
         if !inertia.iter().all(|&v| is_pos(v)) {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "inertia components must all be finite and > 0",
+            ));
+        }
+        if !lim6.iter().all(|&v| is_pos(v)) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "lim6 components must all be finite and > 0",
+            ));
+        }
+        if !row_scale.iter().all(|&v| is_pos(v)) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "row_scale components must all be finite and > 0",
             ));
         }
         if !(ctrl_params[42].is_finite() && ctrl_params[42] >= 0.0) {
