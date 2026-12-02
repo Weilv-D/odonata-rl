@@ -8,8 +8,9 @@ export function escHtml(value: unknown): string {
 }
 
 export function fmtSigned(n: number, digits = 1): string {
-  const s = n.toFixed(digits);
-  return n >= 0 ? `+${s}` : s;
+  const clean = Math.abs(n) < 0.5 * Math.pow(10, -digits) ? 0 : n;
+  const s = clean.toFixed(digits);
+  return clean >= 0 ? `+${s}` : s;
 }
 
 /** Write textContent only when changed (prevents unnecessary DOM mutation/invalidation at 40-50 Hz). */
@@ -93,9 +94,10 @@ export function markDragAwareRange(el: HTMLInputElement): void {
   });
   el.addEventListener('blur', end);
 
-  // Double-click any fader to snap cleanly back to its nominal default value
+  // Double-click any parameter fader to snap cleanly back to its nominal default value
+  // (skip timeline scrubbers or inputs explicitly opting out via data-no-dbl-reset)
   el.addEventListener('dblclick', () => {
-    if (el.disabled) return;
+    if (el.disabled || el.dataset.noDblReset === 'true') return;
     const def = el.dataset.default ?? el.defaultValue;
     if (def === undefined || def === '') return;
     el.value = def;
@@ -114,9 +116,11 @@ export function isRangeDragging(el: HTMLInputElement): boolean {
 
 export function syncRangeValue(el: HTMLInputElement, val: number): void {
   if (isRangeDragging(el)) return;
-  const next = String(val);
-  if (el.value !== next) {
-    el.value = next;
+  const step = Number(el.step);
+  const tol = Number.isFinite(step) && step > 0 ? step * 0.501 : 1e-4;
+  const cur = Number(el.value);
+  if (!Number.isFinite(cur) || Math.abs(cur - val) > tol) {
+    el.value = String(val);
     updateRangeFill(el);
   }
 }

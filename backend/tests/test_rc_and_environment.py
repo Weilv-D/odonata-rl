@@ -37,6 +37,12 @@ def test_sbus_and_crsf_roundtrip_and_crc() -> None:
     with pytest.raises(ValueError):
         decode_crsf_rc_frame(bytes(bad))
 
+    # Corrupt sync byte and verify CRSF sync-byte guard rejects frame
+    bad_sync = bytearray(crsf)
+    bad_sync[0] = 0x00
+    with pytest.raises(ValueError):
+        decode_crsf_rc_frame(bytes(bad_sync))
+
 
 def test_recoil_ground_effect_thermal_and_lipo() -> None:
     cfg = OdonataConfig()
@@ -76,6 +82,15 @@ def test_recoil_ground_effect_thermal_and_lipo() -> None:
     assert float(sim.last_root_load_pct[0].item()) > 0.0
 
 
+def _recv_until(ws, predicate, max_frames: int = 30):
+    last = {}
+    for _ in range(max_frames):
+        last = ws.receive_json()
+        if predicate(last):
+            return last
+    raise AssertionError(f"WS predicate not met within {max_frames} frames")
+
+
 def test_websocket_rc_waypoint_windtunnel_and_singlestep() -> None:
     client = TestClient(app)
     with client.websocket_connect("/ws/sim") as ws:
@@ -86,17 +101,32 @@ def test_websocket_rc_waypoint_windtunnel_and_singlestep() -> None:
         sbus_hex = encode_sbus_frame([1600, 1700, 1550, 1500, 1000, 2000, 1500, 1500]).hex()
         ws.send_json({"type": "rc_input", "sbus_hex": sbus_hex})
         ws.send_json({"type": "set_params", "physics": {"thermal": True, "sensor_noise": True}})
-        f1 = ws.receive_json()
+        f1 = _recv_until(
+            ws,
+            lambda f: f.get("control_mode") == "rc"
+            and f["physics"].get("thermal_on") is True
+            and f["sensors"].get("noise_on") is True,
+        )
         assert "sensors" in f1
 
         ws.send_json({"type": "set_waypoint", "pos": [2.5, 2.2, 3.0]})
+        ws.send_json({"type": "set_params", "running": False})
+        f_wp_paused = _recv_until(ws, lambda f: f.get("control_mode") == "waypoint" and f.get("running") is False)
+        ep_before = f_wp_paused["ep_t"]
         ws.send_json({"type": "step_once"})
-        f2 = ws.receive_json()
-        assert "telemetry" in f2
+        f2 = _recv_until(ws, lambda f: f["ep_t"] > ep_before + 0.015)
+        assert abs((f2["ep_t"] - ep_before) - 0.020) < 1e-3
 
-        ws.send_json({"type": "set_params", "control_mode": "manual", "free_flight": False, "manual": {"freq": 10.0, "dphi_deg": 90.0}})
-        f3 = ws.receive_json()
+        ws.send_json({
+            "type": "set_params",
+            "running": True,
+            "control_mode": "manual",
+            "free_flight": False,
+            "manual": {"freq": 10.0, "dphi_deg": 90.0},
+        })
+        f3 = _recv_until(ws, lambda f: f.get("control_mode") == "manual" and f.get("free_flight") is False)
         assert len(f3["physics"]["balance_force_N"]) == 3
+        assert abs(f3["cmd_total"][0] - 10.0) < 0.2
 
 
 def test_session_fault_persistence_wind_restore_and_timescale() -> None:
@@ -120,14 +150,11 @@ def test_session_fault_persistence_wind_restore_and_timescale() -> None:
     sess.handle_message({"type": "set_params", "control_mode": "residual_rl", "free_flight": True})
     assert abs(float(sess.env.sim.wind_base[0, 2].item())) < 1e-6
 
-    # 3) Slow-motion time_scale=0.25 keeps 50 Hz ep_time synced & gust active across sub-control frames
+    # 3) Exact fractional accumulator at time_scale=0.25 (1.25 substeps/frame at 100 Hz -> exact 8 frames = 0.020s)
     sess.handle_message({"type": "reset", "task_id": 0})
     sess.handle_message({"type": "set_params", "time_scale": 0.25})
     sess.handle_message({"type": "trigger_gust", "magnitude": 3.0, "angle_deg": 0.0, "duration_s": 1.0})
-    substeps_base = max(1, int(round(1.0 / (sess.stream_hz * sess.env.sim.dt))))
-    sub_per_frame = max(1, int(round(substeps_base * 0.25)))
-    frames_per_ctrl = sess.env.substeps // sub_per_frame
-    for _ in range(frames_per_ctrl - 1):
+    for _ in range(7):
         f_mid = sess.step_and_pack()
     assert f_mid["t"] < 0.020
     assert abs(f_mid["ep_t"] - 0.0) < 1e-4
@@ -135,6 +162,26 @@ def test_session_fault_persistence_wind_restore_and_timescale() -> None:
     assert abs(f_slow["t"] - 0.020) < 1e-4
     assert abs(f_slow["ep_t"] - 0.020) < 1e-4
     assert float(torch.linalg.norm(sess.env.sim.wind_gust[0]).item()) > 0.05
+
+    # 4) Long-horizon exactness across arbitrary non-integer time scales (< 1 substep = 0.002s drift over 80 frames)
+    for ts in (0.10, 0.25, 0.50, 1.50):
+        sess.handle_message({"type": "reset", "task_id": 0})
+        sess.handle_message({"type": "set_params", "time_scale": ts})
+        for _ in range(80):
+            f_ts = sess.step_and_pack()
+        expected_t = 80.0 * ts / sess.stream_hz
+        assert abs(f_ts["t"] - expected_t) <= sess.env.sim.dt + 1e-4
+
+    # 5) step_once from a mid-control-boundary paused frame completes an exact 50 Hz step (+0.020s ep_t)
+    sess.handle_message({"type": "reset", "task_id": 0})
+    sess.handle_message({"type": "set_params", "time_scale": 1.0})
+    f_half = sess.step_and_pack()  # 5 substeps (mid-boundary: ep_t == 0.0, t == 0.010)
+    assert abs(f_half["t"] - 0.010) < 1e-4
+    sess.handle_message({"type": "set_params", "running": False})
+    sess.handle_message({"type": "step_once"})
+    f_step = sess.step_and_pack()
+    assert abs(f_step["ep_t"] - 0.020) < 1e-4
+    assert abs(f_step["t"] - 0.020) < 1e-4
 
 
 def test_rc_safety_invariants_and_malformed_ws_resilience() -> None:
@@ -380,18 +427,34 @@ def test_console_v2_continuous_lifecycle_benchmark_battery_and_policies() -> Non
 
 
 def test_console_v3_abort_hold_waypoint_takeoff_and_disturbance_reset() -> None:
-    """Verify V3 console improvements: RC alpha non-clobber, abort_hold, IDLE->waypoint auto-takeoff, reset_all_disturbances."""
+    """Verify console safety invariants: RC alpha non-clobber, abort_hold, IDLE->waypoint takeoff, delete_waypoint, LANDING descent, Failsafe IDLE."""
     from backend.api.server import LiveDigitalTwinSession
 
     sess = LiveDigitalTwinSession()
 
-    # 1) Unchanged 30 Hz virtual rc_input ticks must not clobber global alpha_rl slider
+    # 1) B-P1-08: Unchanged 30 Hz virtual rc_input ticks (same alpha_switch=1.0) MUST NOT clobber global alpha_rl slider!
     sess.handle_message({"type": "set_params", "primary_mode": "rc"})
     sess.handle_message({"type": "rc_input", "roll": 0.0, "pitch": 0.0, "throttle": 0.5, "yaw": 0.0, "alpha_switch": 1.0, "source": "virtual"})
     sess.handle_message({"type": "set_params", "alpha_rl": 0.35})
-    sess.handle_message({"type": "rc_input", "roll": 0.1, "pitch": 0.0, "throttle": 0.5, "yaw": 0.0, "alpha_switch": 0.35, "source": "virtual"})
+    sess.handle_message({"type": "rc_input", "roll": 0.1, "pitch": 0.0, "throttle": 0.5, "yaw": 0.0, "alpha_switch": 1.0, "source": "virtual"})
     f_rc = sess.step_and_pack()
     assert abs(f_rc["session"]["alpha_rl_setting"] - 0.35) < 1e-2
+
+    # rc_input while in auto mode must NOT clobber alpha_rl either
+    sess.handle_message({"type": "set_params", "primary_mode": "auto", "alpha_rl": 0.42})
+    sess.handle_message({"type": "rc_input", "alpha_switch": 0.0, "source": "virtual"})
+    assert abs(sess.alpha_rl - 0.42) < 1e-2
+
+    # Selecting classical policy forces alpha_rl=0.0 cleanly
+    sess.handle_message({"type": "select_policy", "policy_id": "classical"})
+    assert sess.alpha_rl == 0.0
+
+    # Invalid flight_mode / arm_state enums are ignored cleanly
+    sess.handle_message({"type": "set_params", "primary_mode": "rc"})
+    sess.handle_message({"type": "rc_input", "flight_mode": "pos_hold", "arm_state": "armed"})
+    sess.handle_message({"type": "rc_input", "flight_mode": "bogus_mode", "arm_state": "bogus_arm"})
+    assert sess.rc.flight_submode == "pos_hold"
+    assert sess.rc.arm_state == "armed"
 
     # 2) abort_hold cancels active LANDING/RTH back to FLYING cleanly
     sess.handle_message({"type": "flight_action", "action": "land"})
@@ -401,16 +464,59 @@ def test_console_v3_abort_hold_waypoint_takeoff_and_disturbance_reset() -> None:
     f_h = sess.step_and_pack()
     assert f_h["flight_phase"] == "FLYING"
 
-    # 3) goto_waypoint & set_patrol from IDLE auto-trigger TAKEOFF instead of stalling on ground
+    # 3) goto_waypoint & set_patrol from IDLE auto-trigger TAKEOFF; TAKEOFF keeps ep_t frozen (B-P2-03)
     sess.handle_message({"type": "flight_action", "action": "reset_ground"})
-    assert sess.step_and_pack()["flight_phase"] == "IDLE"
+    f_idle = sess.step_and_pack()
+    assert f_idle["flight_phase"] == "IDLE"
     sess.handle_message({"type": "goto_waypoint", "index": 1})
-    f_wp = sess.step_and_pack()
-    assert f_wp["control_mode"] == "waypoint"
-    assert f_wp["flight_phase"] in ("TAKEOFF", "FLYING")
-    assert f_wp["running"] is True
+    f_wp1 = sess.step_and_pack()
+    f_wp2 = sess.step_and_pack()
+    assert f_wp1["control_mode"] == "waypoint"
+    assert f_wp1["flight_phase"] == "TAKEOFF"
+    assert f_wp1["running"] is True
+    assert abs(f_wp2["ep_t"] - f_wp1["ep_t"]) < 1e-6  # ep_time frozen during TAKEOFF
 
-    # 4) reset_all_disturbances atomically restores nominal wind, faults, and plant scaling
+    # 4) delete_waypoint index shift and empty-list hold safety
+    sess.handle_message({"type": "reset", "task_id": 0})
+    sess.handle_message({"type": "goto_waypoint", "index": 1})
+    assert sess.waypoint_idx == 1
+    sess.handle_message({"type": "delete_waypoint", "index": 0})
+    assert sess.waypoint_idx == 0  # shifted down to stay on the same waypoint!
+    while sess.waypoints:
+        sess.handle_message({"type": "delete_waypoint", "index": 0})
+    f_empty = sess.step_and_pack()
+    assert f_empty["session"]["waypoints"] == []
+    assert f_empty["session"]["waypoint_patrol"] is False
+
+    # 5) LANDING monotonic descent even inside thermal updraft
+    sess.handle_message({"type": "reset", "task_id": 0})
+    sess.handle_message({"type": "set_params", "physics": {"thermal": True}})
+    sess.env.sim.pos[0] = torch.tensor([3.5, 2.2, 4.5])  # inside thermal column
+    sess._patch_fast_sim()
+    sess.handle_message({"type": "flight_action", "action": "land"})
+    f_land0 = sess.step_and_pack()
+    tgt_y0 = f_land0["target_pos"][1]
+    for _ in range(30):
+        f_land1 = sess.step_and_pack()
+    assert f_land1["target_pos"][1] < tgt_y0 - 0.05
+
+    # 6) Failsafe touchdown transitions to IDLE at 0 Hz (no 8.25 Hz bounce!)
+    sess.handle_message({"type": "reset", "task_id": 0})
+    sess.handle_message({"type": "set_params", "primary_mode": "rc"})
+    sess.handle_message({"type": "trigger_failsafe", "active": True})
+    sess.env.sim.pos[0] = torch.tensor([0.0, 0.14, 0.0])
+    sess.env.sim.vel[0] = torch.tensor([0.0, -0.05, 0.0])
+    sess._patch_fast_sim()
+    for _ in range(25):
+        f_fs = sess.step_and_pack()
+        if f_fs["flight_phase"] == "IDLE":
+            break
+    assert f_fs["flight_phase"] == "IDLE"
+    f_fs_after = sess.step_and_pack()
+    assert f_fs_after["flight_phase"] == "IDLE"
+    assert f_fs_after["cmd_total"][0] == 0.0
+
+    # 7) reset_all_disturbances atomically restores nominal wind, faults, and plant scaling
     sess.handle_message({"type": "set_params", "wind_base": [2.2, 0.0, -1.2], "mass_scale": 1.25, "aero_scale": 0.85})
     sess.handle_message({"type": "set_fault", "wing_idx": 2, "health": 0.35, "stuck_deg": 9.0})
     sess.handle_message({"type": "reset_all_disturbances"})
@@ -421,6 +527,6 @@ def test_console_v3_abort_hold_waypoint_takeoff_and_disturbance_reset() -> None:
     assert abs(f_rst["session"]["aero_scale"] - 1.0) < 1e-3
     assert min(f_rst["servo_health"]) > 0.99
 
-    # 5) refresh_policies live scan succeeds cleanly
+    # 8) refresh_policies live scan succeeds cleanly
     sess.handle_message({"type": "refresh_policies"})
     assert len(sess.available_policies) >= 1

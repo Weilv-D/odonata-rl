@@ -45,6 +45,7 @@ export class ScopesRenderer {
   private lastUvlmDPhi = -999;
 
   private lastFrame: SimFrame | null = null;
+  private lastPushedSimT = Number.NaN;
   private lastUvlm: UVLMSweepPoint[] | null = null;
   private lastReplaySlice: SimFrame[] | null = null;
   private lastVis: ScopeVisibility = { force: true, residual: false, rc: false, uvlm: false };
@@ -119,6 +120,7 @@ export class ScopesRenderer {
   public clearHistory(): void {
     this.ringHead = 0;
     this.ringCount = 0;
+    this.lastPushedSimT = Number.NaN;
     this.lastUvlmDPhi = -999;
   }
 
@@ -128,19 +130,41 @@ export class ScopesRenderer {
     replaySlice: SimFrame[] | null = null,
     vis: ScopeVisibility = this.lastVis,
   ): void {
+    const prevFrame = this.lastFrame;
+    const visChanged =
+      vis.force !== this.lastVis.force
+      || vis.residual !== this.lastVis.residual
+      || vis.rc !== this.lastVis.rc
+      || vis.uvlm !== this.lastVis.uvlm;
     this.lastFrame = frame;
     this.lastUvlm = uvlmCruise;
     this.lastReplaySlice = replaySlice;
     this.lastVis = vis;
 
-    // Always push live force sample into O(1) ring buffer so switching tabs shows full history
-    if (replaySlice === null) {
+    // Push live force sample ONLY when simulation time actually advances (never wash out waveform while paused!)
+    const simAdvanced = frame.t !== this.lastPushedSimT;
+    if (replaySlice === null && (simAdvanced || this.ringCount === 0)) {
+      this.lastPushedSimT = frame.t;
       this.histTotal[this.ringHead] = frame.telemetry.lift_total_N;
       this.histFore[this.ringHead] = frame.telemetry.lift_fore_N;
       this.histHind[this.ringHead] = frame.telemetry.lift_hind_N;
       this.histRecoil[this.ringHead] = frame.physics?.recoil_y_N ?? 0;
       this.ringHead = (this.ringHead + 1) % this.maxLen;
       if (this.ringCount < this.maxLen) this.ringCount += 1;
+    }
+
+    // If paused with identical sim timestamp and unchanged visibility/replay, skip redundant canvas redraw
+    if (!simAdvanced && !visChanged && replaySlice === null && prevFrame !== null && !frame.running) {
+      return;
+    }
+
+    if (
+      (vis.force && this.forceCanvas.width === 0)
+      || (vis.residual && this.resCanvas.width === 0)
+      || (vis.rc && this.rcCanvas.width === 0)
+      || (vis.uvlm && this.uvlmCanvas.width === 0)
+    ) {
+      this.resize();
     }
 
     this.drawVisible(frame, uvlmCruise, replaySlice, vis);
@@ -423,20 +447,24 @@ export class ScopesRenderer {
 
     ctx.strokeStyle = 'rgba(255,255,255,0.08)';
     ctx.lineWidth = 1 * dpr;
+    ctx.font = `500 ${8.4 * dpr}px "JetBrains Mono", monospace`;
+    ctx.fillStyle = '#8d9cb0';
     for (const deg of [0, 90, 180]) {
       const xx = mapX(deg);
       ctx.beginPath();
       ctx.moveTo(xx, padT);
       ctx.lineTo(xx, h - padB);
       ctx.stroke();
+      ctx.textAlign = deg === 0 ? 'left' : (deg === 180 ? 'right' : 'center');
+      ctx.fillText(`${deg}°`, xx, padT + 8 * dpr);
     }
 
-    // Y-axis lift scale ticks
+    // Y-axis lift scale ticks (N)
     ctx.font = `500 ${8.8 * dpr}px "JetBrains Mono", monospace`;
     ctx.fillStyle = '#8d9cb0';
     ctx.textAlign = 'right';
-    ctx.fillText(`${this.uvlmLMax.toFixed(1)}`, padL - 4 * dpr, padT + 7 * dpr);
-    ctx.fillText(`${this.uvlmLMin.toFixed(1)}`, padL - 4 * dpr, h - padB);
+    ctx.fillText(`${this.uvlmLMax.toFixed(1)}N`, padL - 3 * dpr, padT + 7 * dpr);
+    ctx.fillText(`${this.uvlmLMin.toFixed(1)}N`, padL - 3 * dpr, h - padB);
 
     ctx.strokeStyle = 'rgba(56, 189, 248, 0.82)';
     ctx.lineWidth = 1.6 * dpr;

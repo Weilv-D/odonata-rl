@@ -57,20 +57,20 @@ function mountShell(root: HTMLElement): void {
           <button class="inline-btn" id="help-close">关闭 [ESC]</button>
         </div>
         <div class="kbd-grid">
-          <kbd>Space</kbd><span>运行 / 暂停仿真（RC 遥控模式自动锁定防误触）</span>
-          <kbd>.</kbd><span>暂停态下单步推进（单帧控制周期切片）</span>
-          <kbd>W A S D</kbd><span>RC 遥控：前后俯仰 / 左右滚转（支持平滑斜坡）</span>
+          <kbd>Space</kbd><span>运行 / 暂停仿真（回放态下为播放/暂停；RC 遥控模式防误触）</span>
+          <kbd>.</kbd><span>暂停态单步推进 50 Hz 控制周期（回放态步进 1 帧）</span>
+          <kbd>W A S D / 方向键</kbd><span>RC 遥控：前后俯仰 / 左右滚转（支持平滑斜坡）</span>
           <kbd>Q / E</kbd><span>RC 遥控：左偏航 / 右偏航</span>
-          <kbd>R / F</kbd><span>RC 遥控：上升(加油门) / 下降(减油门)，亦支持 Shift / C</span>
-          <kbd>单击地面 / 雷达</kbd><span>航点模式直接指派目标；自主模式按住 Shift + 点击</span>
+          <kbd>R / F / Shift / C</kbd><span>RC 遥控：上升(加油门) / 下降(减油门)，亦支持 PgUp/PgDn</span>
+          <kbd>单击地面 / 雷达</kbd><span>航点模式直接指派目标；自主模式按住 Shift + 点击地面</span>
           <kbd>1 - 7</kbd><span>切换镜头视角（尾随 / FPV / 等轴 / 前 / 侧 / 顶 / 尾迹）</span>
           <kbd>双击 3D 画布</kbd><span>快速复位当前镜头跟随姿态</span>
           <kbd>I</kbd><span>展开 / 收起右上角航空仪表盘与雷达</span>
           <kbd>[ / ]</kbd><span>分别折叠或展开左侧控制栏 / 右侧遥测栏</span>
           <kbd>H</kbd><span>切换专注全屏视图（同时收起左右侧栏）</span>
           <kbd>L</kbd><span>展开 / 收起底部系统日志抽屉</span>
-          <kbd>双击任意滑块</kbd><span>一键恢复该参数的标称默认值</span>
-          <kbd>?</kbd><span>打开 / 关闭本帮助窗口</span>
+          <kbd>双击任意滑块</kbd><span>一键恢复该参数的标称默认值（时间轴滑块除外）</span>
+          <kbd>? / /</kbd><span>打开 / 关闭本帮助窗口</span>
         </div>
       </div>
     </div>
@@ -115,9 +115,16 @@ function bootstrap(): void {
         store.showToast(`已连接手柄: ${gpName.slice(0, 24)}`, 'ok');
       }
     },
+    () => {
+      client.sendRcHeartbeat();
+    },
   );
 
   const switchPrimaryMode = (pm: PrimaryMode) => {
+    if (store.isReplaying) {
+      store.showToast('历史回放模式下不可切换实时模式，请先退出回放', 'warn');
+      return;
+    }
     if (!client.isOnline) {
       store.showToast('测控链路未连接，无法切换模式', 'warn');
       return;
@@ -140,6 +147,11 @@ function bootstrap(): void {
   };
 
   const toggleRun = () => {
+    if (store.isReplaying) {
+      store.toggleReplayPlay();
+      sound.click(true);
+      return;
+    }
     if (!client.isOnline) {
       store.showToast('测控链路未连接', 'warn');
       return;
@@ -169,7 +181,11 @@ function bootstrap(): void {
     onModeSwitch: switchPrimaryMode,
     onToggleRun: toggleRun,
     onStepOnce: () => {
-      client.stepOnce();
+      if (store.isReplaying) {
+        store.scrubReplay(store.replayIndex + 1);
+      } else {
+        client.stepOnce();
+      }
       sound.click();
     },
     onToggleSfx: () => {
@@ -266,11 +282,20 @@ function bootstrap(): void {
       sound.click();
     },
     onFlightAction: (action) => {
+      if (store.isReplaying) {
+        store.showToast('历史回放模式下请先退出回放再执行飞行指令', 'warn');
+        return;
+      }
       if (action === 'reset_air' || action === 'takeoff') {
         scene3d.clearTrails();
         rightDock.clearScopeHistory();
         store.resetLiveMetrics();
         store.alertEngine.reset();
+      }
+      if (action === 'emergency_kill') {
+        rcCockpit.syncArmState('kill');
+      } else if (action === 'takeoff' && rcCockpit.armState === 'kill') {
+        rcCockpit.syncArmState('armed');
       }
       client.sendFlightAction(action);
       store.addLog('info', 'CTRL', `视口快捷动作: ${ACTION_ZH[action] ?? action}`);
@@ -296,7 +321,7 @@ function bootstrap(): void {
     },
     onOpenReplay: () => {
       store.setUi({ rightTab: 'lab', rightCollapsed: false });
-      store.setReplayMode(true, Math.max(0, store.recordedFrames.length - 1));
+      store.setReplayMode(true, Math.max(0, store.recordedCount - 1));
     },
     onSetRcAlpha: (v) => {
       client.setAlphaRl(v);
@@ -307,6 +332,10 @@ function bootstrap(): void {
 
   // Click-to-Fly 3D Waypoints (honors user's Direct vs Append click mode!)
   const handleWaypointPick = (pos: [number, number, number], forceAppend = false) => {
+    if (store.isReplaying) {
+      store.showToast('历史回放模式下不可下发航点', 'warn');
+      return;
+    }
     if (!client.isOnline) {
       store.showToast('测控链路未连接，航点未下发', 'warn');
       return;
@@ -320,6 +349,18 @@ function bootstrap(): void {
   };
   scene3d.onGroundWaypointClick = (pos) => handleWaypointPick(pos, false);
   vpHud.overlay.onRadarWaypointClick = handleWaypointPick;
+
+  client.onDisconnect = () => {
+    sound.silence();
+    rcCockpit.resetVirtualDrag(false);
+    topBar.sync();
+    vpHud.syncUi();
+  };
+  client.onReconnect = () => {
+    scene3d.clearTrails();
+    rightDock.clearScopeHistory();
+    store.handleReconnectReset();
+  };
 
   // Debounced workspace layout sync — ONLY runs when dock/zen/drawer geometry actually changes!
   let lastLayoutSig = '';
@@ -341,9 +382,22 @@ function bootstrap(): void {
     }, 210);
   };
 
-  // rAF-coalesced frame state (prevents multiple redundant renders on WS packet bursts)
+  // rAF-coalesced frame state (prevents multiple redundant renders on 100 Hz WS packet bursts)
   let pendingFrame: SimFrame | null = null;
   let wasRcMode = false;
+  let lastSyncedRefPathVer = -1;
+
+  const syncRcCockpitMode = (f: SimFrame | null) => {
+    const isRc = Boolean(f && f.control_mode === 'rc');
+    rcCockpit.active = isRc;
+    // Keep backend RC watchdog alive via 5Hz heartbeat when modal/replay/pause/crashed suppresses 30Hz stick loop
+    rcCockpit.heartbeatOnly = isRc && (
+      store.isReplaying
+      || store.helpOpen
+      || !f!.running
+      || f!.flight_phase === 'CRASHED'
+    );
+  };
 
   const consumeFrame = (f: SimFrame) => {
     const isRc = f.control_mode === 'rc';
@@ -351,11 +405,19 @@ function bootstrap(): void {
     const enteredRc = isRc && !wasRcMode;
     wasRcMode = isRc;
 
-    rcCockpit.active = isRc && !store.isReplaying && !store.helpOpen;
+    syncRcCockpitMode(f);
     rcCockpit.syncSwitchesFromTelemetry(f.rc, enteredRc);
-    scene3d.directWaypointClick = isWp;
-    scene3d.blockGroundClick = isRc || f.control_mode === 'manual';
-    viewportEl.classList.toggle('wp-pick-cursor', isWp);
+    scene3d.directWaypointClick = isWp && !store.isReplaying;
+    scene3d.blockGroundClick = isRc || f.control_mode === 'manual' || store.isReplaying;
+    vpHud.overlay.allowRadarClick = (isWp || f.control_mode === 'residual_rl' || f.control_mode === 'classical') && !store.isReplaying;
+    viewportEl.classList.toggle('wp-pick-cursor', isWp && !store.isReplaying);
+
+    // Zero-drop ref_path sync: driven by store.refPathVersion captured on every WS packet before rAF coalescing
+    if (!store.isReplaying && store.refPathVersion !== lastSyncedRefPathVer) {
+      lastSyncedRefPathVer = store.refPathVersion;
+      scene3d.setReferencePath(store.latestRefPath);
+      vpHud.overlay.setReferencePath(store.latestRefPath);
+    }
 
     scene3d.updateFromFrame(f, store.isReplaying);
     const wingAudioActive = f.running && !store.isReplaying && f.flight_phase !== 'IDLE' && f.flight_phase !== 'CRASHED';
@@ -373,6 +435,7 @@ function bootstrap(): void {
   store.subscribe((ev) => {
     if (ev === 'link') {
       topBar.sync();
+      vpHud.syncUi();
       return;
     }
     if (ev === 'toast') {
@@ -389,7 +452,9 @@ function bootstrap(): void {
       return;
     }
     if (ev === 'recorder') {
+      syncRcCockpitMode(store.activeFrame);
       topBar.sync();
+      leftDock.sync();
       rightDock.syncRecorder();
       return;
     }
@@ -400,10 +465,7 @@ function bootstrap(): void {
     if (ev === 'ui') {
       syncWorkspaceLayout();
       helpModalEl.hidden = !store.helpOpen;
-      if (store.helpOpen) rcCockpit.active = false;
-      else if (store.activeFrame) {
-        rcCockpit.active = store.activeFrame.control_mode === 'rc' && !store.isReplaying;
-      }
+      syncRcCockpitMode(store.activeFrame);
       topBar.sync();
       leftDock.sync();
       rightDock.syncUiTabs();
@@ -421,11 +483,13 @@ function bootstrap(): void {
     if (e.target === helpModalEl) store.setUi({ helpOpen: false });
   });
 
-  // Global Keyboard Shortcuts (Escape-first, modifier-safe, focus-safe & RC-safe)
+  // Global Keyboard Shortcuts (Escape-first, modal-isolated, modifier-safe, focus-safe & RC-safe)
   window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && store.helpOpen) {
-      e.preventDefault();
-      store.setUi({ helpOpen: false });
+    if (store.helpOpen) {
+      if (e.key === 'Escape' || e.key === '?' || e.key === '/') {
+        e.preventDefault();
+        store.setUi({ helpOpen: false });
+      }
       return;
     }
     if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -437,7 +501,7 @@ function bootstrap(): void {
       return;
     }
 
-    const isRc = store.activeFrame?.control_mode === 'rc' && !store.isReplaying && !store.helpOpen;
+    const isRc = store.activeFrame?.control_mode === 'rc' && !store.isReplaying;
     if (e.code === 'Space') {
       e.preventDefault();
       if (isRc) return;
@@ -449,14 +513,19 @@ function bootstrap(): void {
       return;
     }
     if (e.key === '?' || e.key === '/') {
-      store.setUi({ helpOpen: !store.helpOpen });
+      e.preventDefault();
+      store.setUi({ helpOpen: true });
       return;
     }
     // Avoid stray single-letter UI toggles while actively flying in RC mode
     if (isRc) return;
 
     if (e.key === '.') {
-      client.stepOnce();
+      if (store.isReplaying) {
+        store.scrubReplay(store.replayIndex + 1);
+      } else {
+        client.stepOnce();
+      }
       sound.click();
     } else if (e.key.toLowerCase() === 'l') {
       store.setUi({ logDrawerOpen: !store.logDrawerOpen });
@@ -478,6 +547,14 @@ function bootstrap(): void {
     }
   });
 
+  const onVisibilityChange = () => {
+    if (document.hidden) {
+      rcCockpit.clearKeyboardState();
+      rcCockpit.resetVirtualDrag(true);
+    }
+  };
+  document.addEventListener('visibilitychange', onVisibilityChange);
+
   window.addEventListener('resize', () => {
     scene3d.resize();
     rightDock.resizeScopes();
@@ -489,56 +566,69 @@ function bootstrap(): void {
     }
   });
 
-  // Main unified rAF loop: real-time replay pacing, coalesced frame ingest, 3D render & FPS meter
+  // Main unified rAF loop: fault-isolated, exact-dt replay pacing, coalesced frame ingest, 3D render & FPS meter
   let rafId = 0;
   let fpsCount = 0;
   let fpsStamp = performance.now();
   let lastRafMs = performance.now();
   let replaySimAccum = 0;
+  let lastRafErrAt = 0;
 
   const animate = (nowMs: number) => {
     rafId = requestAnimationFrame(animate);
-    const dtS = Math.min(0.1, Math.max(0, (nowMs - lastRafMs) * 0.001));
-    lastRafMs = nowMs;
+    try {
+      const dtS = Math.min(0.1, Math.max(0, (nowMs - lastRafMs) * 0.001));
+      lastRafMs = nowMs;
 
-    // Timestamp-accurate replay advancement
-    if (store.isReplaying && store.replayPlaying && store.recordedFrames.length >= 2) {
-      replaySimAccum += dtS * store.replaySpeed;
-      let steps = 0;
-      const frames = store.recordedFrames;
-      let idx = store.replayIndex;
-      while (idx + 1 < frames.length) {
-        const frameDt = Math.max(0.01, Math.min(0.15, frames[idx + 1].t - frames[idx].t));
-        if (replaySimAccum >= frameDt) {
-          replaySimAccum -= frameDt;
-          idx += 1;
-          steps += 1;
-        } else {
-          break;
+      // Exact timestamp-accurate replay advancement (handles 0.1x..2.0x recordings without 5x slow-mo distortion)
+      if (store.isReplaying && store.replayPlaying && store.recordedCount >= 2) {
+        replaySimAccum += dtS * store.replaySpeed;
+        let steps = 0;
+        let idx = store.replayIndex;
+        const total = store.recordedCount;
+        while (idx + 1 < total) {
+          const fCur = store.getRecordedFrame(idx);
+          const fNext = store.getRecordedFrame(idx + 1);
+          const rawDt = fCur && fNext ? fNext.t - fCur.t : 0.01;
+          const fallbackDt = 1 / Math.max(10, fCur?.stream_hz ?? 100);
+          const frameDt = rawDt > 0.0005 ? Math.min(0.25, rawDt) : fallbackDt;
+          if (replaySimAccum >= frameDt) {
+            replaySimAccum -= frameDt;
+            idx += 1;
+            steps += 1;
+          } else {
+            break;
+          }
         }
+        if (steps > 0) {
+          store.advanceReplayFrame(steps);
+        }
+      } else {
+        replaySimAccum = 0;
       }
-      if (steps > 0) {
-        store.advanceReplayFrame(steps);
+
+      // Apply latest coalesced telemetry frame right before WebGL render
+      if (pendingFrame !== null) {
+        const f = pendingFrame;
+        pendingFrame = null;
+        consumeFrame(f);
       }
-    } else {
-      replaySimAccum = 0;
-    }
 
-    // Apply latest coalesced telemetry frame right before WebGL render
-    if (pendingFrame !== null) {
-      const f = pendingFrame;
-      pendingFrame = null;
-      consumeFrame(f);
-    }
+      scene3d.render();
 
-    scene3d.render();
-
-    fpsCount += 1;
-    if (nowMs - fpsStamp >= 1000) {
-      const fps = Math.round((fpsCount * 1000) / (nowMs - fpsStamp));
-      fpsCount = 0;
-      fpsStamp = nowMs;
-      store.setRenderFps(fps);
+      fpsCount += 1;
+      if (nowMs - fpsStamp >= 1000) {
+        const fps = Math.round((fpsCount * 1000) / (nowMs - fpsStamp));
+        fpsCount = 0;
+        fpsStamp = nowMs;
+        store.setRenderFps(fps);
+      }
+    } catch (err) {
+      const tErr = performance.now();
+      if (tErr - lastRafErrAt > 3000) {
+        lastRafErrAt = tErr;
+        store.addLog('error', 'SYS', `渲染帧异常已隔离: ${String(err)}`);
+      }
     }
   };
   rafId = requestAnimationFrame(animate);
@@ -546,6 +636,7 @@ function bootstrap(): void {
   window.addEventListener('beforeunload', () => {
     cancelAnimationFrame(rafId);
     if (layoutResizeTimer !== null) window.clearTimeout(layoutResizeTimer);
+    document.removeEventListener('visibilitychange', onVisibilityChange);
     client.dispose();
     rcCockpit.dispose();
     vpHud.dispose();
@@ -558,8 +649,6 @@ function bootstrap(): void {
   syncWorkspaceLayout();
   vpHud.syncUi();
   logDrawer.sync();
-  client.fetchPolicies();
-  client.fetchExperimentsSummary();
   client.connect();
 }
 

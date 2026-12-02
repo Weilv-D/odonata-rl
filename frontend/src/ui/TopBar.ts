@@ -183,7 +183,7 @@ export class TopBar {
     if (this.store.isRecording) {
       this.recPill.hidden = false;
       setClass(this.recPill, 'status-pill rec-pill recording');
-      setText(this.recPill, `● REC ${this.store.recordedFrames.length}`);
+      setText(this.recPill, `● REC ${this.store.recordedCount}`);
     } else if (replaying) {
       this.recPill.hidden = false;
       setClass(this.recPill, 'status-pill rec-pill replaying');
@@ -211,15 +211,20 @@ export class TopBar {
       setClass(this.battPill, `status-pill clickable batt-pill ${bCls}`);
       setText(this.battPill, inf ? '⚡ ∞' : `⚡ ${Math.round(soc)}%`);
 
-      // Always-visible effective control law / alpha pill
+      // Always-visible effective control law / alpha pill (surfaces safety override reason cleanly)
       const isRl = f.alpha_rl > 0.01 && f.control_mode !== 'manual';
-      setClass(this.policyPill, `status-pill clickable alpha-pill ${isRl ? 'rl' : 'base'}`);
+      const ov = f.alpha_override_reason;
+      const isSafetyOverride = Boolean(ov && ov !== 'CLASSICAL_SELECTED' && ov !== 'WIND_TUNNEL');
+      setClass(this.policyPill, `status-pill clickable alpha-pill ${isRl ? 'rl' : (isSafetyOverride ? 'warn' : 'base')}`);
       setText(
         this.policyPill,
         f.control_mode === 'manual'
           ? '开环直驱'
-          : (isRl ? `RL α=${f.alpha_rl.toFixed(2)}` : '经典底座'),
+          : (isRl ? `RL α=${f.alpha_rl.toFixed(2)}` : (isSafetyOverride ? '经典 (安全接管)' : '经典底座')),
       );
+      this.policyPill.title = ov
+        ? `当前生效 α_eff = ${f.alpha_rl.toFixed(2)} (${ov}) · 点击跳转策略控制`
+        : `当前生效控制律权重 α_eff = ${f.alpha_rl.toFixed(2)} · 点击跳转策略控制`;
 
       if (replaying) {
         this.btnRun.classList.toggle('active', this.store.replayPlaying);

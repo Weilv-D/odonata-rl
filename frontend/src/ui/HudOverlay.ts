@@ -35,6 +35,7 @@ export class HudOverlay {
   private pingRafId: number | null = null;
   private pendingMoveClient: { x: number; y: number } | null = null;
 
+  public allowRadarClick = true;
   public getWaypointAltM: () => number = () => 2.2;
   public onRadarWaypointClick?: (pos: [number, number, number], append: boolean) => void;
   public onRadarRangeChange?: (rangeM: number) => void;
@@ -94,7 +95,7 @@ export class HudOverlay {
     };
 
     this.handleClick = (ev: MouseEvent) => {
-      if (!this.onRadarWaypointClick) return;
+      if (!this.allowRadarClick || !this.onRadarWaypointClick) return;
       const world = this.clientToWorld(ev.clientX, ev.clientY);
       if (!world) return;
       const wx = Math.max(-18, Math.min(18, Math.round(world[0] * 10) / 10));
@@ -111,11 +112,24 @@ export class HudOverlay {
     this.radarCv.addEventListener('click', this.handleClick);
   }
 
+  public cancelAnimations(): void {
+    if (this.hoverRafId !== null) {
+      cancelAnimationFrame(this.hoverRafId);
+      this.hoverRafId = null;
+    }
+    if (this.pingRafId !== null) {
+      cancelAnimationFrame(this.pingRafId);
+      this.pingRafId = null;
+    }
+    this.clickPing = null;
+  }
+
   private pumpClickPing(): void {
-    if (this.pingRafId !== null) return;
+    // When live telemetry is running, draw() already refreshes at 60Hz; only pump standalone rAF when paused!
+    if (this.lastFrame?.running || this.pingRafId !== null) return;
     const step = () => {
       this.pingRafId = null;
-      if (!this.clickPing || !this.lastFrame) return;
+      if (!this.clickPing || !this.lastFrame || this.lastFrame.running) return;
       this.drawRadar(this.lastFrame);
       if (this.clickPing) {
         this.pingRafId = requestAnimationFrame(step);
@@ -212,7 +226,11 @@ export class HudOverlay {
     stroke?: string,
   ): void {
     ctx.beginPath();
-    ctx.roundRect(x, y, w, h, r);
+    if (typeof ctx.roundRect === 'function') {
+      ctx.roundRect(x, y, w, h, r);
+    } else {
+      ctx.rect(x, y, w, h);
+    }
     ctx.fillStyle = fill;
     ctx.fill();
     if (stroke) {
@@ -352,6 +370,7 @@ export class HudOverlay {
     ctx.stroke();
 
     // 4) Fixed Aircraft Reticle (Center Wings + Bore Sight)
+    ctx.save();
     ctx.strokeStyle = '#f5a623';
     ctx.lineWidth = 2.4 * dpr;
     ctx.lineCap = 'round';
@@ -363,6 +382,7 @@ export class HudOverlay {
     ctx.lineTo(cx + 7 * dpr, cy);
     ctx.lineTo(cx + 7 * dpr, cy + 5 * dpr);
     ctx.stroke();
+    ctx.restore();
 
     ctx.fillStyle = '#f5a623';
     ctx.beginPath();
@@ -675,18 +695,23 @@ export class HudOverlay {
       ctx.setLineDash([]);
     }
 
-    // Top-center cardinal label (unobstructed — .inst-badge sits at top-left!)
+    // Top-center & lateral cardinal labels (+X points left in top-down +Z-up view)
     const pad = 5 * dpr;
     ctx.font = `600 ${fs * 0.86}px "JetBrains Mono", monospace`;
     ctx.fillStyle = '#cbd5e1';
     ctx.textAlign = 'center';
     ctx.fillText('N +Z', cx, 13 * dpr);
+    ctx.font = `500 ${fs * 0.74}px "JetBrains Mono", monospace`;
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.72)';
+    ctx.textAlign = 'left';
+    ctx.fillText('+X', 4 * dpr, cy - 4 * dpr);
 
     // Bottom status / hover coordinate bar
     const pillH = fs * 1.48;
+    const clickHint = this.allowRadarClick ? '点击设点' : '监控视图';
     const footerTxt = this.hoverWorld
-      ? `(${this.hoverWorld[0].toFixed(1)}, ${this.hoverWorld[1].toFixed(1)}) m · 点击设点`
-      : `±${rangeM}m · 滚轮缩放 · 点击设点`;
+      ? `(${this.hoverWorld[0].toFixed(1)}, ${this.hoverWorld[1].toFixed(1)}) m · ${clickHint}`
+      : `±${rangeM}m · 滚轮缩放 · ${clickHint}`;
     const fw = Math.min(w - pad * 2, ctx.measureText(footerTxt).width + 12 * dpr);
     this.drawPill(ctx, cx - fw * 0.5, h - pad - pillH, fw, pillH, 4 * dpr, 'rgba(7, 11, 17, 0.88)', 'rgba(255, 255, 255, 0.14)');
     ctx.fillStyle = this.hoverWorld ? '#38bdf8' : '#b2c2d4';

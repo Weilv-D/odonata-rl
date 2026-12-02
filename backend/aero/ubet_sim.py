@@ -415,6 +415,7 @@ class VectorizedDragonflySim:
         self.last_strip_forces = torch.zeros((b, 4, self.n_strips, 3), dtype=torch.float32, device=dev)
         self.last_strip_aoa_deg = torch.zeros((b, 4, self.n_strips), dtype=torch.float32, device=dev)
         self.last_strip_stalled = torch.zeros((b, 4, self.n_strips), dtype=torch.bool, device=dev)
+        self.last_wing_stalled = torch.zeros((b, 4), dtype=torch.bool, device=dev)
 
         # Inertial recoil, structural load, ground-effect & 2S LiPo electrical states
         self.last_force_body = torch.zeros((b, 3), dtype=torch.float32, device=dev)
@@ -537,6 +538,7 @@ class VectorizedDragonflySim:
         self.last_strip_forces[env_ids] = 0.0
         self.last_strip_aoa_deg[env_ids] = 0.0
         self.last_strip_stalled[env_ids] = False
+        self.last_wing_stalled[env_ids] = False
         self.last_force_body[env_ids] = 0.0
         self.last_torque_body[env_ids] = 0.0
         self.last_recoil_y[env_ids] = 0.0
@@ -1671,6 +1673,7 @@ class VectorizedDragonflySim:
         self.last_thrust = F_wings_b[:, 2] + F_body_drag[:, 2]
         self.last_power = dP_strip.sum(dim=(1, 2))
         self.last_stall_ratio = stalled.float().mean(dim=(1, 2))
+        self.last_wing_stalled = stalled.any(dim=-1)
         self.last_wake_dw = w_wake[:, 2:4, :].mean(dim=(1, 2))
 
         if compute_telemetry:

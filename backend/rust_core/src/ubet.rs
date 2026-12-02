@@ -280,6 +280,7 @@ pub struct RustUbetSim {
     pub last_strip_forces: [[[f32; 3]; MAX_STRIPS]; 4],
     pub last_strip_aoa_deg: [[f32; MAX_STRIPS]; 4],
     pub last_strip_stalled: [[bool; MAX_STRIPS]; 4],
+    pub last_wing_stalled: [bool; 4],
 
     // Battery & thermal
     pub batt_soc: f32,
@@ -358,6 +359,29 @@ impl RustUbetSim {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "n_strips must be in 1..={MAX_STRIPS}, got {n_strips}"
             )));
+        }
+        if !(dt.is_finite() && dt > 0.0) {
+            return Err(pyo3::exceptions::PyValueError::new_err("dt must be positive and finite"));
+        }
+        let exp4 = 4 * n_strips;
+        let exp2 = 2 * n_strips;
+        for (name, len, exp) in [
+            ("t_r", t_r.len(), exp4),
+            ("t_chord", t_chord.len(), exp4),
+            ("t_darea", t_darea.len(), exp4),
+            ("t_darea_tl", t_darea_tl.len(), exp4),
+            ("t_zqc", t_zqc.len(), exp4),
+            ("t_builtin_tw", t_builtin_tw.len(), exp4),
+            ("t_rigid_tw", t_rigid_tw.len(), exp4),
+            ("t_rot_coeff", t_rot_coeff.len(), exp4),
+            ("t_am_coeff", t_am_coeff.len(), exp4),
+            ("t_fore_wake_denom", t_fore_wake_denom.len(), exp2),
+        ] {
+            if len != exp {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "{name} length {len} != expected {exp}"
+                )));
+            }
         }
         if scalars.len() < 46 {
             return Err(pyo3::exceptions::PyValueError::new_err(
@@ -527,6 +551,7 @@ impl RustUbetSim {
             last_strip_forces: [[[0.0; 3]; MAX_STRIPS]; 4],
             last_strip_aoa_deg: [[0.0; MAX_STRIPS]; 4],
             last_strip_stalled: [[false; MAX_STRIPS]; 4],
+            last_wing_stalled: [false; 4],
 
             batt_soc: 1.0,
             batt_mah_used: 0.0,
@@ -694,6 +719,46 @@ impl RustUbetSim {
         self.thermal_strength = thermal_params[3];
     }
 
+    /// Surgical mid-flight state patch (pose/actuators/wind_turb/battery) WITHOUT touching
+    /// internal delay queue, wake ring buffer, or IMU biquad filter history.
+    #[allow(clippy::too_many_arguments)]
+    pub fn patch_dynamic_state(
+        &mut self,
+        pos: [f32; 3],
+        vel: [f32; 3],
+        quat: [f32; 4],
+        omega: [f32; 3],
+        psi_f: f32,
+        psi_h: f32,
+        sim_time: f32,
+        f_act: f32,
+        theta_act: [f32; 4],
+        abd_act: [f32; 2],
+        u_fwd_filt: f32,
+        wind_turb: [f32; 3],
+        batt_state: [f32; 7],
+    ) {
+        self.pos = pos;
+        self.vel = vel;
+        self.quat = quat;
+        self.omega = omega;
+        self.psi_f = psi_f;
+        self.psi_h = psi_h;
+        self.sim_time = sim_time;
+        self.f_act = f_act;
+        self.theta_act = theta_act;
+        self.abd_act = abd_act;
+        self.u_fwd_filt = u_fwd_filt;
+        self.wind_turb = wind_turb;
+        self.batt_soc = batt_state[0];
+        self.batt_mah_used = batt_state[1];
+        self.batt_voltage_v = batt_state[2];
+        self.batt_current_a = batt_state[3];
+        self.elec_power_w = batt_state[4];
+        self.motor_temp_c = batt_state[5];
+        self.endurance_min = batt_state[6];
+    }
+
     /// Directly overwrite tethered wind-tunnel pose & laminar flow state.
     pub fn set_tethered_state(
         &mut self,
@@ -740,9 +805,9 @@ impl RustUbetSim {
         (pwr_sum, stall_sum)
     }
 
-    /// Export compact flat state vector (80 floats) + on_ground bool for fast Python sync.
-    pub fn read_compact_state(&self) -> (Vec<f32>, bool) {
-        let mut out = Vec::with_capacity(80);
+    /// Export compact flat state vector (76 floats) + on_ground bool + per-wing stall flags.
+    pub fn read_compact_state(&self) -> (Vec<f32>, bool, [bool; 4]) {
+        let mut out = Vec::with_capacity(76);
         // [0..3] pos, [3..6] vel, [6..10] quat, [10..13] omega
         out.extend_from_slice(&self.pos);
         out.extend_from_slice(&self.vel);
@@ -767,9 +832,7 @@ impl RustUbetSim {
         out.extend_from_slice(&self.last_body_accel);
         out.extend_from_slice(&self.last_force_body);
         out.extend_from_slice(&self.last_torque_body);
-        // [45..48] last_force_world[3]
-        out.extend_from_slice(&self.last_force_world);
-        // [48..59] scalar telemetry
+        // [45..56] scalar telemetry
         out.push(self.last_lift_total);
         out.push(self.last_lift_fore);
         out.push(self.last_lift_hind);
@@ -781,12 +844,12 @@ impl RustUbetSim {
         out.push(self.last_recoil_y);
         out.push(self.last_ground_effect_pct);
         out.push(self.last_thermal_updraft);
-        // [59..72] structural loads & dphi_actual
+        // [56..69] structural loads
         out.extend_from_slice(&self.last_root_bending_nm);
         out.extend_from_slice(&self.last_root_twist_nm);
         out.extend_from_slice(&self.last_wing_bend_deg);
         out.push(self.last_root_load_pct);
-        // [72..79] battery
+        // [69..76] battery
         out.push(self.batt_soc);
         out.push(self.batt_mah_used);
         out.push(self.batt_voltage_v);
@@ -794,9 +857,7 @@ impl RustUbetSim {
         out.push(self.elec_power_w);
         out.push(self.motor_temp_c);
         out.push(self.endurance_min);
-        // [79] dphi_actual_deg
-        out.push(self.last_dphi_actual_deg);
-        (out, self.last_on_ground)
+        (out, self.last_on_ground, self.last_wing_stalled)
     }
 
     /// Export per-strip diagnostics only when needed (include_strips=True).
@@ -1091,6 +1152,7 @@ impl RustUbetSim {
             let zm = self.t_zmount[w];
             let mut root_bend = 0.0f32;
             let mut root_twist = 0.0f32;
+            let mut wing_stalled = false;
 
             for j in 0..ns {
                 let r = self.t_r[w][j];
@@ -1214,6 +1276,7 @@ impl RustUbetSim {
                 let is_st = check_stall_speed && (aoa_abs > stall_aoa_thresh);
                 if is_st {
                     stalled_count += 1;
+                    wing_stalled = true;
                 }
 
                 if compute_telemetry {
@@ -1228,6 +1291,7 @@ impl RustUbetSim {
                 }
             }
 
+            self.last_wing_stalled[w] = wing_stalled;
             if compute_telemetry {
                 self.last_root_bending_nm[w] = root_bend;
                 self.last_root_twist_nm[w] = root_twist;

@@ -56,6 +56,42 @@ function createRibbonMaterial(opacity = 0.72, additive = false): THREE.ShaderMat
   });
 }
 
+function createWindRibbonMaterial(opacity = 0.54): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uOpacity: { value: opacity },
+      uColor: { value: new THREE.Color(0.42, 0.80, 0.95) },
+    },
+    vertexShader: `
+      attribute float aAlpha;
+      varying float vAlpha;
+      varying vec2 vUv;
+      void main() {
+        vAlpha = aAlpha;
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform float uOpacity;
+      uniform vec3 uColor;
+      varying float vAlpha;
+      varying vec2 vUv;
+      void main() {
+        float edge = sin(clamp(vUv.y, 0.0, 1.0) * 3.14159265);
+        float core = pow(edge, 1.35);
+        float alpha = core * vAlpha * uOpacity;
+        if (alpha < 0.008) discard;
+        gl_FragColor = vec4(uColor, alpha);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+  });
+}
+
 interface VortexRibbon {
   isHind: boolean;
   mesh: THREE.Mesh;
@@ -108,6 +144,7 @@ export class AirflowVisuals {
   private thermalUniforms: { uTime: { value: number } };
   private thermalParticles: ThermalParticle[] = [];
   private thermalPartGeo: THREE.BufferGeometry;
+  private thermalPartTex: THREE.CanvasTexture;
   private thermalHelixGroup = new THREE.Group();
 
   // Camera-facing Smooth Flight Trajectory Ribbon + Dashed Ground Track
@@ -118,13 +155,34 @@ export class AirflowVisuals {
   private groundTrackLine: THREE.Line;
   private lastFlapHz = 12;
   private lastTrailSamples: { x: number; y: number; z: number; color: [number, number, number] }[] = [];
+  private lastWindPos: [number, number, number] = [0, 2, 0];
+  private lastWindVel: [number, number, number] = [0, 0, 0];
+  private lastWindWorld: [number, number, number] = [0, 0, 0];
+  private lastWindSimT = 0;
 
   // 4 Refined Translucent Wing-Aggregate Lift & Thrust Vectors (no spiky porcupine clutter)
+  private vecShaftGeo: THREE.CylinderGeometry;
+  private vecConeGeo: THREE.ConeGeometry;
   private liftVecs: { group: THREE.Group; shaft: THREE.Mesh; head: THREE.Mesh; mat: THREE.MeshBasicMaterial }[] = [];
   private thrustVecs: { group: THREE.Group; shaft: THREE.Mesh; head: THREE.Mesh; mat: THREE.MeshBasicMaterial }[] = [];
 
-  // Multi-Waypoint 3D Markers
+  // Multi-Waypoint 3D Markers (reusable pool — zero destroy/rebuild churn during patrol)
   private lastWpSig = '';
+  private wpRingGeo: THREE.RingGeometry;
+  private wpNodeGeo: THREE.OctahedronGeometry;
+  private wpActiveRingMat: THREE.MeshBasicMaterial;
+  private wpIdleRingMat: THREE.MeshBasicMaterial;
+  private wpActiveStemMat: THREE.LineBasicMaterial;
+  private wpIdleStemMat: THREE.LineBasicMaterial;
+  private wpActiveNodeMat: THREE.MeshBasicMaterial;
+  private wpIdleNodeMat: THREE.MeshBasicMaterial;
+  private wpPool: {
+    group: THREE.Group;
+    ring: THREE.Mesh;
+    stem: THREE.Line;
+    stemGeo: THREE.BufferGeometry;
+    node: THREE.Mesh;
+  }[] = [];
 
   private _camPos = new THREE.Vector3();
   private _dir = new THREE.Vector3();
@@ -147,12 +205,11 @@ export class AirflowVisuals {
     }
     scene.add(this.vortexGroup);
 
-    // 2) Independent 3D Wind Streamline Ribbons (smooth optical streaks avoiding craft center)
-    this.windMat = createRibbonMaterial(0.54, true);
+    // 2) Independent 3D Wind Streamline Ribbons (uniform uColor avoids 224-vert color upload per frame)
+    this.windMat = createWindRibbonMaterial(0.54);
     this.windGeo = new THREE.BufferGeometry();
     const wVerts = this.WIND_N * 4;
     this.windGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(wVerts * 3), 3));
-    this.windGeo.setAttribute('aColor', new THREE.BufferAttribute(new Float32Array(wVerts * 3), 3));
     this.windGeo.setAttribute('aAlpha', new THREE.BufferAttribute(new Float32Array(wVerts), 1));
     const wUvs = new Float32Array(wVerts * 2);
     const wIdx: number[] = [];
@@ -280,8 +337,9 @@ export class AirflowVisuals {
     }
     this.thermalPartGeo = new THREE.BufferGeometry();
     this.thermalPartGeo.setAttribute('position', new THREE.BufferAttribute(pPos, 3));
+    this.thermalPartTex = createSoftParticleTexture();
     const pMat = new THREE.PointsMaterial({
-      map: createSoftParticleTexture(),
+      map: this.thermalPartTex,
       size: 0.26,
       transparent: true,
       opacity: 0.68,
@@ -304,22 +362,22 @@ export class AirflowVisuals {
     this.groundTrackGeo.setDrawRange(0, 0);
     this.groundTrackLine = new THREE.Line(
       this.groundTrackGeo,
-      new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.24 }),
+      new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.24, depthWrite: false }),
     );
     this.groundTrackLine.frustumCulled = false;
     this.trailGroup.add(this.groundTrackLine);
     scene.add(this.trailGroup);
 
     // 5) 4 Slim Translucent Wing-Aggregate Lift & Thrust Vectors (Default OFF!)
-    const shaftGeo = new THREE.CylinderGeometry(0.0045, 0.0045, 1.0, 8);
-    shaftGeo.translate(0, 0.5, 0);
-    const coneGeo = new THREE.ConeGeometry(0.015, 0.055, 10);
-    coneGeo.translate(0, 0.0275, 0);
+    this.vecShaftGeo = new THREE.CylinderGeometry(0.0045, 0.0045, 1.0, 8);
+    this.vecShaftGeo.translate(0, 0.5, 0);
+    this.vecConeGeo = new THREE.ConeGeometry(0.015, 0.055, 10);
+    this.vecConeGeo.translate(0, 0.0275, 0);
     for (let w = 0; w < 4; w++) {
       const lMat = new THREE.MeshBasicMaterial({ color: 0x34d399, transparent: true, opacity: 0.72, depthWrite: false });
       const lGrp = new THREE.Group();
-      const lShaft = new THREE.Mesh(shaftGeo, lMat);
-      const lHead = new THREE.Mesh(coneGeo, lMat);
+      const lShaft = new THREE.Mesh(this.vecShaftGeo, lMat);
+      const lHead = new THREE.Mesh(this.vecConeGeo, lMat);
       lGrp.add(lShaft, lHead);
       lGrp.visible = false;
       this.vectorGroup.add(lGrp);
@@ -327,8 +385,8 @@ export class AirflowVisuals {
 
       const tMat = new THREE.MeshBasicMaterial({ color: 0xf5a623, transparent: true, opacity: 0.68, depthWrite: false });
       const tGrp = new THREE.Group();
-      const tShaft = new THREE.Mesh(shaftGeo, tMat);
-      const tHead = new THREE.Mesh(coneGeo, tMat);
+      const tShaft = new THREE.Mesh(this.vecShaftGeo, tMat);
+      const tHead = new THREE.Mesh(this.vecConeGeo, tMat);
       tGrp.add(tShaft, tHead);
       tGrp.visible = false;
       this.vectorGroup.add(tGrp);
@@ -337,7 +395,15 @@ export class AirflowVisuals {
     this.vectorGroup.visible = false;
     scene.add(this.vectorGroup);
 
-    // 6) Multi-Waypoint 3D Markers Group
+    // 6) Multi-Waypoint 3D Markers Group (shared geometries & materials)
+    this.wpRingGeo = new THREE.RingGeometry(0.14, 0.19, 24);
+    this.wpNodeGeo = new THREE.OctahedronGeometry(0.068);
+    this.wpActiveRingMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.65, side: THREE.DoubleSide, depthWrite: false });
+    this.wpIdleRingMat = new THREE.MeshBasicMaterial({ color: 0x64748b, transparent: true, opacity: 0.35, side: THREE.DoubleSide, depthWrite: false });
+    this.wpActiveStemMat = new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.45, depthWrite: false });
+    this.wpIdleStemMat = new THREE.LineBasicMaterial({ color: 0x64748b, transparent: true, opacity: 0.22, depthWrite: false });
+    this.wpActiveNodeMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.82, wireframe: false, depthWrite: false });
+    this.wpIdleNodeMat = new THREE.MeshBasicMaterial({ color: 0x64748b, transparent: true, opacity: 0.45, wireframe: true, depthWrite: false });
     scene.add(this.waypointGroup);
   }
 
@@ -485,6 +551,11 @@ export class AirflowVisuals {
     advance: boolean,
     dt = 0.025,
   ): void {
+    this.lastWindPos = craftPos;
+    this.lastWindVel = craftVel;
+    this.lastWindWorld = windWorld;
+    this.lastWindSimT = simT;
+
     camera.getWorldPosition(this._camPos);
     const [px, py, pz] = craftPos;
     const fx = windWorld[0] - craftVel[0] * 0.45;
@@ -504,12 +575,13 @@ export class AirflowVisuals {
     const nz = fz / Math.max(0.1, fMag);
 
     const gustTint = THREE.MathUtils.clamp((windMag - 1.6) / 2.2, 0.0, 1.0);
-    const rC = THREE.MathUtils.lerp(0.42, 0.96, gustTint);
-    const gC = THREE.MathUtils.lerp(0.80, 0.66, gustTint);
-    const bC = THREE.MathUtils.lerp(0.95, 0.28, gustTint);
+    (this.windMat.uniforms.uColor.value as THREE.Color).setRGB(
+      THREE.MathUtils.lerp(0.42, 0.96, gustTint),
+      THREE.MathUtils.lerp(0.80, 0.66, gustTint),
+      THREE.MathUtils.lerp(0.95, 0.28, gustTint),
+    );
 
     const posArr = this.windGeo.attributes.position.array as Float32Array;
-    const colArr = this.windGeo.attributes.aColor.array as Float32Array;
     const alpArr = this.windGeo.attributes.aAlpha.array as Float32Array;
 
     const KEEP_OUT_R = 0.82;
@@ -576,15 +648,13 @@ export class AirflowVisuals {
       posArr[(base + 3) * 3 + 1] = this._pB.y + this._side.y * hwTail;
       posArr[(base + 3) * 3 + 2] = this._pB.z + this._side.z * hwTail;
 
-      for (let v = 0; v < 4; v++) {
-        const vi = base + v;
-        colArr[vi * 3] = rC; colArr[vi * 3 + 1] = gC; colArr[vi * 3 + 2] = bC;
-        alpArr[vi] = v < 2 ? alpha : alpha * 0.04;
-      }
+      alpArr[base] = alpha;
+      alpArr[base + 1] = alpha;
+      alpArr[base + 2] = alpha * 0.04;
+      alpArr[base + 3] = alpha * 0.04;
     }
 
     this.windGeo.attributes.position.needsUpdate = true;
-    this.windGeo.attributes.aColor.needsUpdate = true;
     this.windGeo.attributes.aAlpha.needsUpdate = true;
   }
 
@@ -594,13 +664,18 @@ export class AirflowVisuals {
     simT: number,
     advance: boolean,
     dt = 0.025,
+    radius = 2.2,
+    updraftMps = 0,
   ): void {
     this.thermalGroup.visible = visible;
     if (!visible) return;
     this.thermalGroup.position.set(center[0], 0, center[1]);
+    const rScale = THREE.MathUtils.clamp(radius / 2.2, 0.35, 3.0);
+    this.thermalGroup.scale.set(rScale, 1, rScale);
     this.thermalUniforms.uTime.value = simT;
     if (advance) {
-      const scaleDt = THREE.MathUtils.clamp(dt / 0.025, 0.2, 2.5);
+      const boost = 1.0 + THREE.MathUtils.clamp(updraftMps * 0.35, 0.0, 1.2);
+      const scaleDt = THREE.MathUtils.clamp(dt / 0.025, 0.2, 2.5) * boost;
       this.thermalHelixGroup.rotation.y += 0.012 * scaleDt;
       const pa = this.thermalPartGeo.attributes.position.array as Float32Array;
       for (let i = 0; i < this.thermalParticles.length; i++) {
@@ -621,6 +696,17 @@ export class AirflowVisuals {
     }
     if (this.vortexGroup.visible) {
       this.updateVortexRibbons(camera, [], [0, 0, 0], this.lastFlapHz, false, false, 0.025);
+    }
+    if (this.windGroup.visible) {
+      this.updateWindStreamlines(
+        camera,
+        this.lastWindPos,
+        this.lastWindVel,
+        this.lastWindWorld,
+        this.lastWindSimT,
+        false,
+        0.025,
+      );
     }
   }
 
@@ -751,70 +837,81 @@ export class AirflowVisuals {
     if (sig === this.lastWpSig) return;
     this.lastWpSig = sig;
 
-    while (this.waypointGroup.children.length > 0) {
-      const ch = this.waypointGroup.children[this.waypointGroup.children.length - 1];
-      this.waypointGroup.remove(ch);
-      ch.traverse((o) => {
-        const m = o as THREE.Mesh;
-        if (m.geometry) m.geometry.dispose();
-        if (m.material) {
-          const mats = Array.isArray(m.material) ? m.material : [m.material];
-          for (const mt of mats) mt.dispose();
-        }
-      });
-    }
-
-    waypoints.forEach((wp, idx) => {
-      const isActive = patrol && (activeIdx % waypoints.length) === idx;
-      const color = isActive ? 0x38bdf8 : 0x64748b;
+    // Grow reusable marker pool if needed (zero geometry/material churn on activeIdx advance!)
+    while (this.wpPool.length < waypoints.length) {
       const g = new THREE.Group();
-
-      // Floor anchor ring
-      const ring = new THREE.Mesh(
-        new THREE.RingGeometry(0.14, 0.19, 24),
-        new THREE.MeshBasicMaterial({ color, transparent: true, opacity: isActive ? 0.65 : 0.35, side: THREE.DoubleSide }),
-      );
+      const ring = new THREE.Mesh(this.wpRingGeo, this.wpIdleRingMat);
       ring.rotation.x = -Math.PI / 2;
-      ring.position.set(wp[0], 0.02, wp[2]);
       g.add(ring);
 
-      // Vertical altitude stem
-      const stemGeo = new THREE.BufferGeometry().setFromPoints([
-        new THREE.Vector3(wp[0], 0.02, wp[2]),
-        new THREE.Vector3(wp[0], wp[1], wp[2]),
-      ]);
-      const stem = new THREE.Line(
-        stemGeo,
-        new THREE.LineBasicMaterial({ color, transparent: true, opacity: isActive ? 0.45 : 0.22 }),
-      );
+      const stemGeo = new THREE.BufferGeometry();
+      stemGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(6), 3));
+      const stem = new THREE.Line(stemGeo, this.wpIdleStemMat);
       stem.frustumCulled = false;
       g.add(stem);
 
-      // Elevated diamond beacon
-      const node = new THREE.Mesh(
-        new THREE.OctahedronGeometry(isActive ? 0.085 : 0.06),
-        new THREE.MeshBasicMaterial({ color, transparent: true, opacity: isActive ? 0.82 : 0.45, wireframe: !isActive }),
-      );
-      node.position.set(wp[0], wp[1], wp[2]);
+      const node = new THREE.Mesh(this.wpNodeGeo, this.wpIdleNodeMat);
       g.add(node);
 
       this.waypointGroup.add(g);
-    });
+      this.wpPool.push({ group: g, ring, stem, stemGeo, node });
+    }
+
+    for (let idx = 0; idx < this.wpPool.length; idx++) {
+      const slot = this.wpPool[idx];
+      if (idx >= waypoints.length) {
+        slot.group.visible = false;
+        continue;
+      }
+      slot.group.visible = true;
+      const wp = waypoints[idx];
+      const isActive = patrol && (activeIdx % waypoints.length) === idx;
+
+      slot.ring.position.set(wp[0], 0.02, wp[2]);
+      slot.ring.material = isActive ? this.wpActiveRingMat : this.wpIdleRingMat;
+
+      const arr = slot.stemGeo.attributes.position.array as Float32Array;
+      arr[0] = wp[0]; arr[1] = 0.02; arr[2] = wp[2];
+      arr[3] = wp[0]; arr[4] = wp[1]; arr[5] = wp[2];
+      slot.stemGeo.attributes.position.needsUpdate = true;
+      slot.stem.material = isActive ? this.wpActiveStemMat : this.wpIdleStemMat;
+
+      slot.node.position.set(wp[0], wp[1], wp[2]);
+      slot.node.scale.setScalar(isActive ? 1.25 : 0.88);
+      slot.node.material = isActive ? this.wpActiveNodeMat : this.wpIdleNodeMat;
+    }
   }
 
   public dispose(): void {
-    while (this.waypointGroup.children.length > 0) {
-      const ch = this.waypointGroup.children[this.waypointGroup.children.length - 1];
-      this.waypointGroup.remove(ch);
-      ch.traverse((o) => {
-        const m = o as THREE.Mesh;
-        if (m.geometry) m.geometry.dispose();
-        if (m.material) {
-          const mats = Array.isArray(m.material) ? m.material : [m.material];
-          for (const mt of mats) mt.dispose();
-        }
-      });
+    for (const slot of this.wpPool) {
+      slot.stemGeo.dispose();
     }
+    this.wpPool = [];
+    this.wpRingGeo.dispose();
+    this.wpNodeGeo.dispose();
+    this.wpActiveRingMat.dispose();
+    this.wpIdleRingMat.dispose();
+    this.wpActiveStemMat.dispose();
+    this.wpIdleStemMat.dispose();
+    this.wpActiveNodeMat.dispose();
+    this.wpIdleNodeMat.dispose();
+
+    this.thermalGroup.traverse((o) => {
+      const m = o as THREE.Mesh;
+      if (m.geometry) m.geometry.dispose();
+      if (m.material) {
+        const mats = Array.isArray(m.material) ? m.material : [m.material];
+        for (const mt of mats) mt.dispose();
+      }
+    });
+    this.thermalPartTex.dispose();
+
+    this.vecShaftGeo.dispose();
+    this.vecConeGeo.dispose();
+    for (const lv of this.liftVecs) lv.mat.dispose();
+    for (const tv of this.thrustVecs) tv.mat.dispose();
+
+    (this.groundTrackLine.material as THREE.Material).dispose();
     this.vortexMat.dispose();
     this.windMat.dispose();
     this.trailRibbonMat.dispose();

@@ -1081,34 +1081,57 @@ class ClassicalDragonflyController:
         else:
             cy, sy = torch.cos(yaw_left), torch.sin(yaw_left)
             u_h = torch.clamp(vel[:, 0] * sy + vel[:, 2] * cy, min=0.0)
+        is_glide_mask = (f_cmd < 0.25) if (not glide) else torch.ones((b,), dtype=torch.bool, device=dev)
         f_lo, f_hi = mdl.freq_bounds(u_h)
         coll_t, dp_trim, pitch_t = mdl.lookup_trim(u_h, torch.minimum(torch.maximum(f_cmd, f_lo), f_hi))
-        if glide:
-            coll_t = torch.full_like(coll_t, mdl.glide_coll)
-            dp_trim = torch.full_like(dp_trim, mdl.glide_dp)
-            pitch_t = torch.full_like(pitch_t, mdl.glide_pitch)
+        coll_t = torch.where(is_glide_mask, torch.full_like(coll_t, mdl.glide_coll), coll_t)
+        dp_trim = torch.where(is_glide_mask, torch.full_like(dp_trim, mdl.glide_dp), dp_trim)
+        pitch_t = torch.where(is_glide_mask, torch.full_like(pitch_t, mdl.glide_pitch), pitch_t)
         dphi_cmd = mdl.dphi_deg(u_h) if glide else torch.full_like(f_cmd, max(0.0, min(180.0, dphi_deg)))
 
         pitch_des = torch.clamp(pitch_t - 0.45 * pitch_stick, self.pitch_min, self.pitch_max)
         roll_des = torch.clamp(torch.full_like(roll_right, 0.62 * roll_stick), -self.roll_max, self.roll_max)
         yaw_rate_des = 2.2 * yaw_stick
 
-        a_p = torch.clamp(self.kp_pitch * (pitch_des - pitch_up) - self.kd_pitch * pitch_rate, -self.alpha_max[0], self.alpha_max[0])
-        a_r = torch.clamp(self.kp_roll * (roll_des - roll_right) - self.kd_roll * roll_rate, -self.alpha_max[1], self.alpha_max[1])
-        a_y = torch.clamp(self.kp_yaw * (yaw_rate_des - yaw_rate), -self.alpha_max[2], self.alpha_max[2])
+        # Cascaded rate-capped PD + envelope protection barriers (consistent with compute_action)
+        e_p = pitch_des - pitch_up
+        pr_des = torch.clamp((self.kp_pitch / self.kd_pitch) * e_p, -self.pitch_rate_max, self.pitch_rate_max)
+        p_hi_ex = (pitch_up - self.pitch_barrier_hi).clamp(min=0.0)
+        p_lo_ex = (self.pitch_barrier_lo - pitch_up).clamp(min=0.0)
+        a_p_bar = (
+            -(170.0 * p_hi_ex + 320.0 * p_hi_ex * p_hi_ex + 18.0 * p_hi_ex * pitch_rate.clamp(min=0.0))
+            + (140.0 * p_lo_ex + 240.0 * p_lo_ex * p_lo_ex)
+        )
+        a_p = torch.clamp(self.kd_pitch * (pr_des - pitch_rate) + a_p_bar, -self.alpha_max[0], self.alpha_max[0])
+
+        e_r = roll_des - roll_right
+        rr_des = torch.clamp((self.kp_roll / self.kd_roll) * e_r, -self.roll_rate_max, self.roll_rate_max)
+        r_ex = (roll_right.abs() - self.roll_barrier_rad).clamp(min=0.0)
+        a_r_bar = -torch.sign(roll_right) * (120.0 * r_ex + 220.0 * r_ex * r_ex)
+        a_r = torch.clamp(self.kd_roll * (rr_des - roll_rate) + a_r_bar, -self.alpha_max[1], self.alpha_max[1])
+
+        # Yaw rate channel uses rate gain kd_yaw (not angle gain kp_yaw)
+        a_y = torch.clamp(self.kd_yaw * (yaw_rate_des - yaw_rate), -self.alpha_max[2], self.alpha_max[2])
         ixx, iyy, izz = self._inertia.unbind()
-        w_g = torch.full((b,), float(glide), dtype=torch.float32, device=dev)
+        w_g = is_glide_mask.float()
         plant = mdl.sample(u_h, f_cmd, w_g)
         B = plant.B
         tau_p_ff = self.k_ff_pitch_aero * plant.dMdp * (pitch_des - pitch_t)
-        tau_y_raw = iyy * (sr * a_p + cr * cp * a_y) - plant.yaw0
-        tau_y_cmd = tau_y_raw if self.yaw_abd_only else self._cap_yaw_demand(B, tau_y_raw)
+        if self.yaw_abd_only:
+            tau_y_max = B[:, 2, 5].clamp(min=0.005) * self._lim6[5]
+            a_y_cap = tau_y_max / (iyy * cp.clamp(min=0.35))
+            kin_w = torch.clamp(1.0 - (roll_right.abs() - 0.20) / 0.25, 0.0, 1.0)
+            a_y_kin = torch.clamp(a_y, -a_y_cap, a_y_cap) * kin_w
+            tau_y_cmd = iyy * (sr * a_p + cr * cp * a_y) - plant.yaw0
+        else:
+            a_y_kin = a_y
+            tau_y_cmd = self._cap_yaw_demand(B, iyy * (sr * a_p + cr * cp * a_y) - plant.yaw0)
         y = torch.stack(
             [
                 torch.zeros_like(a_p),
-                ixx * (-cr * a_p + sr * cp * a_y) - tau_p_ff,
+                ixx * (-cr * a_p + sr * cp * a_y_kin) - tau_p_ff,
                 tau_y_cmd,
-                izz * (a_r + sp * a_y) - plant.roll0,
+                izz * (a_r + sp * a_y_kin) - plant.roll0,
             ],
             dim=-1,
         )

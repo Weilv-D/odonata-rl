@@ -40,6 +40,22 @@ export class RightDock {
   public scopes!: ScopesRenderer;
 
   private lastExpRendered = false;
+  private lastGhostRefreshN = -1;
+  private lastStyleVal = new WeakMap<HTMLElement, string>();
+
+  private setTransform(el: HTMLElement, val: string): void {
+    if (this.lastStyleVal.get(el) !== val) {
+      this.lastStyleVal.set(el, val);
+      el.style.transform = val;
+    }
+  }
+
+  private setLeft(el: HTMLElement, val: string): void {
+    if (this.lastStyleVal.get(el) !== val) {
+      this.lastStyleVal.set(el, val);
+      el.style.left = val;
+    }
+  }
 
   // Cached DOM references (zero per-frame querySelector overhead)
   private tabBtns!: NodeListOf<HTMLButtonElement>;
@@ -338,7 +354,7 @@ export class RightDock {
               </select>
               <span class="mono-val" id="lab-replay-lbl" style="margin-left:auto">实时流</span>
             </div>
-            <input class="flat-range" type="range" id="lab-replay-sl" min="0" max="0" step="1" value="0" disabled style="margin-top:6px" />
+            <input class="flat-range" type="range" id="lab-replay-sl" min="0" max="0" step="1" value="0" data-no-dbl-reset="true" disabled style="margin-top:6px" />
             <div class="sub-hint" id="lab-rec-summary">尚未录制飞行数据</div>
             <div class="btn-row-2" style="margin-top:8px">
               <button class="action-btn" id="lab-exp-csv" disabled>导出 CSV</button>
@@ -522,7 +538,7 @@ export class RightDock {
     this.labRecToggle.addEventListener('click', () => {
       this.store.toggleRecording();
       this.store.showToast(
-        this.store.isRecording ? '开始录制飞行遥测帧' : `录制已停止 (${this.store.recordedFrames.length} 帧)`,
+        this.store.isRecording ? '开始录制飞行遥测帧' : `录制已停止 (${this.store.recordedCount} 帧)`,
         this.store.isRecording ? 'warn' : 'ok',
       );
       this.sound.click(true);
@@ -550,7 +566,7 @@ export class RightDock {
     });
 
     this.labExpCsv.addEventListener('click', () => {
-      const frames = this.store.recordedFrames;
+      const frames = this.store.getRecordedFramesArray();
       if (frames.length === 0) return;
       const hdr = 't,mode,x,y,z,vx,vy,vz,pitch_deg,roll_deg,yaw_deg,freq_hz,dphi_deg,lift_N,thrust_N,power_W,elec_W,soc_pct,pos_err_m,stall_ratio,alpha_rl';
       const rows = frames.map((f) => [
@@ -563,7 +579,7 @@ export class RightDock {
       this.sound.click(true);
     });
     this.labExpJson.addEventListener('click', () => {
-      const frames = this.store.recordedFrames;
+      const frames = this.store.getRecordedFramesArray();
       if (frames.length === 0) return;
       downloadBlob(`odonata_m200_${Date.now()}.json`, JSON.stringify(frames, null, 2), 'application/json');
       this.sound.click(true);
@@ -613,8 +629,7 @@ export class RightDock {
   }
 
   public syncRecorder(): void {
-    const frames = this.store.recordedFrames;
-    const n = frames.length;
+    const n = this.store.recordedCount;
     const isRec = this.store.isRecording;
     const isRep = this.store.isReplaying;
     const isPlaying = this.store.replayPlaying;
@@ -637,7 +652,7 @@ export class RightDock {
     if (isRep) {
       sl.value = String(this.store.replayIndex);
       updateRangeFill(sl);
-      const rf = frames[this.store.replayIndex];
+      const rf = this.store.getRecordedFrame(this.store.replayIndex);
       setText(this.labReplayLbl, rf ? `#${this.store.replayIndex} · ${rf.t.toFixed(2)}s` : '回放');
     } else {
       sl.value = '0';
@@ -702,16 +717,16 @@ export class RightDock {
     const parts: string[] = [];
     if (exp.uvlm) {
       const c = exp.uvlm.calibrated_params;
-      parts.push(`<div class="exp-line"><span>UVLM 标定</span><code>opt ΔΦ=${c.optimal_phase_deg}° · dw=${c.wake_downwash_gain}</code></div>`);
+      parts.push(`<div class="exp-line"><span>UVLM 标定</span><code>opt ΔΦ=${escHtml(c.optimal_phase_deg)}° · dw=${escHtml(c.wake_downwash_gain)}</code></div>`);
     }
     if (exp.sysid) {
       const s = exp.sysid.servo_identified;
       const l = exp.sysid.loadcell_identified;
-      parts.push(`<div class="exp-line"><span>台架 SysID</span><code>τ=${(s.tau_s * 1000).toFixed(1)}ms · td=${(s.delay_s * 1000).toFixed(0)}ms · R²=${l.r2_lift}</code></div>`);
+      parts.push(`<div class="exp-line"><span>台架 SysID</span><code>τ=${(Number(s.tau_s) * 1000).toFixed(1)}ms · td=${(Number(s.delay_s) * 1000).toFixed(0)}ms · R²=${escHtml(l.r2_lift)}</code></div>`);
     }
     if (exp.rl_ablation) {
       const rl = exp.rl_ablation;
-      const encInfo = rl.encoder_type ? ` · ${rl.encoder_type.toUpperCase()}-H${rl.history_len ?? 20}` : '';
+      const encInfo = rl.encoder_type ? ` · ${escHtml(rl.encoder_type.toUpperCase())}-H${escHtml(rl.history_len ?? 20)}` : '';
       parts.push(`<div class="exp-line"><span>部署策略</span><code>${(rl.actor_params ?? 0).toLocaleString()} params${encInfo}</code></div>`);
 
       // Support both real rl_ablation_summary.json (asymmetric_residual / classical_base) and legacy aggregated_results
@@ -761,9 +776,9 @@ export class RightDock {
       const ht = f.rma.health_true[i] ?? 1;
       const rw = this.rmaWings[i];
       setText(rw.txt, f.rma.available ? `${Math.round(he * 100)}%` : '—');
-      rw.bar.style.transform = `scaleX(${Math.max(0, Math.min(1, he)).toFixed(3)})`;
+      this.setTransform(rw.bar, `scaleX(${Math.max(0, Math.min(1, he)).toFixed(3)})`);
       setClass(rw.bar, `meter-fill scale-bar ${he < 0.7 ? 'danger' : 'accent'}`);
-      rw.mk.style.left = `${Math.max(2, Math.min(98, Math.round(ht * 100)))}%`;
+      this.setLeft(rw.mk, `${Math.max(2, Math.min(98, Math.round(ht * 100)))}%`);
     }
   }
 
@@ -803,16 +818,21 @@ export class RightDock {
       setText(this.kpiLw, lwVal.toFixed(2));
       setClass(this.kpiLw, (lwVal >= 0.85 && lwVal <= 1.25) ? 'ok-text' : (lwVal < 0.6 ? 'danger-text' : 'warn-text'));
 
-      // Real-time 4-Wing Topology Card (separate STALL tag from servo health %)
+      // Real-time 4-Wing Topology Card (authoritative per-wing stall even when strips=off!)
       setText(this.rdWingDphi, `尾腹 ${fmtSigned(f.abd_act_deg[0] ?? 0, 0)}° / ${fmtSigned(f.abd_act_deg[1] ?? 0, 0)}°`);
-      const wingStall = [false, false, false, false];
-      if (f.strips && f.strips.length > 0) {
+      const wingStall: [boolean, boolean, boolean, boolean] = f.telemetry.wing_stalled
+        ? [
+            Boolean(f.telemetry.wing_stalled[0]),
+            Boolean(f.telemetry.wing_stalled[1]),
+            Boolean(f.telemetry.wing_stalled[2]),
+            Boolean(f.telemetry.wing_stalled[3]),
+          ]
+        : [false, false, false, false];
+      if (!f.telemetry.wing_stalled && f.strips && f.strips.length > 0) {
         for (let i = 0; i < f.strips.length; i++) {
           const s = f.strips[i];
           if (s.st && s.w >= 0 && s.w < 4) wingStall[s.w] = true;
         }
-      } else if (f.telemetry.stall_ratio > 0.25) {
-        wingStall[0] = wingStall[1] = wingStall[2] = wingStall[3] = true;
       }
       for (let wi = 0; wi < 4; wi++) {
         const th = f.theta_act_deg[wi] ?? 0;
@@ -827,7 +847,7 @@ export class RightDock {
         setText(wc.bm, `${bm.toFixed(2)} N·m`);
         setText(wc.hp, `${hPct}%`);
         setClass(wc.hp, hPct < 95 ? 'danger-text' : 'ok-text');
-        wc.hb.style.transform = `scaleX(${hRatio.toFixed(3)})`;
+        this.setTransform(wc.hb, `scaleX(${hRatio.toFixed(3)})`);
         setClass(wc.hb, `meter-fill scale-bar ${hPct < 70 ? 'danger' : (hPct < 95 ? 'warn' : 'ok')}`);
       }
 
@@ -859,28 +879,32 @@ export class RightDock {
     }
 
     if (tab === 'airframe') {
-      // Tab 2: Powertrain (unified battery thresholds with TopBar: <15% or lowV danger, <30% warn)
+      // Tab 2: Powertrain (unified battery thresholds with TopBar & infinite-battery bench presentation)
       const pw = f.powertrain;
       const infBatt = Boolean(f.session?.infinite_battery);
       this.rdBattInf.checked = infBatt;
       setText(this.afSoc, infBatt ? '∞ (100%)' : `${pw.soc_pct.toFixed(1)}%`);
-      const socNorm = Math.max(0, Math.min(1, pw.soc_pct / 100));
-      this.afSocBar.style.transform = `scaleX(${socNorm.toFixed(3)})`;
-      setClass(this.afSocBar, `meter-fill scale-bar ${pw.low_voltage || pw.soc_pct < 15 ? 'danger' : (pw.soc_pct < 30 ? 'warn' : 'ok')}`);
+      const socNorm = infBatt ? 1.0 : Math.max(0, Math.min(1, pw.soc_pct / 100));
+      this.setTransform(this.afSocBar, `scaleX(${socNorm.toFixed(3)})`);
+      setClass(
+        this.afSocBar,
+        `meter-fill scale-bar ${infBatt ? 'accent' : (pw.low_voltage || pw.soc_pct < 15 ? 'danger' : (pw.soc_pct < 30 ? 'warn' : 'ok'))}`,
+      );
       setText(this.afVolt, `${pw.voltage_V.toFixed(2)} V`);
-      setClass(this.afVolt, `mono-val ${pw.low_voltage ? 'danger-text' : ''}`);
+      setClass(this.afVolt, `mono-val ${!infBatt && pw.low_voltage ? 'danger-text' : ''}`);
       setText(this.afCurr, `${pw.current_A.toFixed(2)} A · ${pw.elec_power_W.toFixed(1)} W`);
       setText(this.afTemp, `${pw.motor_temp_C.toFixed(1)} °C`);
-      setText(this.afEnd, `${pw.mah_used.toFixed(1)} mAh · ${pw.endurance_min.toFixed(1)} min`);
+      setText(this.afEnd, infBatt ? '0.0 mAh · ∞ min' : `${pw.mah_used.toFixed(1)} mAh · ${pw.endurance_min.toFixed(1)} min`);
 
-      // Tab 2: Structural
+      // Tab 2: Structural (all 4 wing tips: max |L/R| for fore & hind, showing asymmetric roll/fault clearly)
       const st = f.structural;
       setText(this.afLoadPct, `${st.root_load_pct.toFixed(0)}% 极限`);
-      this.afLoadBar.style.transform = `scaleX(${Math.max(0, Math.min(1, st.root_load_pct / 100)).toFixed(3)})`;
+      this.setTransform(this.afLoadBar, `scaleX(${Math.max(0, Math.min(1, st.root_load_pct / 100)).toFixed(3)})`);
       setClass(this.afLoadBar, `meter-fill scale-bar ${st.root_load_pct > 85 ? 'danger' : (st.root_load_pct > 60 ? 'warn' : 'ok')}`);
       setText(this.afBf, `${st.root_bending_Nm[0].toFixed(3)} / ${st.root_bending_Nm[1].toFixed(3)} N·m`);
       setText(this.afBh, `${st.root_bending_Nm[2].toFixed(3)} / ${st.root_bending_Nm[3].toFixed(3)} N·m`);
-      setText(this.afFlex, `${st.wing_bend_deg[0].toFixed(1)}° / ${st.wing_bend_deg[2].toFixed(1)}°`);
+      const wb = st.wing_bend_deg;
+      setText(this.afFlex, `${wb[0].toFixed(1)}°/${wb[1].toFixed(1)}° · ${wb[2].toFixed(1)}°/${wb[3].toFixed(1)}°`);
       const minH = Math.min(...f.servo_health);
       setText(this.afHealth, minH < 0.95 ? `单翼降效 (${Math.round(minH * 100)}%)` : '100% 正常');
       setClass(this.afHealth, `mono-val ${minH < 0.95 ? 'danger-text' : 'ok-text'}`);
@@ -898,8 +922,12 @@ export class RightDock {
       return;
     }
 
-    if (tab === 'lab' && this.store.ghost && this.store.liveMetrics.n % 10 === 0) {
-      this.syncGhost();
+    if (tab === 'lab' && this.store.ghost) {
+      const mn = this.store.liveMetrics.n;
+      if (mn < this.lastGhostRefreshN || mn - this.lastGhostRefreshN >= 10) {
+        this.lastGhostRefreshN = mn;
+        this.syncGhost();
+      }
     }
   }
 }

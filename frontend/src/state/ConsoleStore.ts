@@ -66,6 +66,10 @@ export class ConsoleStore {
   public renderFps = 0;
 
   public liveFrame: SimFrame | null = null;
+  // Persistent ref_path captured on EVERY WS frame before rAF coalescing (eliminates 100 Hz dropped paths)
+  public latestRefPath: [number, number, number][] = [];
+  public refPathVersion = 0;
+
   public expSummary: ExperimentsSummary | null = null;
   public expLoadFailed = false;
   public policies: PolicyDescriptor[] = [];
@@ -76,13 +80,15 @@ export class ConsoleStore {
   public logs: LogEntry[] = [];
   private nextLogId = 1;
 
-  // Recorder & Replay state (O(1) incremental stats)
+  // Recorder & Replay state (O(1) circular ring buffer — zero shift() stalls at 100 Hz)
   public isRecording = false;
   public isReplaying = false;
   public replayPlaying = false;
   public replaySpeed = 1.0;
   public replayIndex = 0;
-  public recordedFrames: SimFrame[] = [];
+  private recRing: (SimFrame | null)[] = new Array<SimFrame | null>(MAX_RECORD_FRAMES).fill(null);
+  private recHead = 0;
+  private recCount = 0;
   public recErrSum = 0;
   public recPowerSum = 0;
   public recMaxLoad = 0;
@@ -161,10 +167,29 @@ export class ConsoleStore {
     this.emit('logs');
   }
 
+  public get recordedCount(): number {
+    return this.recCount;
+  }
+
+  public getRecordedFrame(logicalIndex: number): SimFrame | null {
+    if (logicalIndex < 0 || logicalIndex >= this.recCount) return null;
+    const start = (this.recHead - this.recCount + MAX_RECORD_FRAMES) % MAX_RECORD_FRAMES;
+    return this.recRing[(start + logicalIndex) % MAX_RECORD_FRAMES];
+  }
+
+  public getRecordedFramesArray(): SimFrame[] {
+    const out: SimFrame[] = new Array(this.recCount);
+    const start = (this.recHead - this.recCount + MAX_RECORD_FRAMES) % MAX_RECORD_FRAMES;
+    for (let i = 0; i < this.recCount; i++) {
+      out[i] = this.recRing[(start + i) % MAX_RECORD_FRAMES]!;
+    }
+    return out;
+  }
+
   public get activeFrame(): SimFrame | null {
-    if (this.isReplaying && this.recordedFrames.length > 0) {
-      const idx = Math.max(0, Math.min(this.recordedFrames.length - 1, this.replayIndex));
-      return this.recordedFrames[idx] ?? this.liveFrame;
+    if (this.isReplaying && this.recCount > 0) {
+      const idx = Math.max(0, Math.min(this.recCount - 1, this.replayIndex));
+      return this.getRecordedFrame(idx) ?? this.liveFrame;
     }
     return this.liveFrame;
   }
@@ -175,10 +200,14 @@ export class ConsoleStore {
   }
 
   public get recordedDurationS(): number {
-    const n = this.recordedFrames.length;
+    const n = this.recCount;
     if (n < 2) return 0;
-    const dt = this.recordedFrames[n - 1].t - this.recordedFrames[0].t;
-    return dt > 0 ? dt : (n - 1) * 0.02;
+    const first = this.getRecordedFrame(0);
+    const last = this.getRecordedFrame(n - 1);
+    if (!first || !last) return 0;
+    const dt = last.t - first.t;
+    const fallbackHz = last.stream_hz ?? 100;
+    return dt > 0 ? dt : (n - 1) / Math.max(10, fallbackHz);
   }
 
   public get primaryMode(): PrimaryMode {
@@ -187,9 +216,27 @@ export class ConsoleStore {
   }
 
   public get replaySlice(): SimFrame[] | null {
-    if (!this.isReplaying || this.recordedFrames.length === 0) return null;
-    const idx = Math.max(0, Math.min(this.recordedFrames.length - 1, this.replayIndex));
-    return this.recordedFrames.slice(Math.max(0, idx - 139), idx + 1);
+    if (!this.isReplaying || this.recCount === 0) return null;
+    const idx = Math.max(0, Math.min(this.recCount - 1, this.replayIndex));
+    const from = Math.max(0, idx - 279); // Matches Scopes.maxLen = 280
+    const len = idx - from + 1;
+    const out: SimFrame[] = new Array(len);
+    for (let i = 0; i < len; i++) {
+      out[i] = this.getRecordedFrame(from + i)!;
+    }
+    return out;
+  }
+
+  public handleReconnectReset(): void {
+    this.alertEngine.reset();
+    this.activeAlerts = [];
+    this.lastMode = null;
+    this.resetLiveMetrics();
+    if (this.isRecording) {
+      this.isRecording = false;
+      this.addLog('warn', 'SYS', `链路重连，已自动停止录制（保留 ${this.recCount} 帧）`);
+      this.emit('recorder');
+    }
   }
 
   public setRenderFps(fps: number): void {
@@ -219,36 +266,62 @@ export class ConsoleStore {
     this.lastMode = frame.control_mode;
     this.liveFrame = frame;
 
+    // Persist ref_path on EVERY WS packet before rAF coalescing (100 Hz safe!)
+    if (frame.ref_path !== undefined) {
+      this.latestRefPath = frame.ref_path;
+      this.refPathVersion += 1;
+    }
+
     if (modeChanged) {
       this.resetLiveMetrics();
     }
 
-    // Update debounced avionics annunciators (never flickers, sim-time based)
-    this.activeAlerts = this.alertEngine.update(frame, performance.now(), (lvl, cat, msg, st) => {
-      this.addLog(lvl, cat, msg, st);
-    });
+    // Update debounced avionics annunciators only when viewing live stream
+    if (!this.isReplaying) {
+      this.activeAlerts = this.alertEngine.update(frame, performance.now(), (lvl, cat, msg, st) => {
+        this.addLog(lvl, cat, msg, st);
+      });
+    }
 
     if (this.isRecording) {
-      const prev = this.recordedFrames.length > 0 ? this.recordedFrames[this.recordedFrames.length - 1] : null;
+      const prev = this.recCount > 0 ? this.getRecordedFrame(this.recCount - 1) : null;
       const isDuplicateFrozen =
         prev !== null &&
         prev.t === frame.t &&
         prev.flight_phase === frame.flight_phase &&
         !frame.running;
       if (!isDuplicateFrozen) {
-        if (this.recordedFrames.length >= MAX_RECORD_FRAMES) {
-          const dropped = this.recordedFrames.shift();
+        let evictedPeak = false;
+        if (this.recCount >= MAX_RECORD_FRAMES) {
+          const dropped = this.recRing[this.recHead];
           if (dropped) {
             this.recErrSum = Math.max(0, this.recErrSum - dropped.telemetry.pos_err_m);
             this.recPowerSum = Math.max(0, this.recPowerSum - dropped.telemetry.power_W);
+            if (dropped.structural.root_load_pct >= this.recMaxLoad - 1e-6) {
+              evictedPeak = true;
+            }
           }
+        } else {
+          this.recCount += 1;
         }
-        this.recordedFrames.push(frame);
+        this.recRing[this.recHead] = frame;
+        this.recHead = (this.recHead + 1) % MAX_RECORD_FRAMES;
         this.recErrSum += frame.telemetry.pos_err_m;
         this.recPowerSum += frame.telemetry.power_W;
-        if (frame.structural.root_load_pct > this.recMaxLoad) {
+
+        if (evictedPeak) {
+          // Rare path: recompute max load only when the previous peak actually aged out of the ring
+          let maxL = 0;
+          const start = (this.recHead - this.recCount + MAX_RECORD_FRAMES) % MAX_RECORD_FRAMES;
+          for (let i = 0; i < this.recCount; i++) {
+            const f = this.recRing[(start + i) % MAX_RECORD_FRAMES];
+            if (f && f.structural.root_load_pct > maxL) maxL = f.structural.root_load_pct;
+          }
+          this.recMaxLoad = maxL;
+        } else if (frame.structural.root_load_pct > this.recMaxLoad) {
           this.recMaxLoad = frame.structural.root_load_pct;
         }
+
         const nowMs = performance.now();
         if (nowMs - this.lastRecEmitMs >= 220) {
           this.lastRecEmitMs = nowMs;
@@ -257,7 +330,7 @@ export class ConsoleStore {
       }
       if (frame.flight_phase === 'CRASHED' && this.isRecording) {
         this.isRecording = false;
-        this.addLog('warn', 'SYS', `飞行中止，已自动停止录制（共 ${this.recordedFrames.length} 帧）`);
+        this.addLog('warn', 'SYS', `飞行中止，已自动停止录制（共 ${this.recCount} 帧）`);
         this.emit('recorder');
       }
     }
@@ -269,7 +342,7 @@ export class ConsoleStore {
       this.liveMetrics.stallPct += frame.telemetry.stall_ratio * 100;
     }
 
-    // Do not spam 40-50 Hz live redraws while inspecting historical replay frames
+    // Do not spam 100 Hz live redraws while inspecting historical replay frames
     if (!this.isReplaying) {
       this.emit('frame');
     }
@@ -301,19 +374,19 @@ export class ConsoleStore {
     if (this.isRecording && this.isReplaying) {
       this.isReplaying = false;
     }
-    this.addLog('info', 'SYS', this.isRecording ? '开始录制飞行遥测帧' : `停止录制（共缓存 ${this.recordedFrames.length} 帧）`);
+    this.addLog('info', 'SYS', this.isRecording ? '开始录制飞行遥测帧' : `停止录制（共缓存 ${this.recCount} 帧）`);
     this.emit('recorder');
   }
 
   public setReplayMode(on: boolean, idx?: number): void {
-    if (on && this.recordedFrames.length < 2) return;
+    if (on && this.recCount < 2) return;
     this.isReplaying = on;
     if (on) {
       this.isRecording = false;
       this.replayPlaying = false;
       this.replayIndex = idx !== undefined
-        ? Math.max(0, Math.min(this.recordedFrames.length - 1, idx))
-        : Math.max(0, Math.min(this.recordedFrames.length - 1, this.replayIndex));
+        ? Math.max(0, Math.min(this.recCount - 1, idx))
+        : Math.max(0, Math.min(this.recCount - 1, this.replayIndex));
       this.addLog('info', 'SYS', `进入历史时间轴回放 (#${this.replayIndex})`);
     } else {
       this.replayPlaying = false;
@@ -324,14 +397,14 @@ export class ConsoleStore {
   }
 
   public toggleReplayPlay(): void {
-    if (this.recordedFrames.length < 2) return;
+    if (this.recCount < 2) return;
     if (!this.isReplaying) {
       this.isRecording = false;
       this.isReplaying = true;
-      if (this.replayIndex >= this.recordedFrames.length - 1) this.replayIndex = 0;
+      if (this.replayIndex >= this.recCount - 1) this.replayIndex = 0;
       this.replayPlaying = true;
     } else {
-      if (!this.replayPlaying && this.replayIndex >= this.recordedFrames.length - 1) {
+      if (!this.replayPlaying && this.replayIndex >= this.recCount - 1) {
         this.replayIndex = 0;
       }
       this.replayPlaying = !this.replayPlaying;
@@ -346,10 +419,10 @@ export class ConsoleStore {
   }
 
   public advanceReplayFrame(step = 1): void {
-    if (!this.isReplaying || !this.replayPlaying || this.recordedFrames.length < 2) return;
+    if (!this.isReplaying || !this.replayPlaying || this.recCount < 2) return;
     const next = this.replayIndex + step;
-    if (next >= this.recordedFrames.length - 1) {
-      this.replayIndex = this.recordedFrames.length - 1;
+    if (next >= this.recCount - 1) {
+      this.replayIndex = this.recCount - 1;
       this.replayPlaying = false;
     } else {
       this.replayIndex = next;
@@ -359,17 +432,19 @@ export class ConsoleStore {
   }
 
   public scrubReplay(idx: number): void {
-    if (this.recordedFrames.length < 2) return;
+    if (this.recCount < 2) return;
     this.isRecording = false;
     this.isReplaying = true;
     this.replayPlaying = false;
-    this.replayIndex = Math.max(0, Math.min(this.recordedFrames.length - 1, idx));
+    this.replayIndex = Math.max(0, Math.min(this.recCount - 1, idx));
     this.emit('recorder');
     this.emit('frame');
   }
 
   public clearRecording(): void {
-    this.recordedFrames = [];
+    this.recRing.fill(null);
+    this.recHead = 0;
+    this.recCount = 0;
     this.recErrSum = 0;
     this.recPowerSum = 0;
     this.recMaxLoad = 0;

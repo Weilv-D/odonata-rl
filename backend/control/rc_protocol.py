@@ -122,9 +122,9 @@ def encode_crsf_rc_frame(channels_pwm: List[int]) -> bytes:
 
 
 def decode_crsf_rc_frame(frame: bytes) -> List[int]:
-    """Decode a TBS CRSF/ELRS 0x16 frame with CRC8-DVB-S2 verification -> channels_pwm[16]."""
-    if len(frame) != 26 or frame[1] != 24 or frame[2] != 0x16:
-        raise ValueError("Invalid CRSF RC frame length or packet type != 0x16")
+    """Decode a TBS CRSF/ELRS 0x16 frame with sync-byte & CRC8-DVB-S2 verification -> channels_pwm[16]."""
+    if len(frame) != 26 or frame[0] not in (0xC8, 0xEE, 0xEA, 0xEC) or frame[1] != 24 or frame[2] != 0x16:
+        raise ValueError("Invalid CRSF RC frame sync byte, length, or packet type != 0x16")
     body = frame[2:25]
     if crc8_dvb_s2(body) != frame[25]:
         raise ValueError("CRSF CRC8-DVB-S2 checksum mismatch")
@@ -160,10 +160,12 @@ class RCState:
         arm_state: RCArmState = "armed",
         source: str = "virtual",
     ) -> None:
-        ch5 = 1000 if flight_mode == "pos_hold" else (1500 if flight_mode == "stabilize" else 2000)
+        fm = flight_mode if flight_mode in ("pos_hold", "stabilize", "glide") else self.flight_submode
+        arm = arm_state if arm_state in ("kill", "armed", "rth") else self.arm_state
+        ch5 = 1000 if fm == "pos_hold" else (1500 if fm == "stabilize" else 2000)
         ch6 = 1000 if alpha_switch < 0.25 else (1500 if alpha_switch < 0.75 else 2000)
         ch7 = unit_to_pwm(clamp(dphi_deg, 0.0, 180.0) / 180.0)
-        ch8 = 1000 if arm_state == "kill" else (1500 if arm_state == "armed" else 2000)
+        ch8 = 1000 if arm == "kill" else (1500 if arm == "armed" else 2000)
         self.pwm = [
             bipolar_to_pwm(roll),
             bipolar_to_pwm(pitch),

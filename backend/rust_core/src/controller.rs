@@ -246,9 +246,42 @@ impl RustClassicalController {
         lim6: [f32; 6],
         row_scale: [f32; 4],
     ) -> PyResult<Self> {
-        if b_glide_flat.len() != 30 {
+        if _n_u < 2 || n_f < 2 {
             return Err(pyo3::exceptions::PyValueError::new_err(
-                "b_glide_flat must have 30 elements",
+                "n_u and n_f must be >= 2",
+            ));
+        }
+        let nf_grid = _n_u * n_f;
+        for (name, len, exp) in [
+            ("u_grid", u_grid.len(), _n_u),
+            ("f_grid", f_grid.len(), n_f),
+            ("f_lo", f_lo.len(), _n_u),
+            ("f_hi", f_hi.len(), _n_u),
+            ("f_opt", f_opt.len(), _n_u),
+            ("coll_opt", coll_opt.len(), _n_u),
+            ("pitch_opt", pitch_opt.len(), _n_u),
+            ("coll_grid", coll_grid.len(), nf_grid),
+            ("dp_grid", dp_grid.len(), nf_grid),
+            ("pitch_grid", pitch_grid.len(), nf_grid),
+            ("b_grid", b_grid.len(), nf_grid * 30),
+            ("y0_grid", y0_grid.len(), nf_grid * 5),
+            ("slope_d_l_df", slope_d_l_df.len(), nf_grid),
+            ("slope_d_t_df", slope_d_t_df.len(), nf_grid),
+            ("slope_d_m_df", slope_d_m_df.len(), nf_grid),
+            ("slope_d_l_dp", slope_d_l_dp.len(), nf_grid),
+            ("slope_d_f_dp", slope_d_f_dp.len(), nf_grid),
+            ("slope_d_m_dp", slope_d_m_dp.len(), nf_grid),
+            ("b_glide_flat", b_glide_flat.len(), 30),
+        ] {
+            if len != exp {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "{name} length {len} != expected {exp}"
+                )));
+            }
+        }
+        if glide_scalars.len() < 10 || ctrl_params.len() < 55 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "glide_scalars (>=10) or ctrl_params (>=55) length insufficient",
             ));
         }
         let mut b_glide = [[0.0f32; 6]; 5];
@@ -864,10 +897,11 @@ impl RustClassicalController {
             Some(v) => (v[0] * yaw_left.sin() + v[2] * yaw_left.cos()).max(0.0),
             None => 0.0,
         };
+        let is_glide = glide || f_cmd < 0.25;
         let (f_lo, f_hi) = self.freq_bounds(u_h);
         let (mut coll_t, mut dp_trim, mut pitch_t) =
             self.lookup_trim(u_h, clampf(f_cmd, f_lo, f_hi));
-        if glide {
+        if is_glide {
             coll_t = self.glide_coll;
             dp_trim = self.glide_dp;
             pitch_t = self.glide_pitch;
@@ -882,37 +916,73 @@ impl RustClassicalController {
         let roll_des = clampf(0.62 * roll_stick, -self.roll_max, self.roll_max);
         let yaw_rate_des = 2.2 * yaw_stick;
 
+        // Cascaded rate-capped PD + envelope protection barriers (consistent with compute_action)
+        let e_p = pitch_des - pitch_up;
+        let pr_des = clampf(
+            (self.kp_pitch / self.kd_pitch) * e_p,
+            -self.pitch_rate_max,
+            self.pitch_rate_max,
+        );
+        let p_hi_ex = (pitch_up - self.pitch_barrier_hi).max(0.0);
+        let p_lo_ex = (self.pitch_barrier_lo - pitch_up).max(0.0);
+        let a_p_bar = -(170.0 * p_hi_ex
+            + 320.0 * p_hi_ex * p_hi_ex
+            + 18.0 * p_hi_ex * pitch_rate.max(0.0))
+            + (140.0 * p_lo_ex + 240.0 * p_lo_ex * p_lo_ex);
         let a_p = clampf(
-            self.kp_pitch * (pitch_des - pitch_up) - self.kd_pitch * pitch_rate,
+            self.kd_pitch * (pr_des - pitch_rate) + a_p_bar,
             -self.alpha_max[0],
             self.alpha_max[0],
         );
+
+        let e_r = roll_des - roll_right;
+        let rr_des = clampf(
+            (self.kp_roll / self.kd_roll) * e_r,
+            -self.roll_rate_max,
+            self.roll_rate_max,
+        );
+        let r_ex = (roll_right.abs() - self.roll_barrier_rad).max(0.0);
+        let r_sgn = if roll_right > 0.0 {
+            1.0
+        } else if roll_right < 0.0 {
+            -1.0
+        } else {
+            0.0
+        };
+        let a_r_bar = -r_sgn * (120.0 * r_ex + 220.0 * r_ex * r_ex);
         let a_r = clampf(
-            self.kp_roll * (roll_des - roll_right) - self.kd_roll * roll_rate,
+            self.kd_roll * (rr_des - roll_rate) + a_r_bar,
             -self.alpha_max[1],
             self.alpha_max[1],
         );
+
+        // Yaw rate channel uses rate gain kd_yaw (not angle gain kp_yaw)
         let a_y = clampf(
-            self.kp_yaw * (yaw_rate_des - yaw_rate),
+            self.kd_yaw * (yaw_rate_des - yaw_rate),
             -self.alpha_max[2],
             self.alpha_max[2],
         );
         let (ixx, iyy, izz) = (self.inertia[0], self.inertia[1], self.inertia[2]);
-        let w_g = if glide { 1.0 } else { 0.0 };
+        let w_g = if is_glide { 1.0 } else { 0.0 };
         let plant = self.sample_plant(u_h, f_cmd, w_g);
         let b = plant.b_alloc;
         let tau_p_ff = self.k_ff_pitch_aero * plant.d_m_dp * (pitch_des - pitch_t);
-        let tau_y_raw = iyy * (sr * a_p + cr * cp * a_y) - plant.yaw0;
-        let tau_y_cmd = if self.yaw_abd_only {
-            tau_y_raw
+        let (a_y_kin, tau_y_cmd) = if self.yaw_abd_only {
+            let tau_y_max = b[2][5].max(0.005) * self.lim6[5];
+            let a_y_cap = tau_y_max / (iyy * cp.max(0.35));
+            let kin_w = clampf(1.0 - (roll_right.abs() - 0.20) / 0.25, 0.0, 1.0);
+            let ayk = clampf(a_y, -a_y_cap, a_y_cap) * kin_w;
+            let tyc = iyy * (sr * a_p + cr * cp * a_y) - plant.yaw0;
+            (ayk, tyc)
         } else {
-            self.cap_yaw_demand(&b, tau_y_raw)
+            let tau_y_raw = iyy * (sr * a_p + cr * cp * a_y) - plant.yaw0;
+            (a_y, self.cap_yaw_demand(&b, tau_y_raw))
         };
         let y_vec = [
             0.0,
-            ixx * (-cr * a_p + sr * cp * a_y) - tau_p_ff,
+            ixx * (-cr * a_p + sr * cp * a_y_kin) - tau_p_ff,
             tau_y_cmd,
-            izz * (a_r + sp * a_y) - plant.roll0,
+            izz * (a_r + sp * a_y_kin) - plant.roll0,
         ];
         let trim6 = [
             coll_t + dp_trim,

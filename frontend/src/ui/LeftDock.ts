@@ -29,6 +29,7 @@ const TASK_META: { id: number; name: string; desc: string }[] = [
 
 const OVERRIDE_ZH: Record<string, string> = {
   WIND_TUNNEL: '风洞开环直驱',
+  EMERGENCY_KILL: '紧急停机切断',
   GROUND_IDLE: '地面待命停机',
   CRASHED: '坠机暂停',
   LOW_BATTERY_LANDING: '低电自动迫降',
@@ -93,6 +94,31 @@ export class LeftDock {
   private lastPolicySig = '';
   private benchDurationS = 10;
   private domCache = new Map<string, HTMLElement>();
+  private chkCooldown = new WeakMap<HTMLInputElement, number>();
+  private lastEpTransform = '';
+
+  // Cached NodeLists (zero querySelectorAll overhead during 60Hz sync!)
+  private tabBtns!: NodeListOf<HTMLButtonElement>;
+  private modeSecs!: NodeListOf<HTMLElement>;
+  private alphaSegBtns!: NodeListOf<HTMLButtonElement>;
+  private runModeBtns!: NodeListOf<HTMLButtonElement>;
+  private benchDurBtns!: NodeListOf<HTMLButtonElement>;
+  private taskBtns!: NodeListOf<HTMLButtonElement>;
+  private rcSubBtns!: NodeListOf<HTMLButtonElement>;
+  private rcArmBtns!: NodeListOf<HTMLButtonElement>;
+  private wpClickBtns!: NodeListOf<HTMLButtonElement>;
+  private factBtns!: NodeListOf<HTMLButtonElement>;
+  private faultWingBtns!: NodeListOf<HTMLButtonElement>;
+
+  private syncCheckbox(el: HTMLInputElement, val: boolean): void {
+    const until = this.chkCooldown.get(el);
+    if (until !== undefined && performance.now() < until) return;
+    if (el.checked !== val) el.checked = val;
+  }
+
+  private lockCheckbox(el: HTMLInputElement): void {
+    this.chkCooldown.set(el, performance.now() + 260);
+  }
 
   constructor(
     container: HTMLElement,
@@ -185,7 +211,7 @@ export class LeftDock {
                 <button class="action-btn accent" id="ld-bench-start">开始评测</button>
               </div>
               <div class="meter-track" id="ld-ep-track" style="margin-top:8px" hidden>
-                <div class="meter-fill ok" id="ld-ep-bar" style="width:0%"></div>
+                <div class="meter-fill scale-bar ok" id="ld-ep-bar" style="transform:scaleX(0)"></div>
               </div>
               <div class="kv-strip oled-strip" style="margin-top:8px">
                 <div class="kv-item"><span>均误差</span><strong id="ld-stat-err">0.00m</strong></div>
@@ -253,7 +279,7 @@ export class LeftDock {
               <div class="sec-hdr"><span class="sec-title">CH5 飞行手感模式</span><span class="sec-meta">三段开关</span></div>
               <div class="seg-3" id="ld-rc-submode">
                 <button class="seg-opt active" data-rcm="pos_hold">定点悬停</button>
-                <button class="seg-opt" data-rcm="stabilize">增稳直控</button>
+                <button class="seg-opt" data-rcm="stabilize">增稳姿态</button>
                 <button class="seg-opt" data-rcm="glide">无动力滑翔</button>
               </div>
 
@@ -306,7 +332,7 @@ export class LeftDock {
               </div>
               <div class="wp-add-row">
                 <label class="axis-inp" title="X 轴坐标 (m)"><span>X</span><input class="num-inp" type="number" id="wp-in-x" value="2.0" step="0.5" min="-18" max="18" /></label>
-                <label class="axis-inp" title="Y 飞行高度 (m)"><span>Y</span><input class="num-inp" type="number" id="wp-in-y" value="2.2" step="0.2" min="0.6" max="8" /></label>
+                <label class="axis-inp" title="Y 飞行高度 (m)"><span>Y</span><input class="num-inp" type="number" id="wp-in-y" value="2.2" step="0.2" min="0.6" max="8.5" /></label>
                 <label class="axis-inp" title="Z 轴坐标 (m)"><span>Z</span><input class="num-inp" type="number" id="wp-in-z" value="3.0" step="0.5" min="-18" max="18" /></label>
                 <button class="action-btn accent" id="ld-wp-add">添加</button>
               </div>
@@ -400,6 +426,7 @@ export class LeftDock {
               <button class="action-btn" data-fact="reset_ground">地面待命</button>
               <button class="action-btn" id="ld-clear-trail">清轨迹</button>
             </div>
+            <button class="action-btn danger full" data-fact="emergency_kill" style="margin-top:6px" title="立即切断四翼驱动电机动力">紧急停机 (KILL)</button>
           </section>
         </div>
 
@@ -498,9 +525,22 @@ export class LeftDock {
   }
 
   private bind(): void {
+    // Cache all NodeLists once (zero querySelectorAll during 60Hz sync!)
+    this.tabBtns = this.el.querySelectorAll<HTMLButtonElement>('.dock-tab');
+    this.modeSecs = this.el.querySelectorAll<HTMLElement>('.mode-section');
+    this.alphaSegBtns = this.el.querySelectorAll<HTMLButtonElement>('#ld-alpha-seg .seg-opt');
+    this.runModeBtns = this.el.querySelectorAll<HTMLButtonElement>('#ld-runmode-seg .seg-opt');
+    this.benchDurBtns = this.el.querySelectorAll<HTMLButtonElement>('#ld-bench-dur .seg-opt');
+    this.taskBtns = this.el.querySelectorAll<HTMLButtonElement>('#ld-task-list .task-item');
+    this.rcSubBtns = this.el.querySelectorAll<HTMLButtonElement>('#ld-rc-submode .seg-opt');
+    this.rcArmBtns = this.el.querySelectorAll<HTMLButtonElement>('#ld-rc-arm .seg-opt');
+    this.wpClickBtns = this.el.querySelectorAll<HTMLButtonElement>('#ld-wp-click-mode .seg-opt');
+    this.factBtns = this.el.querySelectorAll<HTMLButtonElement>('[data-fact]');
+    this.faultWingBtns = this.el.querySelectorAll<HTMLButtonElement>('#env-fault-wings .wing-btn');
+
     this.el.querySelectorAll<HTMLInputElement>('input[type="range"]').forEach(markDragAwareRange);
 
-    this.el.querySelectorAll<HTMLButtonElement>('.dock-tab').forEach((btn) => {
+    this.tabBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
         this.store.setUi({ leftTab: btn.dataset.ltab as LeftDockTab });
         this.sound.click();
@@ -510,7 +550,13 @@ export class LeftDock {
     // Global Policy Hot-Swap & Live Catalog Refresh
     const polSel = this.q<HTMLSelectElement>('#ld-policy-sel');
     polSel.addEventListener('change', () => {
+      if (this.store.isReplaying) {
+        polSel.value = this.store.activeFrame?.policy_id ?? 'classical';
+        this.store.showToast('历史回放模式下不可切换实时策略', 'warn');
+        return;
+      }
       if (!this.client.isOnline) {
+        polSel.value = this.store.activeFrame?.policy_id ?? 'classical';
         this.store.showToast('测控链路未连接，策略未切换', 'warn');
         return;
       }
@@ -529,12 +575,14 @@ export class LeftDock {
 
     // Unified Global α_RL selector & slider (syncs Auto, Waypoint, and RC CH6 without quantization fights)
     const applyGlobalAlpha = (v: number) => {
+      if (this.store.isReplaying) return;
       this.rcCockpit.alphaSwitch = v;
       this.client.setAlphaRl(v);
       this.store.resetLiveMetrics();
     };
-    this.el.querySelectorAll<HTMLButtonElement>('#ld-alpha-seg .seg-opt').forEach((btn) => {
+    this.alphaSegBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (this.store.isReplaying) return;
         const v = Number(btn.dataset.a);
         applyGlobalAlpha(v);
         this.store.addLog('info', 'CTRL', `设置全局融合权重 α_RL = ${v.toFixed(2)}`);
@@ -549,8 +597,9 @@ export class LeftDock {
     });
 
     // Run Mode (Continuous Infinite vs Timed Benchmark)
-    this.el.querySelectorAll<HTMLButtonElement>('#ld-runmode-seg .seg-opt').forEach((btn) => {
+    this.runModeBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (this.store.isReplaying || !this.client.isOnline) return;
         const rm = btn.dataset.rm as RunMode;
         const wasT4 = this.store.activeFrame?.task_id === 4;
         this.cb.onClearTrails();
@@ -563,10 +612,10 @@ export class LeftDock {
         this.sound.click(true);
       });
     });
-    this.el.querySelectorAll<HTMLButtonElement>('#ld-bench-dur .seg-opt').forEach((btn) => {
+    this.benchDurBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
         this.benchDurationS = Number(btn.dataset.dur) || 10;
-        this.el.querySelectorAll<HTMLButtonElement>('#ld-bench-dur .seg-opt').forEach((b) => {
+        this.benchDurBtns.forEach((b) => {
           b.classList.toggle('active', Number(b.dataset.dur) === this.benchDurationS);
         });
         this.client.setParams({ benchmark_duration_s: this.benchDurationS });
@@ -574,6 +623,7 @@ export class LeftDock {
       });
     });
     this.q('#ld-bench-start').addEventListener('click', () => {
+      if (this.store.isReplaying || !this.client.isOnline) return;
       const tid = Math.min(3, this.store.activeFrame?.task_id ?? 0);
       this.cb.onClearTrails();
       this.client.startBenchmark(tid, this.benchDurationS);
@@ -583,8 +633,9 @@ export class LeftDock {
     });
 
     // 5 Autonomous Tasks (T0-T4)
-    this.el.querySelectorAll<HTMLButtonElement>('#ld-task-list .task-item').forEach((btn) => {
+    this.taskBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (this.store.isReplaying || !this.client.isOnline) return;
         const tid = Number(btn.dataset.task);
         this.cb.onClearTrails();
         if (tid === 4 && this.store.activeFrame?.run_mode === 'timed') {
@@ -603,27 +654,32 @@ export class LeftDock {
     const feGlide = this.q<HTMLInputElement>('#fe-glide');
     feSpd.addEventListener('input', () => {
       const v = Number(feSpd.value);
-      this.q('#fe-v-spd').textContent = `${v.toFixed(1)} m/s`;
+      setText(this.q('#fe-v-spd'), `${v.toFixed(1)} m/s`);
       this.client.setFreeEnv({ target_speed: v });
     });
     feAlt.addEventListener('input', () => {
       const v = Number(feAlt.value);
-      this.q('#fe-v-alt').textContent = `${v.toFixed(1)} m`;
+      setText(this.q('#fe-v-alt'), `${v.toFixed(1)} m`);
       this.client.setFreeEnv({ target_alt: v });
     });
     feYaw.addEventListener('input', () => {
       const v = Number(feYaw.value);
-      this.q('#fe-v-yaw').textContent = `${Math.round(v)}°`;
+      setText(this.q('#fe-v-yaw'), `${Math.round(v)}°`);
       this.client.setFreeEnv({ target_yaw_deg: v });
     });
     feGlide.addEventListener('change', () => {
+      this.lockCheckbox(feGlide);
       this.client.setFreeEnv({ glide: feGlide.checked });
       this.sound.click();
     });
 
-    // Global Flight Lifecycle Actions
-    this.el.querySelectorAll<HTMLButtonElement>('[data-fact]').forEach((btn) => {
+    // Global Flight Lifecycle Actions (with replay lock, offline check & RC CH8 arm sync)
+    this.factBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (this.store.isReplaying) {
+          this.store.showToast('历史回放模式下请先退出回放再下发指令', 'warn');
+          return;
+        }
         if (!this.client.isOnline) {
           this.store.showToast('测控链路未连接，指令未下发', 'warn');
           return;
@@ -633,13 +689,19 @@ export class LeftDock {
           this.cb.onClearTrails();
           this.cb.onResetComplete();
         }
+        if (act === 'emergency_kill') {
+          this.rcCockpit.syncArmState('kill');
+        } else if (act === 'takeoff' && this.rcCockpit.armState === 'kill') {
+          this.rcCockpit.syncArmState('armed');
+        }
         this.client.sendFlightAction(act);
-        this.store.addLog('info', 'CTRL', `执行飞行动作: ${btn.textContent}`);
-        this.store.showToast(`指令已下发: ${btn.textContent}`, 'info');
+        this.store.addLog(act === 'emergency_kill' ? 'warn' : 'info', act === 'emergency_kill' ? 'SAFETY' : 'CTRL', `执行飞行动作: ${btn.textContent}`);
+        this.store.showToast(`指令已下发: ${btn.textContent}`, act === 'emergency_kill' ? 'danger' : 'info');
         this.sound.click(true);
       });
     });
     this.q('#ld-abort-hold').addEventListener('click', () => {
+      if (!this.client.isOnline || this.store.isReplaying) return;
       this.client.sendFlightAction('abort_hold');
       this.store.addLog('info', 'CTRL', '已中止起降/返航并切回空中悬停接管');
       this.store.showToast('已中止起降/返航，恢复空中飞行', 'ok');
@@ -668,7 +730,7 @@ export class LeftDock {
       this.store.showToast(next === 'lg' ? '遥控摇杆：加大尺寸 (188px)' : '遥控摇杆：标准尺寸 (152px)', 'info');
       this.sound.click();
     });
-    this.el.querySelectorAll<HTMLButtonElement>('#ld-rc-submode .seg-opt').forEach((btn) => {
+    this.rcSubBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
         const m = btn.dataset.rcm as RCFlightSubMode;
         this.rcCockpit.setFlightMode(m);
@@ -676,7 +738,7 @@ export class LeftDock {
         this.sound.click();
       });
     });
-    this.el.querySelectorAll<HTMLButtonElement>('#ld-rc-arm .seg-opt').forEach((btn) => {
+    this.rcArmBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
         const a = btn.dataset.arm as RCArmState;
         this.rcCockpit.setArmState(a);
@@ -687,10 +749,11 @@ export class LeftDock {
     const rcDphi = this.q<HTMLInputElement>('#ld-rc-dphi');
     rcDphi.addEventListener('input', () => {
       const deg = Number(rcDphi.value);
-      this.q('#ld-rc-dphi-val').textContent = `${Math.round(deg)}°`;
+      setText(this.q('#ld-rc-dphi-val'), `${Math.round(deg)}°`);
       this.rcCockpit.setDphiDeg(deg);
     });
     this.q('#ld-fs-toggle').addEventListener('click', () => {
+      if (!this.client.isOnline) return;
       const cur = Boolean(this.store.activeFrame?.rc?.failsafe);
       this.client.setFailsafe(!cur);
       if (!cur) this.sound.alertBeep(true);
@@ -698,7 +761,7 @@ export class LeftDock {
     });
 
     // Waypoint controls
-    this.el.querySelectorAll<HTMLButtonElement>('#ld-wp-click-mode .seg-opt').forEach((btn) => {
+    this.wpClickBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
         this.store.setUi({ waypointClickMode: btn.dataset.wcm as WaypointClickMode });
         this.sound.click();
@@ -713,16 +776,17 @@ export class LeftDock {
     this.q('#ld-wp-add').addEventListener('click', () => {
       const parseClamp = (id: string, def: number, lo: number, hi: number) => {
         const inp = this.q<HTMLInputElement>(id);
-        const raw = Number(inp.value);
+        const rawStr = inp.value.trim();
+        const raw = rawStr === '' ? Number.NaN : Number(rawStr);
         const val = Number.isFinite(raw) ? Math.max(lo, Math.min(hi, raw)) : def;
         inp.value = String(val);
         return val;
       };
       const x = parseClamp('#wp-in-x', 0, -18, 18);
-      const y = parseClamp('#wp-in-y', 2.2, 0.6, 8.0);
+      const y = parseClamp('#wp-in-y', 2.2, 0.6, 8.5);
       const z = parseClamp('#wp-in-z', 0, -18, 18);
-      if (!this.client.isOnline) {
-        this.store.showToast('测控链路未连接，航点未下发', 'warn');
+      if (this.store.isReplaying || !this.client.isOnline) {
+        this.store.showToast('当前离线或处于回放态，航点未下发', 'warn');
         return;
       }
       this.client.setWaypoint([x, y, z], true);
@@ -773,6 +837,7 @@ export class LeftDock {
     });
     const wtTether = this.q<HTMLInputElement>('#ld-wt-tether');
     wtTether.addEventListener('change', () => {
+      this.lockCheckbox(wtTether);
       this.client.setParams({ free_flight: !wtTether.checked });
       this.sound.click();
     });
@@ -827,6 +892,10 @@ export class LeftDock {
 
     // One-click reset all disturbances
     this.q('#env-reset-all').addEventListener('click', () => {
+      if (!this.client.isOnline) {
+        this.store.showToast('测控链路未连接，指令未下发', 'warn');
+        return;
+      }
       this.selectedFaultWing = -1;
       this.client.resetAllDisturbances();
       this.store.addLog('ok', 'ENV', '一键恢复全部标称环境（默认风场 / 四翼100% / 1.00×质量气动）');
@@ -858,6 +927,10 @@ export class LeftDock {
     this.q('#env-gust-mag').addEventListener('input', updateGustLabel);
     this.q('#env-gust-ang').addEventListener('input', updateGustLabel);
     this.q('#env-gust').addEventListener('click', () => {
+      if (!this.client.isOnline) {
+        this.store.showToast('测控链路未连接，阵风未注入', 'warn');
+        return;
+      }
       const m = Number(this.q<HTMLInputElement>('#env-gust-mag').value);
       const a = Number(this.q<HTMLInputElement>('#env-gust-ang').value);
       this.client.triggerGust(m, a, 1.5);
@@ -866,6 +939,7 @@ export class LeftDock {
       this.sound.click(true);
     });
     this.q('#env-wind-rst').addEventListener('click', () => {
+      if (!this.client.isOnline) return;
       this.client.resetWind();
       this.store.addLog('info', 'ENV', '恢复当前任务默认风场配置');
       this.store.showToast('已恢复默认风场配置', 'info');
@@ -874,12 +948,17 @@ export class LeftDock {
 
     // Stall & Single-Servo Fault Lab
     this.q('#env-stall').addEventListener('click', () => {
+      if (!this.client.isOnline) {
+        this.store.showToast('测控链路未连接，指令未下发', 'warn');
+        return;
+      }
       this.client.triggerStall();
       this.store.addLog('warn', 'ENV', '注入大攻角 (+38°) 失速扰动');
       this.store.showToast('已注入 +38° 大攻角失速扰动', 'warn');
       this.sound.click(true);
     });
     this.q('#env-stall-rec').addEventListener('click', () => {
+      if (!this.client.isOnline) return;
       this.client.recoverStall();
       this.store.addLog('ok', 'ENV', '执行失速改出复位');
       this.store.showToast('失速改出复位完成', 'ok');
@@ -891,7 +970,7 @@ export class LeftDock {
     const emitFaultIfSelected = () => {
       const pct = Number(fHealth.value);
       const deg = Number(fStuck.value);
-      this.q('#env-v-fparams').textContent = `${pct}% · ${fmtSigned(deg, 0)}°`;
+      setText(this.q('#env-v-fparams'), `${pct}% · ${fmtSigned(deg, 0)}°`);
       if (this.selectedFaultWing >= 0) {
         this.client.setFault(this.selectedFaultWing, pct / 100, deg);
       }
@@ -899,8 +978,12 @@ export class LeftDock {
     fHealth.addEventListener('input', emitFaultIfSelected);
     fStuck.addEventListener('input', emitFaultIfSelected);
 
-    this.el.querySelectorAll<HTMLButtonElement>('#env-fault-wings .wing-btn').forEach((btn) => {
+    this.faultWingBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (!this.client.isOnline) {
+          this.store.showToast('测控链路未连接，指令未下发', 'warn');
+          return;
+        }
         const wi = Number(btn.dataset.fw);
         if (this.selectedFaultWing === wi) {
           // Clicking the already-faulted wing toggles it cleanly back to 100% healthy
@@ -957,6 +1040,7 @@ export class LeftDock {
     for (const [sel, key, label] of phyBindings) {
       const chk = this.q<HTMLInputElement>(sel);
       chk.addEventListener('change', () => {
+        this.lockCheckbox(chk);
         this.client.setPhysics({ [key]: chk.checked });
         this.store.addLog('info', 'ENV', `${label}: ${chk.checked ? '开启' : '关闭'}`);
         this.sound.click();
@@ -965,17 +1049,17 @@ export class LeftDock {
   }
 
   public sync(): void {
+    if (this.store.leftCollapsed || this.store.zenMode) return;
+
     const tab = this.store.leftTab;
-    this.el.querySelectorAll<HTMLButtonElement>('.dock-tab').forEach((b) => {
+    this.tabBtns.forEach((b) => {
       b.classList.toggle('active', b.dataset.ltab === tab);
     });
     this.q('#lp-control').classList.toggle('active', tab === 'control');
     this.q('#lp-environment').classList.toggle('active', tab === 'environment');
 
-    if (this.store.leftCollapsed || this.store.zenMode) return;
-
     const pm = this.store.primaryMode;
-    this.el.querySelectorAll<HTMLElement>('.mode-section').forEach((sec) => {
+    this.modeSecs.forEach((sec) => {
       sec.hidden = sec.dataset.forMode !== pm;
     });
     this.q('#ld-ctrl-body').hidden = pm === 'manual';
@@ -1062,7 +1146,7 @@ export class LeftDock {
       const ftEl = this.q('#env-fault-tag');
       setText(ftEl, minH < 0.95 ? `降效 (${Math.round(minH * 100)}%)` : '全部正常');
       ftEl.classList.toggle('danger-text', minH < 0.95);
-      this.el.querySelectorAll<HTMLButtonElement>('#env-fault-wings .wing-btn').forEach((b) => {
+      this.faultWingBtns.forEach((b) => {
         const wi = Number(b.dataset.fw);
         const hPct = Math.round((f.servo_health[wi] ?? 1) * 100);
         setText(this.q(`#env-wh-${wi}`), `${hPct}%`);
@@ -1070,11 +1154,11 @@ export class LeftDock {
         b.classList.toggle('active', wi === this.selectedFaultWing);
       });
 
-      this.q<HTMLInputElement>('#phy-recoil').checked = f.physics.inertial_recoil_on;
-      this.q<HTMLInputElement>('#phy-ge').checked = f.physics.ground_effect_on;
-      this.q<HTMLInputElement>('#phy-shear').checked = f.physics.boundary_shear_on;
-      this.q<HTMLInputElement>('#phy-thermal').checked = f.physics.thermal_on;
-      this.q<HTMLInputElement>('#phy-noise').checked = f.sensors.noise_on;
+      this.syncCheckbox(this.q<HTMLInputElement>('#phy-recoil'), f.physics.inertial_recoil_on);
+      this.syncCheckbox(this.q<HTMLInputElement>('#phy-ge'), f.physics.ground_effect_on);
+      this.syncCheckbox(this.q<HTMLInputElement>('#phy-shear'), f.physics.boundary_shear_on);
+      this.syncCheckbox(this.q<HTMLInputElement>('#phy-thermal'), f.physics.thermal_on);
+      this.syncCheckbox(this.q<HTMLInputElement>('#phy-noise'), f.sensors.noise_on);
 
       const sumEl = this.q('#env-active-summary');
       setText(
@@ -1087,9 +1171,12 @@ export class LeftDock {
       return;
     }
 
+    const replaying = this.store.isReplaying;
+
     // --- Tab 1: Global Policy & α_RL Sync (only when not wind tunnel) ---
     if (pm !== 'manual') {
       const polSel = this.q<HTMLSelectElement>('#ld-policy-sel');
+      polSel.disabled = replaying;
       if (f.policy_id && polSel.value !== f.policy_id) {
         for (let i = 0; i < polSel.options.length; i++) {
           if (polSel.options[i].value === f.policy_id) {
@@ -1118,30 +1205,37 @@ export class LeftDock {
       setText(effBadge, `生效 α=${f.alpha_rl.toFixed(2)}`);
       effBadge.classList.toggle('accent-text', f.alpha_rl > 0.01);
       const alphaSl = this.q<HTMLInputElement>('#ld-alpha-sl');
+      alphaSl.disabled = replaying;
       syncRangeValue(alphaSl, alphaSet);
       if (!isRangeDragging(alphaSl)) {
         setText(this.q('#ld-alpha-val'), alphaSet.toFixed(2));
       }
-      this.el.querySelectorAll<HTMLButtonElement>('#ld-alpha-seg .seg-opt').forEach((b) => {
+      this.alphaSegBtns.forEach((b) => {
         const target = Number(b.dataset.a);
         const match = target === 0
           ? alphaSet < 0.03
           : (target === 1 ? alphaSet > 0.97 : (alphaSet >= 0.35 && alphaSet <= 0.65));
         b.classList.toggle('active', match);
+        b.disabled = replaying;
       });
 
       // Global Lifecycle Phase Sync
       const phase = f.flight_phase ?? 'FLYING';
       setText(this.q('#ld-phase-meta'), PHASE_ZH[phase] ?? phase);
       const abortBtn = this.q<HTMLButtonElement>('#ld-abort-hold');
-      const canAbort = phase === 'TAKEOFF' || phase === 'LANDING' || phase === 'RTH';
+      const canAbort = !replaying && (phase === 'TAKEOFF' || phase === 'LANDING' || phase === 'RTH');
       abortBtn.hidden = !canAbort;
       if (canAbort) {
         const pZh = phase === 'TAKEOFF' ? '起飞' : (phase === 'RTH' ? '返航' : '降落');
         setText(abortBtn, `中止${pZh} · 立即悬停接管`);
       }
-      this.el.querySelectorAll<HTMLButtonElement>('[data-fact]').forEach((b) => {
+      this.factBtns.forEach((b) => {
         const act = b.dataset.fact;
+        b.disabled = replaying;
+        if (act === 'emergency_kill') {
+          b.classList.toggle('active', f.alpha_override_reason === 'EMERGENCY_KILL');
+          return;
+        }
         const isPrimary =
           ((phase === 'IDLE' || phase === 'CRASHED') && (act === 'takeoff' || act === 'reset_air'))
           || (phase === 'FLYING' && (act === 'land' || act === 'rth'));
@@ -1157,20 +1251,25 @@ export class LeftDock {
     // --- Mode-Specific Sync (strictly ONLY the active mode section!) ---
     if (pm === 'autonomous') {
       const isTimed = f.run_mode === 'timed';
-      this.el.querySelectorAll<HTMLButtonElement>('#ld-runmode-seg .seg-opt').forEach((b) => {
+      this.runModeBtns.forEach((b) => {
         b.classList.toggle('active', b.dataset.rm === (f.run_mode ?? 'continuous'));
+        b.disabled = replaying;
       });
       this.q('#ld-bench-bar').hidden = !isTimed;
       this.q('#ld-ep-track').hidden = !isTimed;
       if (isTimed) {
         const dur = Math.max(1, f.benchmark_duration_s || 10);
         this.benchDurationS = dur;
-        this.el.querySelectorAll<HTMLButtonElement>('#ld-bench-dur .seg-opt').forEach((b) => {
+        this.benchDurBtns.forEach((b) => {
           b.classList.toggle('active', Math.abs(Number(b.dataset.dur) - dur) < 0.5);
         });
-        const epPct = Math.min(100, (f.ep_t / dur) * 100);
+        const epNorm = Math.max(0, Math.min(1, f.ep_t / dur));
         setText(this.q('#ld-ep-time'), `${f.ep_t.toFixed(1)} / ${dur.toFixed(0)} s`);
-        this.q('#ld-ep-bar').style.width = `${epPct.toFixed(1)}%`;
+        const nextTr = `scaleX(${epNorm.toFixed(3)})`;
+        if (nextTr !== this.lastEpTransform) {
+          this.lastEpTransform = nextTr;
+          this.q('#ld-ep-bar').style.transform = nextTr;
+        }
       } else {
         setText(this.q('#ld-ep-time'), `持续 ${formatClock(f.ep_t)}`);
       }
@@ -1181,10 +1280,10 @@ export class LeftDock {
       setText(this.q('#ld-stat-pwr'), `${(m.powerW / mn).toFixed(1)}W`);
       setText(this.q('#ld-stat-st'), `${(m.stallPct / mn).toFixed(1)}%`);
 
-      this.el.querySelectorAll<HTMLButtonElement>('#ld-task-list .task-item').forEach((b) => {
+      this.taskBtns.forEach((b) => {
         const tid = Number(b.dataset.task);
         b.classList.toggle('active', tid === f.task_id);
-        b.disabled = isTimed && tid === 4;
+        b.disabled = replaying || (isTimed && tid === 4);
       });
       this.q('#ld-free-env').hidden = f.task_id !== 4 || isTimed;
       if (f.task_id === 4 && sess?.free_env) {
@@ -1197,7 +1296,7 @@ export class LeftDock {
         if (!isRangeDragging(feSpd)) setText(this.q('#fe-v-spd'), `${sess.free_env.target_speed.toFixed(1)} m/s`);
         if (!isRangeDragging(feAlt)) setText(this.q('#fe-v-alt'), `${sess.free_env.target_alt.toFixed(1)} m`);
         if (!isRangeDragging(feYaw)) setText(this.q('#fe-v-yaw'), `${Math.round(sess.free_env.target_yaw_deg)}°`);
-        this.q<HTMLInputElement>('#fe-glide').checked = Boolean(sess.free_env.glide);
+        this.syncCheckbox(this.q<HTMLInputElement>('#fe-glide'), Boolean(sess.free_env.glide));
       }
       return;
     }
@@ -1214,10 +1313,10 @@ export class LeftDock {
       setText(this.q('#ld-rc-layout'), this.store.rcLayout === 'split' ? '布局: 左右分体' : '布局: 底部居中');
       setText(this.q('#ld-rc-size'), this.store.rcStickSize === 'lg' ? '摇杆: 加大' : '摇杆: 标准');
 
-      this.el.querySelectorAll<HTMLButtonElement>('#ld-rc-submode .seg-opt').forEach((b) => {
+      this.rcSubBtns.forEach((b) => {
         b.classList.toggle('active', b.dataset.rcm === f.rc.submode);
       });
-      this.el.querySelectorAll<HTMLButtonElement>('#ld-rc-arm .seg-opt').forEach((b) => {
+      this.rcArmBtns.forEach((b) => {
         b.classList.toggle('active', b.dataset.arm === f.rc.arm_state);
       });
       const rcDphiSl = this.q<HTMLInputElement>('#ld-rc-dphi');
@@ -1232,7 +1331,7 @@ export class LeftDock {
     }
 
     if (pm === 'waypoint') {
-      this.el.querySelectorAll<HTMLButtonElement>('#ld-wp-click-mode .seg-opt').forEach((b) => {
+      this.wpClickBtns.forEach((b) => {
         b.classList.toggle('active', b.dataset.wcm === this.store.waypointClickMode);
       });
       const awp = sess?.active_waypoint ?? f.target_pos;
@@ -1335,7 +1434,7 @@ export class LeftDock {
         setText(this.q('#wt-v-abd'), `${fmtSigned(mCmd.abd_pitch_deg, 0)}° / ${fmtSigned(mCmd.abd_yaw_deg, 0)}°`);
       }
     }
-    this.q<HTMLInputElement>('#ld-wt-tether').checked = !f.free_flight;
+    this.syncCheckbox(this.q<HTMLInputElement>('#ld-wt-tether'), !f.free_flight);
     setText(this.q('#ld-wt-rig-tag'), f.free_flight ? '自由释放' : '系留天平');
     const bf = f.physics.balance_force_N;
     const bm = f.physics.balance_torque_Nm;

@@ -187,16 +187,100 @@ class FastSimBridge:
         self._strip_forces = s.last_strip_forces.numpy()
         self._strip_aoa = s.last_strip_aoa_deg.numpy()
         self._strip_stalled = s.last_strip_stalled.numpy()
+        self._wing_stalled = s.last_wing_stalled.numpy()
+        self._tensor_ptrs = self._capture_tensor_ptrs()
+
+    def _capture_tensor_ptrs(self) -> tuple:
+        s = self.sim
+        return (
+            s.pos.data_ptr(),
+            s.vel.data_ptr(),
+            s.quat.data_ptr(),
+            s.omega.data_ptr(),
+            s.f_act.data_ptr(),
+            s.theta_act.data_ptr(),
+            s.abd_act.data_ptr(),
+            s.psi_f.data_ptr(),
+            s.psi_h.data_ptr(),
+            s.sim_time.data_ptr(),
+            s.u_fwd_filt.data_ptr(),
+            s.wind_turb.data_ptr(),
+            s.batt_soc.data_ptr(),
+            s.batt_mah_used.data_ptr(),
+            s.motor_temp_c.data_ptr(),
+            s.last_wing_stalled.data_ptr(),
+        )
 
     def _capture_py_snap(self) -> tuple:
         p, v, q, w = self._pos, self._vel, self._quat, self._omega
+        ta, aa, wt = self._theta_act, self._abd_act, self._wind_turb
         return (
             float(p[0, 0]), float(p[0, 1]), float(p[0, 2]),
             float(v[0, 0]), float(v[0, 1]), float(v[0, 2]),
             float(q[0, 0]), float(q[0, 1]), float(q[0, 2]), float(q[0, 3]),
             float(w[0, 0]), float(w[0, 1]), float(w[0, 2]),
+            float(self._psi_f[0]), float(self._psi_h[0]), float(self._sim_time[0]),
+            float(self._f_act[0]),
+            float(ta[0, 0]), float(ta[0, 1]), float(ta[0, 2]), float(ta[0, 3]),
+            float(aa[0, 0]), float(aa[0, 1]),
+            float(self._u_fwd_filt[0]),
+            float(wt[0, 0]), float(wt[0, 1]), float(wt[0, 2]),
             float(self._batt_soc[0]), float(self._batt_mah_used[0]),
+            float(self._batt_voltage_v[0]), float(self._motor_temp_c[0]),
         )
+
+    def patch_dynamic_state_from_py(self) -> None:
+        """Surgical mid-flight push of public pose/actuator/battery fields WITHOUT resetting delay/wake/IMU buffers."""
+        if self._capture_tensor_ptrs() != self._tensor_ptrs:
+            self._bind_views()
+        p, v, q, w = self._pos, self._vel, self._quat, self._omega
+        ta, aa, wt = self._theta_act, self._abd_act, self._wind_turb
+        batt_state = [
+            float(self._batt_soc[0]),
+            float(self._batt_mah_used[0]),
+            float(self._batt_voltage_v[0]),
+            float(self._batt_current_a[0]),
+            float(self._elec_power_w[0]),
+            float(self._motor_temp_c[0]),
+            float(self._endurance_min[0]),
+        ]
+        self.rsim.patch_dynamic_state(
+            [float(p[0, 0]), float(p[0, 1]), float(p[0, 2])],
+            [float(v[0, 0]), float(v[0, 1]), float(v[0, 2])],
+            [float(q[0, 0]), float(q[0, 1]), float(q[0, 2]), float(q[0, 3])],
+            [float(w[0, 0]), float(w[0, 1]), float(w[0, 2])],
+            float(self._psi_f[0]),
+            float(self._psi_h[0]),
+            float(self._sim_time[0]),
+            float(self._f_act[0]),
+            [float(ta[0, 0]), float(ta[0, 1]), float(ta[0, 2]), float(ta[0, 3])],
+            [float(aa[0, 0]), float(aa[0, 1])],
+            float(self._u_fwd_filt[0]),
+            [float(wt[0, 0]), float(wt[0, 1]), float(wt[0, 2])],
+            batt_state,
+        )
+        self._last_py_snap = self._capture_py_snap()
+
+    def set_tethered_state(
+        self,
+        pos: list[float],
+        quat: list[float],
+        airspeed: float,
+        body_pitch_rad: float,
+    ) -> None:
+        """Atomically set tethered wind-tunnel pose & laminar flow in both Rust and Python without clobbering rings."""
+        if self._capture_tensor_ptrs() != self._tensor_ptrs:
+            self._bind_views()
+        self.rsim.set_tethered_state(pos, quat, float(airspeed), float(body_pitch_rad))
+        self._pos[0, 0] = pos[0]; self._pos[0, 1] = pos[1]; self._pos[0, 2] = pos[2]
+        self._vel[0, :] = 0.0
+        self._quat[0, 0] = quat[0]; self._quat[0, 1] = quat[1]; self._quat[0, 2] = quat[2]; self._quat[0, 3] = quat[3]
+        self._omega[0, :] = 0.0
+        self._wind_turb[0, :] = 0.0
+        self._turb_sigma[0] = 0.0
+        self._wind_base[0, 0] = 0.0; self._wind_base[0, 1] = 0.0; self._wind_base[0, 2] = -float(airspeed)
+        self._u_fwd_filt[0] = float(airspeed) * float(np.cos(body_pitch_rad))
+        self._last_py_snap = self._capture_py_snap()
 
     def sync_from_py(self) -> None:
         """Full state push Python -> Rust (called on reset / battery restore / manual pose override)."""
@@ -269,11 +353,15 @@ class FastSimBridge:
         self._last_py_snap = self._capture_py_snap()
 
     def sync_runtime_params(self) -> None:
-        """Fast push of mutable wind/DR/fault/toggles before stepping; auto-syncs external pose/battery edits."""
+        """Fast push of mutable wind/DR/fault/toggles; surgically patches Rust if Python mutated pose/actuators/battery."""
         s = self.sim
-        if self._last_py_snap is None or self._capture_py_snap() != self._last_py_snap:
+        if self._capture_tensor_ptrs() != self._tensor_ptrs:
+            self._bind_views()
+        if self._last_py_snap is None:
             self.sync_from_py()
             return
+        if self._capture_py_snap() != self._last_py_snap:
+            self.patch_dynamic_state_from_py()
         wb = s.wind_base.numpy()
         wg = s.wind_gust.numpy()
         sh = s.servo_health.numpy()
@@ -334,7 +422,9 @@ class FastSimBridge:
 
     def sync_to_py(self, include_strips: bool = False) -> list[float]:
         """Mirror Rust compact state into `sim`'s CPU tensor memory via zero-copy NumPy views."""
-        out, on_g = self.rsim.read_compact_state()
+        if self._capture_tensor_ptrs() != self._tensor_ptrs:
+            self._bind_views()
+        out, on_g, wing_st = self.rsim.read_compact_state()
         self._pos[0, 0] = out[0]; self._pos[0, 1] = out[1]; self._pos[0, 2] = out[2]
         self._vel[0, 0] = out[3]; self._vel[0, 1] = out[4]; self._vel[0, 2] = out[5]
         self._quat[0, 0] = out[6]; self._quat[0, 1] = out[7]; self._quat[0, 2] = out[8]; self._quat[0, 3] = out[9]
@@ -354,32 +444,34 @@ class FastSimBridge:
         self._last_body_accel[0, 0] = out[36]; self._last_body_accel[0, 1] = out[37]; self._last_body_accel[0, 2] = out[38]
         self._last_force_body[0, 0] = out[39]; self._last_force_body[0, 1] = out[40]; self._last_force_body[0, 2] = out[41]
         self._last_torque_body[0, 0] = out[42]; self._last_torque_body[0, 1] = out[43]; self._last_torque_body[0, 2] = out[44]
-        self._last_lift_total[0] = out[48]
-        self._last_lift_fore[0] = out[49]
-        self._last_lift_hind[0] = out[50]
-        self._last_thrust[0] = out[51]
-        self._last_power[0] = out[52]
-        self._last_max_aoa_deg[0] = out[53]
-        self._last_stall_ratio[0] = out[54]
-        self._last_wake_dw[0] = out[55]
-        self._last_recoil_y[0] = out[56]
-        self._last_ground_effect_pct[0] = out[57]
-        self._last_thermal_updraft[0] = out[58]
+        self._last_lift_total[0] = out[45]
+        self._last_lift_fore[0] = out[46]
+        self._last_lift_hind[0] = out[47]
+        self._last_thrust[0] = out[48]
+        self._last_power[0] = out[49]
+        self._last_max_aoa_deg[0] = out[50]
+        self._last_stall_ratio[0] = out[51]
+        self._last_wake_dw[0] = out[52]
+        self._last_recoil_y[0] = out[53]
+        self._last_ground_effect_pct[0] = out[54]
+        self._last_thermal_updraft[0] = out[55]
         self._last_on_ground[0] = on_g
-        self._last_root_bending_nm[0, 0] = out[59]; self._last_root_bending_nm[0, 1] = out[60]
-        self._last_root_bending_nm[0, 2] = out[61]; self._last_root_bending_nm[0, 3] = out[62]
-        self._last_root_twist_nm[0, 0] = out[63]; self._last_root_twist_nm[0, 1] = out[64]
-        self._last_root_twist_nm[0, 2] = out[65]; self._last_root_twist_nm[0, 3] = out[66]
-        self._last_wing_bend_deg[0, 0] = out[67]; self._last_wing_bend_deg[0, 1] = out[68]
-        self._last_wing_bend_deg[0, 2] = out[69]; self._last_wing_bend_deg[0, 3] = out[70]
-        self._last_root_load_pct[0] = out[71]
-        self._batt_soc[0] = out[72]
-        self._batt_mah_used[0] = out[73]
-        self._batt_voltage_v[0] = out[74]
-        self._batt_current_a[0] = out[75]
-        self._elec_power_w[0] = out[76]
-        self._motor_temp_c[0] = out[77]
-        self._endurance_min[0] = out[78]
+        self._wing_stalled[0, 0] = wing_st[0]; self._wing_stalled[0, 1] = wing_st[1]
+        self._wing_stalled[0, 2] = wing_st[2]; self._wing_stalled[0, 3] = wing_st[3]
+        self._last_root_bending_nm[0, 0] = out[56]; self._last_root_bending_nm[0, 1] = out[57]
+        self._last_root_bending_nm[0, 2] = out[58]; self._last_root_bending_nm[0, 3] = out[59]
+        self._last_root_twist_nm[0, 0] = out[60]; self._last_root_twist_nm[0, 1] = out[61]
+        self._last_root_twist_nm[0, 2] = out[62]; self._last_root_twist_nm[0, 3] = out[63]
+        self._last_wing_bend_deg[0, 0] = out[64]; self._last_wing_bend_deg[0, 1] = out[65]
+        self._last_wing_bend_deg[0, 2] = out[66]; self._last_wing_bend_deg[0, 3] = out[67]
+        self._last_root_load_pct[0] = out[68]
+        self._batt_soc[0] = out[69]
+        self._batt_mah_used[0] = out[70]
+        self._batt_voltage_v[0] = out[71]
+        self._batt_current_a[0] = out[72]
+        self._elec_power_w[0] = out[73]
+        self._motor_temp_c[0] = out[74]
+        self._endurance_min[0] = out[75]
         self._last_py_snap = self._capture_py_snap()
 
         if include_strips:

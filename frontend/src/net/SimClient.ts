@@ -17,12 +17,22 @@ export class SimClient {
   private store: ConsoleStore;
   private retryDelayMs = 1000;
   private reconnectTimer: number | null = null;
+  private watchdogTimer: number | null = null;
   private disposed = false;
+  private hasConnectedOnce = false;
 
-  // Frame rate telemetry meter
+  // Frame rate telemetry meter & silent-stream staleness tracking
   private frameCounter = 0;
   private lastHzStamp = performance.now();
+  private lastMsgAt = 0;
   private lastOfflineToastAt = 0;
+
+  // Request deduplication guards
+  private policiesInFlight = false;
+  private expInFlight = false;
+
+  public onDisconnect?: () => void;
+  public onReconnect?: () => void;
 
   constructor(store: ConsoleStore) {
     this.store = store;
@@ -37,6 +47,10 @@ export class SimClient {
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+    }
+    if (this.watchdogTimer !== null) {
+      window.clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
     }
     if (this.ws) {
       this.ws.onopen = null;
@@ -57,19 +71,43 @@ export class SimClient {
 
     ws.onopen = () => {
       if (this.ws !== ws) return;
+      const isReconnect = this.hasConnectedOnce;
+      this.hasConnectedOnce = true;
       this.retryDelayMs = 1000;
       this.frameCounter = 0;
       this.lastHzStamp = performance.now();
+      this.lastMsgAt = this.lastHzStamp;
+      if (isReconnect) {
+        this.onReconnect?.();
+      }
       this.store.setLinkStatus('online', this.store.telemetryHz);
       // Sync strip payload preference immediately (saves ~43% WS bandwidth when vectors/Cp map are off)
       this.setIncludeStrips(this.store.layers.vectors || this.store.layers.cpMap);
       if (this.store.policies.length === 0) void this.fetchPolicies();
       if (!this.store.expSummary) void this.fetchExperimentsSummary();
+
+      // Silent-stream staleness watchdog: detect half-open TCP drops within 4.5s
+      this.watchdogTimer = window.setInterval(() => {
+        if (this.disposed || this.ws !== ws) return;
+        if (ws.readyState === WebSocket.OPEN && performance.now() - this.lastMsgAt > 4500) {
+          this.store.addLog('warn', 'SYS', '遥测流超时无响应 (>4.5s)，正在主动重建链路...');
+          try {
+            ws.close();
+          } catch {
+            // Ignore
+          }
+        }
+      }, 1500);
     };
 
     ws.onclose = () => {
       if (this.disposed || this.ws !== ws) return;
+      if (this.watchdogTimer !== null) {
+        window.clearInterval(this.watchdogTimer);
+        this.watchdogTimer = null;
+      }
       this.ws = null;
+      this.onDisconnect?.();
       this.store.setLinkStatus('reconnecting', 0);
       const wait = this.retryDelayMs;
       this.retryDelayMs = Math.min(5000, Math.round(this.retryDelayMs * 1.5));
@@ -88,8 +126,9 @@ export class SimClient {
       } catch {
         return;
       }
-      this.frameCounter += 1;
       const now = performance.now();
+      this.lastMsgAt = now;
+      this.frameCounter += 1;
       if (now - this.lastHzStamp >= 1000) {
         const hz = Math.round((this.frameCounter * 1000) / (now - this.lastHzStamp));
         this.frameCounter = 0;
@@ -106,6 +145,10 @@ export class SimClient {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    if (this.watchdogTimer !== null) {
+      window.clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
     if (this.ws) {
       this.ws.onopen = null;
       this.ws.onclose = null;
@@ -118,8 +161,16 @@ export class SimClient {
 
   public send(payload: Record<string, unknown>, silentOffline = false): boolean {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(payload));
-      return true;
+      // Drop backpressured high-frequency RC ticks so control commands stay responsive
+      if ((payload.type === 'rc_input' || payload.type === 'rc_heartbeat') && this.ws.bufferedAmount > 65536) {
+        return false;
+      }
+      try {
+        this.ws.send(JSON.stringify(payload));
+        return true;
+      } catch {
+        return false;
+      }
     }
     if (!silentOffline && payload.type !== 'rc_input' && payload.type !== 'rc_heartbeat') {
       const now = performance.now();
@@ -129,6 +180,10 @@ export class SimClient {
       }
     }
     return false;
+  }
+
+  public sendRcHeartbeat(): boolean {
+    return this.send({ type: 'rc_heartbeat' }, true);
   }
 
   public setIncludeStrips(enabled: boolean): boolean {
@@ -283,20 +338,39 @@ export class SimClient {
     this.send({ type: 'reset_waypoints' });
   }
 
-  public async fetchPolicies(): Promise<void> {
+  private async fetchWithTimeout(url: string, timeoutMs = 8000): Promise<Response> {
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), timeoutMs);
     try {
-      const res = await fetch('/api/policies');
-      if (!res.ok) return;
+      return await fetch(url, { signal: ctrl.signal });
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
+
+  public async fetchPolicies(): Promise<void> {
+    if (this.policiesInFlight) return;
+    this.policiesInFlight = true;
+    try {
+      const res = await this.fetchWithTimeout('/api/policies', 8000);
+      if (!res.ok) {
+        this.store.addLog('warn', 'SYS', `拉取策略列表失败 (HTTP ${res.status})`);
+        return;
+      }
       const data = (await res.json()) as { policies: PolicyDescriptor[] };
       this.store.setPolicies(data.policies ?? []);
     } catch {
-      // Non-fatal
+      this.store.addLog('warn', 'SYS', '策略列表拉取超时或网络异常');
+    } finally {
+      this.policiesInFlight = false;
     }
   }
 
   public async fetchExperimentsSummary(): Promise<void> {
+    if (this.expInFlight) return;
+    this.expInFlight = true;
     try {
-      const res = await fetch('/api/experiments/summary');
+      const res = await this.fetchWithTimeout('/api/experiments/summary', 8000);
       if (!res.ok) {
         this.store.setExperimentsError(true);
         return;
@@ -305,6 +379,8 @@ export class SimClient {
       this.store.setExperimentsSummary(data);
     } catch {
       this.store.setExperimentsError(true);
+    } finally {
+      this.expInFlight = false;
     }
   }
 }

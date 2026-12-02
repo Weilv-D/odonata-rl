@@ -161,3 +161,37 @@ def test_closed_loop_ground_takeoff_to_waypoint_patrol_no_crash():
     assert float(np.max(rolls)) < 45.0
     assert float(np.max(hspds)) < 4.8
     assert float(np.mean(pwrs)) < 14.5
+
+
+def test_high_speed_entry_rth_bounded_duration():
+    """P0-01 regression guard: high initial speed v0 > v_max must NOT cause >500s flyaway duration."""
+    lim = AnisotropicLimits(v_max_powered=3.0, v_climb_max=1.1, v_descent_max=0.6, a_horiz_max=2.5)
+    traj = MinimumJerkTrajectory([0.0, 2.0, 0.0], [4.5, 0.0, 0.0], [0.0, 2.0, 0.0], limits=lim)
+    assert 1.5 < traj.duration < 25.0
+    ts = np.linspace(0.0, traj.duration, 150)
+    pts = np.array([traj.evaluate(float(t))[0] for t in ts])
+    assert float(np.max(np.linalg.norm(pts[:, [0, 2]], axis=1))) < 20.0
+    pf, vf, af = traj.evaluate(traj.duration)
+    assert np.linalg.norm(pf - np.array([0.0, 2.0, 0.0])) < 1e-3
+    assert np.linalg.norm(vf) < 1e-3
+    assert np.linalg.norm(af) < 1e-3
+
+
+def test_sharp_corner_patrol_and_two_waypoint_loop():
+    """B-P1-09 regression guard: sharp hairpin obeys friction circle + 2-waypoint loop has distinct waypoint times."""
+    lim = AnisotropicLimits(v_max_powered=3.2, v_climb_max=1.1, v_descent_max=0.6, a_horiz_max=2.4)
+    hairpin = [[0.0, 2.0, 0.0], [4.0, 3.2, 0.0], [4.2, 2.0, 0.4], [0.0, 2.0, 0.4]]
+    traj_hp = SmoothSplineTrajectory(hairpin, closed=True, limits=lim)
+    a_lat = (traj_hp._v_grid ** 2) * traj_hp._kappa_xz
+    assert float(np.max(a_lat)) <= lim.a_horiz_max * 1.08
+
+    # 2-waypoint closed loop must map wp 0 and wp 1 to distinct times in [0, period)
+    two_wp = [[0.0, 2.0, 0.0], [4.0, 2.2, 0.0]]
+    traj_2 = SmoothSplineTrajectory(two_wp, closed=True, limits=lim)
+    t0 = traj_2.time_for_waypoint(0)
+    t1 = traj_2.time_for_waypoint(1)
+    assert 0.0 <= t0 < traj_2.period
+    assert 0.0 < t1 < traj_2.period
+    assert abs(t1 - t0) > 0.25 * traj_2.period
+    p1, _, _, _ = traj_2.evaluate(t1)
+    assert float(np.linalg.norm(p1 - np.array(two_wp[1]))) < 0.12

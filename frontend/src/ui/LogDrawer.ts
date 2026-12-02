@@ -140,6 +140,7 @@ export class LogDrawer {
   private createRowElement(l: LogEntry): HTMLDivElement {
     const row = document.createElement('div');
     row.className = `log-row ${l.level}`;
+    row.dataset.logId = String(l.id);
     row.innerHTML =
       `<span class="lr-t">${l.wallTime}</span>` +
       `<span class="lr-sim">T+${l.simTime.toFixed(1)}s</span>` +
@@ -200,9 +201,34 @@ export class LogDrawer {
     this.lastOpenState = open;
   }
 
+  private scrollRafId: number | null = null;
+  private cachedOldestId = -1;
+
+  private scheduleScrollToBottom(): void {
+    if (this.scrollRafId !== null) return;
+    this.scrollRafId = requestAnimationFrame(() => {
+      this.scrollRafId = null;
+      this.streamEl.scrollTop = this.streamEl.scrollHeight;
+    });
+  }
+
   private appendNewRows(logs: LogEntry[]): void {
     const stream = this.streamEl;
     const wasNearBottom = stream.scrollHeight - stream.scrollTop - stream.clientHeight < 28;
+    const oldestId = logs.length > 0 ? logs[0].id : -1;
+    // If store evicted old logs beyond 400 cap, drop matching stale DOM rows cleanly
+    if (this.cachedOldestId > 0 && oldestId > this.cachedOldestId) {
+      while (stream.firstElementChild) {
+        const rowId = Number((stream.firstElementChild as HTMLElement).dataset.logId ?? 0);
+        if (rowId > 0 && rowId < oldestId) {
+          stream.removeChild(stream.firstElementChild);
+        } else {
+          break;
+        }
+      }
+    }
+    this.cachedOldestId = oldestId;
+
     const frag = document.createDocumentFragment();
     let appended = 0;
     for (let i = logs.length - 1; i >= 0; i--) {
@@ -221,13 +247,14 @@ export class LogDrawer {
       stream.removeChild(stream.firstElementChild!);
     }
     if (wasNearBottom) {
-      stream.scrollTop = stream.scrollHeight;
+      this.scheduleScrollToBottom();
     }
   }
 
   private renderList(forceScrollReset: boolean): void {
     const stream = this.streamEl;
     const wasNearBottom = stream.scrollHeight - stream.scrollTop - stream.clientHeight < 28;
+    this.cachedOldestId = this.store.logs.length > 0 ? this.store.logs[0].id : -1;
 
     const filtered = this.store.logs.filter((l) => this.matchesFilter(l));
     if (filtered.length === 0) {
@@ -243,7 +270,7 @@ export class LogDrawer {
     stream.appendChild(frag);
 
     if (wasNearBottom || forceScrollReset) {
-      stream.scrollTop = stream.scrollHeight;
+      this.scheduleScrollToBottom();
     }
   }
 }

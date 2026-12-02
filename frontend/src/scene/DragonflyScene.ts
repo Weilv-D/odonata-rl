@@ -67,6 +67,69 @@ function leOffsetAt(s: number, isHind: boolean): number {
   return 0.020 + nodus + sweep;
 }
 
+// Precomputed static wing geometry LUTs (eliminates ~500 Math.pow/sin calls per frame)
+interface WingSpanLUT {
+  s: Float32Array;
+  s2: Float32Array;
+  r: Float32Array;
+  chord: Float32Array;
+  zQC: Float32Array;
+  corrDecay: Float32Array;
+  jStrip: Uint8Array;
+  twBase: Float32Array;
+  twScale: Float32Array;
+  basal: Float32Array;
+}
+
+function buildWingSpanLUT(isHind: boolean): WingSpanLUT {
+  const n = WING_NS + 1;
+  const span = isHind ? HIND_SPAN : FORE_SPAN;
+  const lut: WingSpanLUT = {
+    s: new Float32Array(n),
+    s2: new Float32Array(n),
+    r: new Float32Array(n),
+    chord: new Float32Array(n),
+    zQC: new Float32Array(n),
+    corrDecay: new Float32Array(n),
+    jStrip: new Uint8Array(n),
+    twBase: new Float32Array(n),
+    twScale: new Float32Array(n),
+    basal: new Float32Array(n),
+  };
+  for (let i = 0; i < n; i++) {
+    const s = i / WING_NS;
+    const ch = chordAt(s, isHind);
+    const zLE = leOffsetAt(s, isHind);
+    lut.s[i] = s;
+    lut.s2[i] = s * s;
+    lut.r[i] = s * span;
+    lut.chord[i] = ch;
+    lut.zQC[i] = zLE - 0.25 * ch;
+    lut.corrDecay[i] = (1 - s * 0.65) * 0.0075 * ch;
+    lut.jStrip[i] = Math.min(7, Math.floor(s * 8));
+    lut.twBase[i] = (2.0 * DEG2RAD) * (1 - 0.5 * s);
+    lut.twScale[i] = 0.88 + 0.12 * s;
+    lut.basal[i] = Math.max(0, 1 - s * 3.4);
+  }
+  return lut;
+}
+
+const WING_LUT_FORE = buildWingSpanLUT(false);
+const WING_LUT_HIND = buildWingSpanLUT(true);
+const WING_DZ_FAC = Float32Array.from({ length: WING_NC + 1 }, (_, j) => 0.25 - j / WING_NC);
+const WING_CAMBER_FAC = Float32Array.from({ length: WING_NC + 1 }, (_, j) => {
+  const u = j / WING_NC;
+  return 0.045 * 4 * u * (1 - u);
+});
+const WING_U2 = Float32Array.from({ length: WING_NC + 1 }, (_, j) => {
+  const u = j / WING_NC;
+  return u * u;
+});
+const WING_CORR_FAC = Float32Array.from({ length: WING_NC + 1 }, (_, j) => {
+  const u = j / WING_NC;
+  return Math.sin(u * Math.PI * 5.0) * Math.sin(u * Math.PI);
+});
+
 function createSeededRandom(seed: number): () => number {
   let s = seed >>> 0;
   return () => {
@@ -1005,17 +1068,17 @@ class DragonflyRig {
       return mesh;
     };
 
-    // --- A. Sculpted Monocoque Synthorax ---
+    // --- A. Sculpted Monocoque Synthorax (strictly ascending y for outward LatheGeometry normals) ---
     const thoraxProfile = [
-      new THREE.Vector2(0.004, 0.138),
-      new THREE.Vector2(0.013, 0.128),
-      new THREE.Vector2(0.023, 0.108),
-      new THREE.Vector2(0.031, 0.072),
-      new THREE.Vector2(0.033, 0.030),
-      new THREE.Vector2(0.031, -0.018),
-      new THREE.Vector2(0.026, -0.064),
-      new THREE.Vector2(0.019, -0.098),
       new THREE.Vector2(0.013, -0.114),
+      new THREE.Vector2(0.019, -0.098),
+      new THREE.Vector2(0.026, -0.064),
+      new THREE.Vector2(0.031, -0.018),
+      new THREE.Vector2(0.033, 0.030),
+      new THREE.Vector2(0.031, 0.072),
+      new THREE.Vector2(0.023, 0.108),
+      new THREE.Vector2(0.013, 0.128),
+      new THREE.Vector2(0.004, 0.138),
     ];
     const thoraxGeo = new THREE.LatheGeometry(thoraxProfile, 28);
     thoraxGeo.rotateX(Math.PI / 2);
@@ -1027,8 +1090,8 @@ class DragonflyRig {
     const sideAccentGeo = new THREE.CapsuleGeometry(0.0032, 0.076, 6, 10);
     sideAccentGeo.rotateX(Math.PI / 2);
     for (const sx of [-1, 1] as const) {
-      mk(this.modelGroup, sidePodGeo, mat.darkTitanium, [sx * 0.026, -0.003, 0.010], [0.06, sx * -0.04, 0], [0.55, 1.05, 1.0]);
-      mk(this.modelGroup, sideAccentGeo, mat.copper, [sx * 0.029, 0.006, 0.016], [0.05, sx * -0.04, 0], [0.65, 0.85, 1.0]);
+      mk(this.modelGroup, sidePodGeo, mat.darkTitanium, [sx * 0.026, -0.003, 0.010], [0.06, sx * -0.04, 0], [0.55, 1.05, 1.0], false);
+      mk(this.modelGroup, sideAccentGeo, mat.copper, [sx * 0.029, 0.006, 0.016], [0.05, sx * -0.04, 0], [0.65, 0.85, 1.0], false);
     }
 
     // Streamlined Ventral Carbon Avionics & LiPo Pod (replaces sharp ventral box)
@@ -1036,8 +1099,8 @@ class DragonflyRig {
     bellyGeo.rotateX(Math.PI / 2);
     mk(this.modelGroup, bellyGeo, mat.carbon, [0, -0.026, 0.008], [0.04, 0, 0], [0.95, 0.70, 1.0]);
     const strapGeo = new THREE.TorusGeometry(0.0138, 0.0014, 8, 20);
-    mk(this.modelGroup, strapGeo, mat.alloy, [0, -0.026, 0.042], [0, 0, 0], [0.98, 0.72, 1.0]);
-    mk(this.modelGroup, strapGeo, mat.alloy, [0, -0.026, -0.026], [0, 0, 0], [0.98, 0.72, 1.0]);
+    mk(this.modelGroup, strapGeo, mat.alloy, [0, -0.026, 0.042], [0, 0, 0], [0.98, 0.72, 1.0], false);
+    mk(this.modelGroup, strapGeo, mat.alloy, [0, -0.026, -0.026], [0, 0, 0], [0.98, 0.72, 1.0], false);
 
     // Beveled Dorsal Carbon Drive Cowl (replaces sharp rectangular plate)
     const cowlShape = new THREE.Shape();
@@ -1067,8 +1130,8 @@ class DragonflyRig {
     // --- B. Panoramic Biomimetic Compound-Eye Head (+Z = 0.148) ---
     const neckGeo = new THREE.CylinderGeometry(0.011, 0.013, 0.022, 14);
     neckGeo.rotateX(Math.PI / 2);
-    mk(this.modelGroup, neckGeo, mat.darkTitanium, [0, 0.007, 0.132]);
-    mk(this.modelGroup, new THREE.TorusGeometry(0.0115, 0.0016, 8, 18), mat.copper, [0, 0.007, 0.136]);
+    mk(this.modelGroup, neckGeo, mat.darkTitanium, [0, 0.007, 0.132], undefined, undefined, false);
+    mk(this.modelGroup, new THREE.TorusGeometry(0.0115, 0.0016, 8, 18), mat.copper, [0, 0.007, 0.136], undefined, undefined, false);
 
     const head = new THREE.Group();
     head.position.set(0, 0.009, 0.148);
@@ -1077,10 +1140,10 @@ class DragonflyRig {
     // Sculpted carbon cranium core (no rectangular box)
     mk(head, new THREE.SphereGeometry(0.021, 20, 16), mat.darkTitanium, [0, 0.001, -0.001], undefined, [0.90, 0.80, 0.96]);
     // Glossy optical-flow front visor & dorsal anodized crest
-    mk(head, new THREE.SphereGeometry(0.017, 16, 12), mat.visor, [0, -0.003, 0.010], undefined, [0.85, 0.62, 0.72]);
+    mk(head, new THREE.SphereGeometry(0.017, 16, 12), mat.visor, [0, -0.003, 0.010], undefined, [0.85, 0.62, 0.72], false);
     const crestGeo = new THREE.CapsuleGeometry(0.0042, 0.020, 6, 12);
     crestGeo.rotateX(Math.PI / 2);
-    mk(head, crestGeo, mat.copper, [0, 0.018, 0.001], [-0.14, 0, 0], [1.1, 0.72, 1.0]);
+    mk(head, crestGeo, mat.copper, [0, 0.018, 0.001], [-0.14, 0, 0], [1.1, 0.72, 1.0], false);
 
     // Twin massive holoptic compound eyes wrapping seamlessly around the brow
     const eyeGeo = new THREE.SphereGeometry(0.0225, 24, 18);
@@ -1088,28 +1151,28 @@ class DragonflyRig {
     for (const sx of [-1, 1] as const) {
       mk(head, eyeGeo, mat.eye, [sx * 0.0148, 0.003, 0.006], [0.06, sx * 0.24, sx * -0.10], [0.84, 1.06, 0.95]);
       // Subtle flush lower optical-flow sensor ring
-      mk(head, sensorRimGeo, mat.alloy, [sx * 0.0095, -0.007, 0.020], [0.15, sx * 0.32, 0]);
+      mk(head, sensorRimGeo, mat.alloy, [sx * 0.0095, -0.007, 0.020], [0.15, sx * 0.32, 0], undefined, false);
     }
     // Understated micro brow status light pipe
     const browBar = new THREE.CapsuleGeometry(0.0012, 0.012, 4, 8);
     browBar.rotateZ(Math.PI / 2);
-    mk(head, browBar, mat.ledCyan, [0, -0.002, 0.0225]);
+    mk(head, browBar, mat.ledCyan, [0, -0.002, 0.0225], undefined, undefined, false);
 
     // Precision pitot-static airspeed probe with copper mounting ferrule
     const ferruleGeo = new THREE.CylinderGeometry(0.0028, 0.0034, 0.008, 10);
     ferruleGeo.rotateX(Math.PI / 2);
-    mk(head, ferruleGeo, mat.copper, [0, -0.008, 0.024]);
+    mk(head, ferruleGeo, mat.copper, [0, -0.008, 0.024], undefined, undefined, false);
     const pitotGeo = new THREE.CylinderGeometry(0.0011, 0.0017, 0.042, 8);
     pitotGeo.rotateX(Math.PI / 2);
-    mk(head, pitotGeo, mat.chrome, [0, -0.008, 0.046]);
+    mk(head, pitotGeo, mat.chrome, [0, -0.008, 0.046], undefined, undefined, false);
 
     // --- C. Dual CNC Crank-Rocker Drive Towers ---
     const buildDriveTower = (zPos: number, ledMat: THREE.Material): THREE.Group => {
       // Machined flanged bearing boss on dorsal spine
       const bossGeo = new THREE.CylinderGeometry(0.0145, 0.0165, 0.011, 20);
       bossGeo.rotateX(Math.PI / 2);
-      mk(this.modelGroup, bossGeo, mat.darkTitanium, [0, 0.033, zPos]);
-      mk(this.modelGroup, new THREE.TorusGeometry(0.0132, 0.0015, 8, 22), mat.alloy, [0, 0.033, zPos + 0.0045]);
+      mk(this.modelGroup, bossGeo, mat.darkTitanium, [0, 0.033, zPos], undefined, undefined, false);
+      mk(this.modelGroup, new THREE.TorusGeometry(0.0132, 0.0015, 8, 22), mat.alloy, [0, 0.033, zPos + 0.0045], undefined, undefined, false);
 
       const crank = new THREE.Group();
       crank.position.set(0, 0.033, zPos);
@@ -1118,17 +1181,17 @@ class DragonflyRig {
       // Rotating CNC counterweighted flywheel hub
       const hubGeo = new THREE.CylinderGeometry(0.0112, 0.0112, 0.0055, 18);
       hubGeo.rotateX(Math.PI / 2);
-      mk(crank, hubGeo, mat.alloy);
+      mk(crank, hubGeo, mat.alloy, [0, 0, 0], undefined, undefined, false);
 
       // Sculpted eccentric crank arm linking hub to crank pin
       const armGeo = new THREE.CapsuleGeometry(0.0028, 0.009, 6, 10);
-      mk(crank, armGeo, mat.titanium, [0, 0.0045, 0.0025], undefined, [1.0, 1.0, 0.55]);
+      mk(crank, armGeo, mat.titanium, [0, 0.0045, 0.0025], undefined, [1.0, 1.0, 0.55], false);
 
       // Offset crank pin (spanned by left & right pushrods at z +/- 0.0022)
       const pinGeo = new THREE.CylinderGeometry(0.0024, 0.0024, 0.011, 10);
       pinGeo.rotateX(Math.PI / 2);
-      mk(crank, pinGeo, mat.chrome, [0, 0.009, 0]);
-      mk(crank, new THREE.TorusGeometry(0.0032, 0.0009, 6, 14), ledMat, [0, 0.009, 0.0055]);
+      mk(crank, pinGeo, mat.chrome, [0, 0.009, 0], undefined, undefined, false);
+      mk(crank, new THREE.TorusGeometry(0.0032, 0.0009, 6, 14), ledMat, [0, 0.009, 0.0055], undefined, undefined, false);
 
       return crank;
     };
@@ -1149,7 +1212,7 @@ class DragonflyRig {
       const segLen = p0.distanceTo(p1);
       const geo = new THREE.CylinderGeometry(r1, r0, segLen, 7);
       const mesh = new THREE.Mesh(geo, segMat);
-      mesh.castShadow = true;
+      mesh.castShadow = false; // Sub-2mm micro leg tubes don't need shadow-map draw calls
       this.alignSegment(mesh, p0, p1, segLen);
       parent.add(mesh);
     };
@@ -1206,8 +1269,8 @@ class DragonflyRig {
         buildSegment(legPivot, vPts[2], vPts[3], 0.0012, 0.0008, mat.darkTitanium);
 
         // Articulated spherical knuckles at every leg bend
-        mk(legPivot, jointGeo, mat.copper, [vPts[1].x, vPts[1].y, vPts[1].z]);
-        mk(legPivot, jointGeo, mat.alloy, [vPts[2].x, vPts[2].y, vPts[2].z], undefined, [0.82, 0.82, 0.82]);
+        mk(legPivot, jointGeo, mat.copper, [vPts[1].x, vPts[1].y, vPts[1].z], undefined, undefined, false);
+        mk(legPivot, jointGeo, mat.alloy, [vPts[2].x, vPts[2].y, vPts[2].z], undefined, [0.82, 0.82, 0.82], false);
 
         this.legGroups.push(legPivot);
         this.legBasePitch.push(bp.basePitch);
@@ -1250,13 +1313,13 @@ class DragonflyRig {
       piv.position.set(0, i === 0 ? 0.001 : 0, i === 0 ? -0.109 : -segLen);
       parentNode.add(piv);
 
-      // Barrel-contoured exoskeleton armor segment
+      // Barrel-contoured exoskeleton armor segment (strictly ascending y for outward LatheGeometry normals)
       const segPts = [
-        new THREE.Vector2(r0 * 0.86, 0.0),
-        new THREE.Vector2(r0 * 1.02, -segLen * 0.12),
-        new THREE.Vector2(rMid, -segLen * 0.52),
-        new THREE.Vector2(r1 * 1.03, -segLen * 0.90),
         new THREE.Vector2(r1 * 0.84, -segLen),
+        new THREE.Vector2(r1 * 1.03, -segLen * 0.90),
+        new THREE.Vector2(rMid, -segLen * 0.52),
+        new THREE.Vector2(r0 * 1.02, -segLen * 0.12),
+        new THREE.Vector2(r0 * 0.86, 0.0),
       ];
       const segGeo = new THREE.LatheGeometry(segPts, 16);
       segGeo.rotateX(Math.PI / 2);
@@ -1265,7 +1328,7 @@ class DragonflyRig {
       // Fine dorsal ridge spine along top of each segment
       const ridgeGeo = new THREE.CapsuleGeometry(0.0013, segLen * 0.72, 4, 6);
       ridgeGeo.rotateX(Math.PI / 2);
-      mk(piv, ridgeGeo, mat.darkTitanium, [0, rMid * 0.94, -segLen * 0.50]);
+      mk(piv, ridgeGeo, mat.darkTitanium, [0, rMid * 0.94, -segLen * 0.50], undefined, undefined, false);
 
       // Articulation collar ring
       mk(
@@ -1275,6 +1338,7 @@ class DragonflyRig {
         [0, 0, -0.002],
         undefined,
         [0.95, 1.04, 1.0],
+        false,
       );
 
       if (i === segCount - 1) {
@@ -1286,10 +1350,12 @@ class DragonflyRig {
             mat.copper,
             [sx * 0.0045, 0.0012, -segLen + 0.002],
             [0.06, sx * -0.24, sx * 0.16],
+            undefined,
+            false,
           );
         }
-        mk(piv, new THREE.ConeGeometry(0.0034, 0.016, 8), mat.darkTitanium, [0, 0.001, -segLen - 0.006], [-Math.PI / 2, 0, 0]);
-        mk(piv, new THREE.SphereGeometry(0.0036, 12, 10), mat.ledRed, [0, 0.0035, -segLen - 0.002]);
+        mk(piv, new THREE.ConeGeometry(0.0034, 0.016, 8), mat.darkTitanium, [0, 0.001, -segLen - 0.006], [-Math.PI / 2, 0, 0], undefined, false);
+        mk(piv, new THREE.SphereGeometry(0.0036, 12, 10), mat.ledRed, [0, 0.0035, -segLen - 0.002], undefined, undefined, false);
       }
 
       this.abdSegments.push(piv);
@@ -1487,20 +1553,20 @@ class DragonflyRig {
     const pinHX = -Math.sin(psiH) * 0.009;
     const pinHY = 0.033 + Math.cos(psiH) * 0.009;
 
-    // 3) Subtle airspeed-reactive leg streamlining
+    // 3) Subtle airspeed-reactive leg streamlining (+X rotation sweeps ventral legs aft toward -Z)
     const legTuck = THREE.MathUtils.clamp(airspeedMps / 7.0, 0, 1) * 0.16;
     for (let i = 0; i < this.legGroups.length; i++) {
-      this.legGroups[i].rotation.x = this.legBasePitch[i] - legTuck;
+      this.legGroups[i].rotation.x = this.legBasePitch[i] + legTuck;
     }
 
-    // 4) 7-Segment Articulated Abdomen (exact normalized deflection + subtle organic rest arch)
+    // 4) 7-Segment Articulated Abdomen (exact normalized deflection; -abdY swings tail to +X matching ubet_sim.py)
     const nAbd = this.abdSegments.length;
     const abdP = (abdActDeg[0] * DEG2RAD) / nAbd;
     const abdY = (abdActDeg[1] * DEG2RAD) / nAbd;
     for (let i = 0; i < nAbd; i++) {
       const w = this.abdWeights[i];
       const naturalArch = -0.014 * (1 - i / nAbd);
-      this.abdSegments[i].rotation.set(abdP * w + naturalArch, abdY * w, 0);
+      this.abdSegments[i].rotation.set(abdP * w + naturalArch, -abdY * w, 0);
     }
 
     // 5) Shared Aero Wing Envelope (synced 1:1 with ubet_sim.py)
@@ -1573,34 +1639,31 @@ class DragonflyRig {
       const downMask = Math.max(0, sinPsi);
       const upMask = Math.max(0, -sinPsi);
 
+      const lut = wing.isHind ? WING_LUT_HIND : WING_LUT_FORE;
+      const twistDyn = -pronAmp * downMask + supAmp * upMask;
+
       for (let i = 0; i <= WING_NS; i++) {
-        const s = i / WING_NS;
-        const r = s * span;
-        const chord = chordAt(s, wing.isHind);
-        const zLE = leOffsetAt(s, wing.isHind);
-        const zQC = zLE - 0.25 * chord;
-        const bendOff = tipBendY * (s * s);
+        const r = lut.r[i];
+        const chord = lut.chord[i];
+        const zQC = lut.zQC[i];
+        const bendOff = tipBendY * lut.s2[i];
 
         const sx = wing.side * (ROOT_X + r * cosB);
         const sy = ym + r * sinB * COS_CANT + bendOff;
         const sz = zm - r * sinB * SIN_CANT;
 
-        const tw =
-          thetaPitchEff +
-          (2.0 * DEG2RAD) * (1 - 0.5 * s) +
-          (-pronAmp * downMask + supAmp * upMask) * (0.88 + 0.12 * s);
+        const tw = thetaPitchEff + lut.twBase[i] + twistDyn * lut.twScale[i];
         const ct = Math.cos(tw);
         const st = Math.sin(tw);
 
-        const jStrip = Math.min(7, Math.floor(s * 8));
-        const sd = strips.length === 32 ? strips[wing.wIdx * 8 + jStrip] : undefined;
+        const sd = strips.length === 32 ? strips[wing.wIdx * 8 + lut.jStrip[i]] : undefined;
 
         if (writeColors) {
           if (useCp) {
             writeCpColor(sd ? sd.aoa : 6, sd ? sd.st : false, degraded, this._rgb);
           } else {
             // Natural biomimetic tint: warm basal amber glow -> crisp iridescent silver-cyan tip
-            const basal = Math.max(0, 1 - s * 3.4);
+            const basal = lut.basal[i];
             if (wing.isHind) {
               this._rgb[0] = 0.90 + 0.08 * basal;
               this._rgb[1] = 0.96 - 0.04 * basal;
@@ -1615,15 +1678,14 @@ class DragonflyRig {
 
         const fyVal = sd ? sd.fy : 0;
         const billowScale = 0.022 * chord * Math.tanh(fyVal * 6.0);
-        const corrDecay = (1 - s * 0.65) * 0.0075 * chord;
+        const corrDecay = lut.corrDecay[i];
 
         for (let j = 0; j <= WING_NC; j++) {
-          const u = j / WING_NC;
-          const dz0 = (0.25 - u) * chord;
-          const camber = 0.045 * chord * 4 * u * (1 - u);
-          const billow = billowScale * u * u;
+          const dz0 = WING_DZ_FAC[j] * chord;
+          const camber = WING_CAMBER_FAC[j] * chord;
+          const billow = billowScale * WING_U2[j];
           // Subtle biological wing pleating/corrugation that catches grazing rim lights
-          const corrugation = corrDecay * Math.sin(u * Math.PI * 5.0) * Math.sin(u * Math.PI);
+          const corrugation = corrDecay * WING_CORR_FAC[j];
           const hS = camber + billow + corrugation;
 
           const locZ = sz + zQC + dz0 * ct - hS * st;
@@ -1772,7 +1834,7 @@ function createArenaSystem(scene: THREE.Scene): ArenaSystem {
   keyLight.shadow.bias = -0.00035;
   keyLight.shadow.normalBias = 0.012;
   keyLight.shadow.camera.near = 1.0;
-  keyLight.shadow.camera.far = 32.0;
+  keyLight.shadow.camera.far = 48.0;
   // Tighter +/-5.5m frustum delivers ~2.7x higher shadow texel density around the dragonfly
   Object.assign(keyLight.shadow.camera, { left: -5.5, right: 5.5, top: 5.5, bottom: -5.5 });
   scene.add(keyLight);
@@ -1895,10 +1957,16 @@ function createArenaSystem(scene: THREE.Scene): ArenaSystem {
   floorMesh.rotation.x = -Math.PI / 2;
   scene.add(floorMesh);
 
-  // Soft shadow receiver directly above floor shader
+  // Soft shadow receiver directly above floor shader (polygonOffset prevents grazing Z-fighting)
   const shadowFloor = new THREE.Mesh(
     new THREE.PlaneGeometry(100, 100),
-    new THREE.ShadowMaterial({ opacity: 0.40, depthWrite: false }),
+    new THREE.ShadowMaterial({
+      opacity: 0.40,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    }),
   );
   shadowFloor.rotation.x = -Math.PI / 2;
   shadowFloor.position.y = 0.003;
@@ -2131,8 +2199,10 @@ export class DragonflyScene {
   private readonly flow: AirflowVisuals;
   private envRenderTarget: THREE.WebGLRenderTarget | null = null;
 
-  // Trail history & zero-GC reusable ribbon pool
-  private trailSamples: TrailSample[] = [];
+  // Trail history ring buffer & zero-GC reusable ribbon pool
+  private readonly trailRing: TrailSample[];
+  private trailHead = 0;
+  private trailCount = 0;
   private readonly ribbonPool: RibbonSample[];
   private readonly ribbonActive: RibbonSample[] = [];
   private readonly wingLifts = [0, 0, 0, 0];
@@ -2141,6 +2211,9 @@ export class DragonflyScene {
   private readonly zero4 = [0, 0, 0, 0];
   private readonly false4 = [false, false, false, false];
   private lastRefPathSig = '';
+  private billboardsFreshThisFrame = false;
+  private chaseDist = 2.38;
+  private shadowNeedsUpdate = true;
 
   // Public Toggles & Callbacks
   public showVectors = false;
@@ -2210,7 +2283,8 @@ export class DragonflyScene {
   private readonly handlePointerDown: (ev: PointerEvent) => void;
   private readonly handlePointerMove: (ev: PointerEvent) => void;
   private readonly handlePointerUp: (ev: PointerEvent) => void;
-  private readonly handleWheel: () => void;
+  private readonly handlePointerCancel: () => void;
+  private readonly handleWheel: (ev: WheelEvent) => void;
   private readonly handleDblClick: () => void;
   private readonly handleContextLost: (ev: Event) => void;
   private readonly handleContextRestored: () => void;
@@ -2227,6 +2301,8 @@ export class DragonflyScene {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.autoUpdate = false;
+    this.renderer.shadowMap.needsUpdate = true;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.18;
 
@@ -2282,8 +2358,17 @@ export class DragonflyScene {
         markUserOrbit();
       }
     };
-    this.handleWheel = () => {
-      if (this.cameraMode !== 'fpv') markUserOrbit();
+    this.handleWheel = (ev: WheelEvent) => {
+      if (this.cameraMode === 'chase' && !this.userOrbiting) {
+        // Zoom cleanly in chase mode without detaching auto-follow
+        const factor = ev.deltaY > 0 ? 1.08 : 0.925;
+        this.chaseDist = THREE.MathUtils.clamp(this.chaseDist * factor, 0.85, 12.0);
+        this.transitionActive = false;
+      }
+    };
+    this.handlePointerCancel = () => {
+      this.orbitDragStart = null;
+      this.shiftDownPos = null;
     };
     this.handlePointerUp = (ev: PointerEvent) => {
       this.orbitDragStart = null;
@@ -2328,12 +2413,23 @@ export class DragonflyScene {
     };
     this.handleContextRestored = () => {
       this.contextLost = false;
+      if (this.envRenderTarget) {
+        this.envRenderTarget.dispose();
+        this.envRenderTarget = null;
+      }
+      this.envRenderTarget = createStudioEnvMap(this.renderer);
+      this.scene.environment = this.envRenderTarget.texture;
+      for (const tex of this.textures.all) {
+        tex.needsUpdate = true;
+      }
+      this.shadowNeedsUpdate = true;
       this.lastViewportW = 0;
       this.resize();
     };
     canvas.addEventListener('pointerdown', this.handlePointerDown);
     canvas.addEventListener('pointermove', this.handlePointerMove);
     canvas.addEventListener('pointerup', this.handlePointerUp);
+    canvas.addEventListener('pointercancel', this.handlePointerCancel);
     canvas.addEventListener('wheel', this.handleWheel, { passive: true });
     canvas.addEventListener('dblclick', this.handleDblClick);
     canvas.addEventListener('webglcontextlost', this.handleContextLost);
@@ -2351,7 +2447,15 @@ export class DragonflyScene {
     this.scene.add(this.rig.craftRoot);
     this.flow = new AirflowVisuals(this.scene);
 
-    // Pre-allocate reusable flight ribbon pool (zero per-frame heap churn)
+    // Pre-allocate zero-GC trail ring buffer & flight ribbon pool
+    this.trailRing = Array.from({ length: MAX_TRAIL }, () => ({
+      x: 0,
+      y: 0,
+      z: 0,
+      speed: 0,
+      power: 0,
+      stall: 0,
+    }));
     this.ribbonPool = Array.from({ length: MAX_TRAIL }, () => ({
       x: 0,
       y: 0,
@@ -2417,11 +2521,19 @@ export class DragonflyScene {
   }
 
   public getLiveTrailPoints(): [number, number, number][] {
-    return this.trailSamples.map((p) => [p.x, p.y, p.z]);
+    const out: [number, number, number][] = new Array(this.trailCount);
+    const start = (this.trailHead - this.trailCount + MAX_TRAIL) % MAX_TRAIL;
+    for (let i = 0; i < this.trailCount; i++) {
+      const s = this.trailRing[(start + i) % MAX_TRAIL];
+      out[i] = [s.x, s.y, s.z];
+    }
+    return out;
   }
 
   public clearTrails(): void {
-    this.trailSamples = [];
+    this.trailHead = 0;
+    this.trailCount = 0;
+    this.ribbonActive.length = 0;
     this.flow.clearFlightTrail();
     this.flow.resetVortexTrails();
   }
@@ -2446,7 +2558,8 @@ export class DragonflyScene {
       ) > 1.25;
     const didReset = !isReplay && (frame.t < this.lastSimT - 0.05 || teleported);
     if (didReset) {
-      this.flow.resetVortexTrails();
+      // Clear both flight trail & vortex ribbons so resets never draw a straight streak across the arena
+      this.clearTrails();
     }
     this.lastCraftPos.set(px, py, pz);
     this.hasLastCraftPos = true;
@@ -2454,13 +2567,13 @@ export class DragonflyScene {
     // 2) Update 6-DoF Pose, Wings, Curved Spars, Legs, Abdomen & Pushrods
     const nowWall = performance.now();
     if (!didReset && !isReplay && this.hasInitialFrame && frame.running && simStepped) {
-      // Smooth inter-frame pose interpolation at 60/120/144 Hz display rate between 40-50 Hz packets
+      // Smooth inter-frame pose interpolation at 60/120/144 Hz display rate across 50-100 Hz packets
       this.prevPosePos.copy(this.rig.craftRoot.position);
       this.prevPoseQuat.copy(this.rig.craftRoot.quaternion);
       this.rig.updateFromFrame(frame, this.showCpMap);
       this.targetPosePos.copy(this.rig.craftRoot.position);
       this.targetPoseQuat.copy(this.rig.craftRoot.quaternion);
-      const wallDt = THREE.MathUtils.clamp((nowWall - this.lastFrameWallMs) * 0.001, 0.008, 0.075);
+      const wallDt = THREE.MathUtils.clamp((nowWall - this.lastFrameWallMs) * 0.001, 0.006, 0.075);
       this.frameIntervalS = this.frameIntervalS * 0.72 + wallDt * 0.28;
       this.poseElapsedS = 0;
       this.poseInterpActive = true;
@@ -2475,8 +2588,14 @@ export class DragonflyScene {
       this.targetPoseQuat.copy(this.rig.craftRoot.quaternion);
       this.poseInterpActive = false;
     }
+    if (simStepped || didReset || isReplay) {
+      this.shadowNeedsUpdate = true;
+    }
     this.lastFrameWallMs = nowWall;
-    this.arena.floorUniforms.uOrigin.value.set(px, pz);
+    this.arena.floorUniforms.uOrigin.value.set(
+      this.rig.craftRoot.position.x,
+      this.rig.craftRoot.position.z,
+    );
 
     // 3) Extract Heading Cleanly from Craft Target Quaternion (gimbal-safe chase yaw)
     this.craftForward.set(0, 0, 1).applyQuaternion(this.targetPoseQuat);
@@ -2499,7 +2618,12 @@ export class DragonflyScene {
     }
 
     // 4) Target Waypoint Beacon, Ground Reticle, Drop-Line & Ground Effect Cushion
-    this.updateSpatialGuides(frame, px, py, pz);
+    this.updateSpatialGuides(
+      frame,
+      this.rig.craftRoot.position.x,
+      this.rig.craftRoot.position.y,
+      this.rig.craftRoot.position.z,
+    );
 
     // 5) Multi-Waypoint Markers
     this.flow.updateWaypointMarkers(
@@ -2509,27 +2633,29 @@ export class DragonflyScene {
       Boolean(frame.session?.waypoint_patrol),
     );
 
-    // 6) Zero-GC Flight Trail Ribbon Update
-    if (!isReplay && (frame.running || simStepped || this.trailSamples.length === 0)) {
-      const last = this.trailSamples[this.trailSamples.length - 1];
+    // 6) Zero-GC Ring-Buffer Flight Trail Ribbon Update
+    if (!isReplay && (frame.running || simStepped || this.trailCount === 0)) {
+      const last =
+        this.trailCount > 0 ? this.trailRing[(this.trailHead - 1 + MAX_TRAIL) % MAX_TRAIL] : null;
       const moved = !last || Math.hypot(px - last.x, py - last.y, pz - last.z) > 0.03;
       if (moved) {
-        this.trailSamples.push({
-          x: px,
-          y: py,
-          z: pz,
-          speed: Math.hypot(frame.vel[0], frame.vel[1], frame.vel[2]),
-          power: frame.telemetry.power_W,
-          stall: frame.telemetry.stall_ratio,
-        });
-        if (this.trailSamples.length > MAX_TRAIL) this.trailSamples.shift();
+        const dst = this.trailRing[this.trailHead];
+        dst.x = px;
+        dst.y = py;
+        dst.z = pz;
+        dst.speed = Math.hypot(frame.vel[0], frame.vel[1], frame.vel[2]);
+        dst.power = frame.telemetry.power_W;
+        dst.stall = frame.telemetry.stall_ratio;
+        this.trailHead = (this.trailHead + 1) % MAX_TRAIL;
+        if (this.trailCount < MAX_TRAIL) this.trailCount += 1;
       }
     }
 
     this.ribbonActive.length = 0;
-    const sampleCount = this.trailSamples.length;
+    const sampleCount = this.trailCount;
+    const startIdx = (this.trailHead - sampleCount + MAX_TRAIL) % MAX_TRAIL;
     for (let i = 0; i < sampleCount; i++) {
-      const s = this.trailSamples[i];
+      const s = this.trailRing[(startIdx + i) % MAX_TRAIL];
       let norm = 0.5;
       if (this.trailColorMode === 'speed') norm = s.speed / 7.5;
       else if (this.trailColorMode === 'power') norm = s.power / 24.0;
@@ -2553,6 +2679,8 @@ export class DragonflyScene {
       frame.t,
       advanceFlow,
       simDt,
+      frame.physics?.thermal_radius ?? 2.2,
+      frame.physics?.thermal_updraft_mps ?? 0,
     );
 
     if (this.showVectors && frame.strips.length === 32) {
@@ -2577,7 +2705,7 @@ export class DragonflyScene {
         this.wingLifts,
         this.wingThrusts,
         this.wingStalled,
-        this.targetPoseQuat,
+        this.rig.craftRoot.quaternion,
       );
     } else {
       this.flow.updateWingVectors(
@@ -2586,7 +2714,7 @@ export class DragonflyScene {
         this.zero4,
         this.zero4,
         this.false4,
-        this.targetPoseQuat,
+        this.rig.craftRoot.quaternion,
       );
     }
 
@@ -2616,6 +2744,7 @@ export class DragonflyScene {
       );
     }
 
+    this.billboardsFreshThisFrame = true;
     this.lastBillboardCamPos.copy(this.camera.position);
     if (!isReplay) this.lastSimT = frame.t;
   }
@@ -2709,10 +2838,11 @@ export class DragonflyScene {
         this.controls.target.copy(this.smoothTarget);
         if (p >= 1) this.transitionActive = false;
       } else if (this.cameraMode === 'chase' && !this.userOrbiting) {
-        const distBack = 2.38;
+        const distBack = this.chaseDist;
+        const heightOff = Math.max(0.42, distBack * 0.35);
         this.desPos.set(
           this.smoothTarget.x - Math.sin(this.lastYawRad) * distBack,
-          Math.max(0.65, this.smoothTarget.y + 0.84),
+          Math.max(0.55, this.smoothTarget.y + heightOff),
           this.smoothTarget.z - Math.cos(this.lastYawRad) * distBack,
         );
         const camLerp = 1 - Math.exp(-5.4 * dt);
@@ -2768,9 +2898,10 @@ export class DragonflyScene {
 
     if (preset === 'chase') {
       this.transitionActive = false;
+      this.chaseDist = 2.38;
       if (leavingFpv) {
         // Jump cleanly behind tail when exiting FPV rather than zooming out from inside the head
-        const distBack = 2.38;
+        const distBack = this.chaseDist;
         this.camera.position.set(
           this.smoothTarget.x - Math.sin(this.lastYawRad) * distBack,
           Math.max(0.65, this.smoothTarget.y + 0.84),
@@ -2785,20 +2916,31 @@ export class DragonflyScene {
     const off = CAMERA_PRESET_OFFSETS[preset];
     if (!off) return;
 
+    // Rotate front/side/wake presets by current craft yaw so Front always faces the head & Wake sits behind the tail
+    let ox = off[0];
+    const oy = off[1];
+    let oz = off[2];
+    if (preset === 'front' || preset === 'side' || preset === 'wake') {
+      const cy = Math.cos(this.lastYawRad);
+      const sy = Math.sin(this.lastYawRad);
+      ox = off[0] * cy + off[2] * sy;
+      oz = -off[0] * sy + off[2] * cy;
+    }
+
     if (leavingFpv) {
       this.transitionActive = false;
       this.controls.target.copy(this.smoothTarget);
       this.camera.position.set(
-        this.smoothTarget.x + off[0],
-        this.smoothTarget.y + off[1],
-        this.smoothTarget.z + off[2],
+        this.smoothTarget.x + ox,
+        this.smoothTarget.y + oy,
+        this.smoothTarget.z + oz,
       );
       this.clearControlsDamping();
     } else {
       // Spherical eased orbit glide to selected preset vantage point
       this.transTmpVec.subVectors(this.camera.position, this.smoothTarget);
       this.transStartSph.setFromVector3(this.transTmpVec);
-      this.transTmpVec.set(off[0], off[1], off[2]);
+      this.transTmpVec.set(ox, oy, oz);
       this.transEndSph.setFromVector3(this.transTmpVec);
       this.transitionElapsed = 0;
       this.transitionActive = true;
@@ -2824,18 +2966,34 @@ export class DragonflyScene {
   }
 
   public render(): void {
-    if (this.contextLost) return;
+    if (this.contextLost || (typeof document !== 'undefined' && document.hidden)) return;
     const now = performance.now();
     const dt = THREE.MathUtils.clamp((now - this.lastRenderMs) * 0.001, 0.001, 0.05);
     this.lastRenderMs = now;
     this.ambientTime += dt;
 
-    // Smooth 60/120/144 Hz inter-frame pose interpolation between 40-50 Hz physics packets
+    // Smooth 60/120/144 Hz inter-frame pose interpolation across 50-100 Hz physics packets
     if (this.poseInterpActive) {
       this.poseElapsedS += dt;
-      const alpha = Math.min(1, this.poseElapsedS / Math.max(0.014, this.frameIntervalS));
+      const alpha = Math.min(1, this.poseElapsedS / Math.max(0.008, this.frameIntervalS));
       this.rig.craftRoot.position.lerpVectors(this.prevPosePos, this.targetPosePos, alpha);
       this.rig.craftRoot.quaternion.slerpQuaternions(this.prevPoseQuat, this.targetPoseQuat, alpha);
+      // Keep spatial guides & floor spotlight locked to interpolated craft root (zero lead/lag detachment)
+      const cx = this.rig.craftRoot.position.x;
+      const cy = this.rig.craftRoot.position.y;
+      const cz = this.rig.craftRoot.position.z;
+      this.arena.floorUniforms.uOrigin.value.set(cx, cz);
+      this.arena.floorFootprint.position.set(cx, 0.015, cz);
+      if (this.arena.geDisk.visible) {
+        this.arena.geDisk.position.set(cx, 0.012, cz);
+      }
+      if (this.arena.plumbLine.visible) {
+        const plumbArr = this.arena.plumbGeo.attributes.position.array as Float32Array;
+        plumbArr[0] = cx; plumbArr[1] = Math.max(0.02, cy - 0.14); plumbArr[2] = cz;
+        plumbArr[3] = cx; plumbArr[4] = 0.015; plumbArr[5] = cz;
+        this.arena.plumbGeo.attributes.position.needsUpdate = true;
+      }
+      this.shadowNeedsUpdate = true;
       if (alpha >= 1) this.poseInterpActive = false;
     }
 
@@ -2869,12 +3027,17 @@ export class DragonflyScene {
       this.camera.lookAt(this.controls.target);
     }
 
-    // Keep camera-facing trail & vortex billboards properly aligned when orbiting while paused
-    if (this.camera.position.distanceToSquared(this.lastBillboardCamPos) > 0.0025) {
+    // Keep camera-facing trail/vortex/wind billboards aligned when orbiting (avoid duplicate same-frame rebuild)
+    if (!this.billboardsFreshThisFrame && this.camera.position.distanceToSquared(this.lastBillboardCamPos) > 0.0025) {
       this.flow.refreshBillboards(this.camera);
       this.lastBillboardCamPos.copy(this.camera.position);
     }
+    this.billboardsFreshThisFrame = false;
 
+    if (this.shadowNeedsUpdate) {
+      this.renderer.shadowMap.needsUpdate = true;
+      this.shadowNeedsUpdate = false;
+    }
     this.renderer.render(this.scene, this.camera);
   }
 
@@ -2885,6 +3048,7 @@ export class DragonflyScene {
     this.canvas.removeEventListener('pointerdown', this.handlePointerDown);
     this.canvas.removeEventListener('pointermove', this.handlePointerMove);
     this.canvas.removeEventListener('pointerup', this.handlePointerUp);
+    this.canvas.removeEventListener('pointercancel', this.handlePointerCancel);
     this.canvas.removeEventListener('wheel', this.handleWheel);
     this.canvas.removeEventListener('dblclick', this.handleDblClick);
     this.canvas.removeEventListener('webglcontextlost', this.handleContextLost);
@@ -2919,13 +3083,11 @@ export class DragonflyScene {
     mats.forEach((m) => m.dispose());
     texs.forEach((t) => t.dispose());
 
+    this.arena.keyLight.shadow.map?.dispose();
+    this.scene.environment = null;
     if (this.envRenderTarget) {
       this.envRenderTarget.dispose();
       this.envRenderTarget = null;
-    }
-    if (this.scene.environment) {
-      this.scene.environment.dispose();
-      this.scene.environment = null;
     }
     this.renderer.dispose();
   }

@@ -13,10 +13,26 @@ export class SoundEngine {
   private lastWingActive = false;
 
   private readonly onVisibilityChange = () => {
-    if (!this.ctx || !this.wingGain) return;
+    if (!this.ctx) return;
     if (document.hidden) {
-      this.wingGain.gain.setTargetAtTime(0.0, this.ctx.currentTime, 0.025);
-      this.lastWingActive = false;
+      this.silence();
+      if (this.suspendTimer !== null) {
+        window.clearTimeout(this.suspendTimer);
+        this.suspendTimer = null;
+      }
+      const ctxRef = this.ctx;
+      this.suspendTimer = window.setTimeout(() => {
+        this.suspendTimer = null;
+        if (document.hidden && ctxRef.state === 'running') {
+          ctxRef.suspend().catch(() => {});
+        }
+      }, 90);
+    } else if (this.enabled && this.ctx.state === 'suspended') {
+      if (this.suspendTimer !== null) {
+        window.clearTimeout(this.suspendTimer);
+        this.suspendTimer = null;
+      }
+      this.ctx.resume().catch(() => {});
     }
   };
 
@@ -50,8 +66,17 @@ export class SoundEngine {
       }
       return buf;
     };
-    this.clickLightBuf = makeBuf(0.014);
-    this.clickHeavyBuf = makeBuf(0.024);
+    this.clickLightBuf = makeBuf(0.016);
+    this.clickHeavyBuf = makeBuf(0.026);
+  }
+
+  /** Immediately silence continuous wingbeat hum (used on WS disconnect / stale telemetry / tab hide). */
+  public silence(): void {
+    if (this.ctx && this.wingGain) {
+      this.wingGain.gain.setTargetAtTime(0.0, this.ctx.currentTime, 0.025);
+    }
+    this.lastWingActive = false;
+    this.lastWingFreq = 0;
   }
 
   public setEnabled(on: boolean): void {
@@ -61,18 +86,23 @@ export class SoundEngine {
       this.suspendTimer = null;
     }
     if (on) {
-      const ctx = this.ensureContext(true);
+      const ctx = this.ensureContext(false);
       if (ctx) {
-        this.startWingHum();
-        this.lastWingFreq = -1;
-        this.lastWingActive = false;
-        this.click(true);
+        const activate = () => {
+          if (!this.enabled) return;
+          this.startWingHum();
+          this.lastWingFreq = -1;
+          this.lastWingActive = false;
+          this.click(true);
+        };
+        if (ctx.state === 'suspended') {
+          ctx.resume().then(activate).catch(() => {});
+        } else {
+          activate();
+        }
       }
     } else if (this.ctx) {
-      if (this.wingGain) {
-        this.wingGain.gain.setTargetAtTime(0.0, this.ctx.currentTime, 0.025);
-      }
-      this.lastWingActive = false;
+      this.silence();
       const ctxRef = this.ctx;
       this.suspendTimer = window.setTimeout(() => {
         this.suspendTimer = null;
@@ -217,6 +247,10 @@ export class SoundEngine {
       document.removeEventListener('visibilitychange', this.onVisibilityChange);
     }
     try {
+      if (this.ctx && this.wingGain) {
+        this.wingGain.gain.cancelScheduledValues(this.ctx.currentTime);
+        this.wingGain.gain.setValueAtTime(0.0, this.ctx.currentTime);
+      }
       this.wingOsc?.stop();
       this.wingLfo?.stop();
       void this.ctx?.close();

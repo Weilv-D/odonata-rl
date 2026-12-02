@@ -44,7 +44,7 @@ const TASK_ZH: Record<number, string> = {
 
 const RC_MODE_ZH: Record<RCFlightSubMode, string> = {
   pos_hold: '定点悬停',
-  stabilize: '增稳自稳',
+  stabilize: '增稳姿态',
   glide: '无动力滑翔',
 };
 
@@ -86,7 +86,9 @@ export class ViewportHud {
   private vpWpTipTxt!: HTMLElement;
   private vpAnnuncRail!: HTMLElement;
   private vpToast!: HTMLElement;
+  private vpOfflineBanner!: HTMLElement;
   private vpEventCard!: HTMLElement;
+  private dismissedEventSig = '';
   private vpInstruments!: HTMLElement;
   private vpRadarRng!: HTMLButtonElement;
   private vpInstSize!: HTMLButtonElement;
@@ -174,6 +176,12 @@ export class ViewportHud {
       <!-- Non-intrusive Action Feedback Toast -->
       <div class="vp-toast" id="vp-toast" hidden></div>
 
+      <!-- Prominent Telemetry Offline / Reconnecting Banner -->
+      <div class="vp-offline-banner" id="vp-offline-banner" hidden>
+        <span class="tip-dot danger"></span>
+        <span>测控链路已断开，正在自动重连仿真后端...</span>
+      </div>
+
       <!-- Contextual Crash / Timed Benchmark Scorecard Overlay -->
       <div class="vp-event-card" id="vp-event-card" hidden></div>
 
@@ -225,7 +233,7 @@ export class ViewportHud {
                 <line x1="8" y1="50" x2="92" y2="50" class="g-axis"/>
                 <line x1="50" y1="50" x2="50" y2="50" class="g-vec" id="rc-vec-l"/>
               </svg>
-              <span class="g-key top" data-rc-key="KeyR,ShiftLeft,PageUp">R ↑</span>
+              <span class="g-key top" data-rc-key="KeyR,ShiftLeft,ShiftRight,PageUp">R ↑</span>
               <span class="g-key bot" data-rc-key="KeyF,KeyC,PageDown">F ↓</span>
               <span class="g-key lft" data-rc-key="KeyQ">Q ↺</span>
               <span class="g-key rgt" data-rc-key="KeyE">E ↻</span>
@@ -351,6 +359,7 @@ export class ViewportHud {
     this.vpWpTipTxt = this.q('#vp-wp-tip-txt');
     this.vpAnnuncRail = this.q('#vp-annunc-rail');
     this.vpToast = this.q('#vp-toast');
+    this.vpOfflineBanner = this.q('#vp-offline-banner');
     this.vpEventCard = this.q('#vp-event-card');
     this.vpInstruments = this.q('#vp-instruments');
     this.vpRadarRng = this.q<HTMLButtonElement>('#vp-radar-rng');
@@ -468,15 +477,16 @@ export class ViewportHud {
     this.rcSafetyFix.addEventListener('click', () => {
       const f = this.store.activeFrame;
       const wasKilled = f?.rc.arm_state === 'kill';
+      const wasRth = f?.rc.arm_state === 'rth';
       const needsTakeoff = f?.flight_phase === 'IDLE' || f?.flight_phase === 'CRASHED';
-      if (wasKilled) {
+      if (wasKilled || wasRth) {
         this.rcCockpit.setArmState('armed');
       }
       if (needsTakeoff) {
         this.cb.onFlightAction('takeoff');
       }
       this.store.showToast(
-        needsTakeoff ? (wasKilled ? '已解锁并执行起飞' : '已执行自动起飞') : '已解锁电机，可推杆飞行',
+        needsTakeoff ? (wasKilled ? '已解锁并执行起飞' : '已执行自动起飞') : (wasRth ? '已退出返航，恢复手动接管' : '已解锁电机，可推杆飞行'),
         'ok',
       );
       this.sound.click(true);
@@ -514,6 +524,12 @@ export class ViewportHud {
       const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-ev-act]');
       if (!btn) return;
       const act = btn.dataset.evAct;
+      if (act === 'dismiss') {
+        this.dismissedEventSig = this.vpEventCard.dataset.sig ?? '';
+        this.vpEventCard.hidden = true;
+        this.sound.click();
+        return;
+      }
       if (act === 'recover_air') this.cb.onFlightAction('reset_air');
       else if (act === 'recover_gnd') this.cb.onFlightAction('takeoff');
       else if (act === 'restart_bench') this.cb.onRestartBenchmark();
@@ -548,6 +564,8 @@ export class ViewportHud {
   }
 
   public syncUi(): void {
+    this.vpOfflineBanner.hidden = this.store.linkStatus === 'online';
+
     setText(this.btnToggleL, this.store.leftCollapsed ? '▸' : '◂');
     this.btnToggleL.classList.toggle('collapsed', this.store.leftCollapsed);
     setText(this.btnToggleR, this.store.rightCollapsed ? '◂' : '▸');
@@ -578,7 +596,9 @@ export class ViewportHud {
     this.vpInstruments.classList.toggle('size-md', this.store.instrumentSize === 'md');
     this.vpInstruments.classList.toggle('size-lg', this.store.instrumentSize === 'lg');
     setText(this.vpInstSize, this.store.instrumentSize === 'lg' ? '标准' : '放大');
-    if (layers.instruments && instChanged) {
+    if (!layers.instruments && instChanged) {
+      this.overlay.cancelAnimations();
+    } else if (layers.instruments && instChanged) {
       window.requestAnimationFrame(() => {
         this.overlay.resize();
         const f = this.store.activeFrame;
@@ -753,15 +773,26 @@ export class ViewportHud {
         b.classList.toggle('active', match);
       });
 
-      const needsAction = f.rc.arm_state === 'kill' || f.flight_phase === 'IDLE' || f.flight_phase === 'CRASHED';
+      const needsAction =
+        f.rc.arm_state === 'kill'
+        || f.rc.arm_state === 'rth'
+        || f.rc.failsafe
+        || f.flight_phase === 'IDLE'
+        || f.flight_phase === 'CRASHED';
       this.rcSafetyBanner.hidden = !needsAction;
       if (needsAction) {
-        if (f.flight_phase === 'CRASHED') {
+        this.rcSafetyFix.hidden = f.rc.failsafe;
+        if (f.rc.failsafe) {
+          setText(this.rcSafetyTxt, 'RC 失控保护激活中，摇杆已旁路（经典底座缓降）');
+        } else if (f.flight_phase === 'CRASHED') {
           setText(this.rcSafetyTxt, '飞行器已坠机暂停，请先复飞解锁');
           setText(this.rcSafetyFix, '复飞并解锁');
         } else if (f.rc.arm_state === 'kill') {
           setText(this.rcSafetyTxt, 'CH8 处于停机锁定态，电机无输出');
           setText(this.rcSafetyFix, f.flight_phase === 'IDLE' ? '解锁并起飞' : '一键解锁');
+        } else if (f.rc.arm_state === 'rth') {
+          setText(this.rcSafetyTxt, 'CH8 自动返航接管中，摇杆输入已屏蔽');
+          setText(this.rcSafetyFix, '退出返航接管');
         } else {
           setText(this.rcSafetyTxt, '飞行器地面待命中，请先起飞再推杆');
           setText(this.rcSafetyFix, '一键起飞');
@@ -769,18 +800,20 @@ export class ViewportHud {
       }
     }
 
-    // Contextual Crash or Timed Benchmark Scorecard card
+    // Contextual Crash or Timed Benchmark Scorecard card (with dismiss support)
     const card = this.vpEventCard;
     const br = f.benchmark_result;
+    const hasReplay = this.store.recordedCount >= 2;
     if (!this.store.isReplaying && br && br.completed) {
-      const sigEv = `bench:${br.elapsed_s}:${br.survived}:${br.mean_pos_err_m}`;
-      if (card.dataset.sig !== sigEv || card.hidden) {
+      const sigEv = `bench:${br.elapsed_s}:${br.survived}:${br.mean_pos_err_m}:${hasReplay ? 1 : 0}`;
+      if (this.dismissedEventSig !== sigEv && (card.dataset.sig !== sigEv || card.hidden)) {
         card.dataset.sig = sigEv;
         card.hidden = false;
         card.innerHTML = `
           <div class="ev-hdr">
             <span class="ev-badge ${br.survived ? 'ok' : 'danger'}">${br.survived ? '评测完成 · 通过' : '评测中止 · 坠机'}</span>
             <span class="ev-sub">${escHtml(br.task_name)} · ${br.duration_s.toFixed(0)}s</span>
+            <button class="inst-mini-btn close" data-ev-act="dismiss" title="暂时关闭卡片">×</button>
           </div>
           <div class="ev-meta">${escHtml(br.policy_label)} · α_eff = ${br.alpha_rl.toFixed(2)}${br.crash_reason ? ` · ${escHtml(br.crash_reason)}` : ''}</div>
           <div class="ev-grid">
@@ -792,31 +825,35 @@ export class ViewportHud {
           <div class="ev-actions">
             <button class="action-btn accent" data-ev-act="restart_bench">再测一次</button>
             <button class="action-btn" data-ev-act="to_continuous">切回持续飞行</button>
-            ${this.store.recordedFrames.length >= 2 ? '<button class="action-btn" data-ev-act="replay">查看回放</button>' : ''}
+            ${hasReplay ? '<button class="action-btn" data-ev-act="replay">查看回放</button>' : ''}
           </div>
         `;
       }
     } else if (!this.store.isReplaying && f.flight_phase === 'CRASHED') {
-      const sigEv = `crash:${f.crash_reason}:${this.store.recordedFrames.length >= 2 ? 1 : 0}`;
-      if (card.dataset.sig !== sigEv || card.hidden) {
+      const sigEv = `crash:${f.crash_reason}:${hasReplay ? 1 : 0}`;
+      if (this.dismissedEventSig !== sigEv && (card.dataset.sig !== sigEv || card.hidden)) {
         card.dataset.sig = sigEv;
         card.hidden = false;
         card.innerHTML = `
           <div class="ev-hdr">
             <span class="ev-badge danger">飞行器坠机暂停</span>
             <span class="ev-sub">t = ${f.t.toFixed(1)} s</span>
+            <button class="inst-mini-btn close" data-ev-act="dismiss" title="暂时关闭卡片">×</button>
           </div>
           <div class="ev-meta">${escHtml(f.crash_reason || '检测到严重姿态失控或触地冲击')}</div>
           <div class="ev-actions">
             <button class="action-btn accent" data-ev-act="recover_air">空中复飞</button>
             <button class="action-btn" data-ev-act="recover_gnd">地面重新起飞</button>
-            ${this.store.recordedFrames.length >= 2 ? '<button class="action-btn" data-ev-act="replay">查看回放</button>' : ''}
+            ${hasReplay ? '<button class="action-btn" data-ev-act="replay">查看回放</button>' : ''}
           </div>
         `;
       }
-    } else if (!card.hidden) {
-      card.hidden = true;
-      card.dataset.sig = '';
+    } else {
+      if (!card.hidden) {
+        card.hidden = true;
+        card.dataset.sig = '';
+      }
+      this.dismissedEventSig = '';
     }
   }
 }

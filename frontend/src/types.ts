@@ -131,6 +131,7 @@ export interface AeroTelemetry {
   airspeed_mps: number;
   max_aoa_deg: number;
   stall_ratio: number;
+  wing_stalled?: [boolean, boolean, boolean, boolean];
   wake_dw_mps: number;
   pos_err_m: number;
   weight_N: number;
@@ -265,6 +266,8 @@ export interface UVLMSweepPoint {
   induced_power_factor: number;
 }
 
+export type MetricRecord = Record<string, number | [number, number] | string | boolean | null>;
+
 export interface ExperimentsSummary {
   uvlm: {
     calibrated_params: Record<string, number>;
@@ -280,10 +283,13 @@ export interface ExperimentsSummary {
     gpu_name?: string;
     encoder_type?: string;
     history_len?: number;
-    classical_base?: Record<string, Record<string, number>>;
-    asymmetric_residual?: Record<string, Record<string, number>>;
-    aggregated_results?: Record<string, Record<string, Record<string, number>>>;
+    classical_base?: Record<string, MetricRecord>;
+    asymmetric_residual?: Record<string, MetricRecord>;
+    aggregated_results?: Record<string, Record<string, MetricRecord>>;
   } | null;
+  ablation_matrix?: Record<string, unknown> | null;
+  ood_summary?: Record<string, unknown> | null;
+  flagship_selection?: Record<string, unknown> | null;
 }
 
 export interface VisualLayerState {

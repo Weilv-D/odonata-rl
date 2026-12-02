@@ -52,6 +52,8 @@ function applyDeadzone(v: number, dz = 0.08): number {
  */
 export class RCCockpit {
   public active = false;
+  /** When true (e.g. help modal / replay / paused in RC mode), suppress 30Hz stick driving and send low-rate rc_heartbeat only. */
+  public heartbeatOnly = false;
   public flightMode: RCFlightSubMode = 'pos_hold';
   public alphaSwitch = 1.0; // 0.0 / 0.5 / 1.0
   public dphiDeg = 90.0;
@@ -61,6 +63,16 @@ export class RCCockpit {
   private vYaw = 0.0;
   private vPitch = 0.0;
   private vRoll = 0.0;
+
+  // Track last sent stick axes so switch toggles (CH6/CH7/CH8) don't zero active keyboard/gamepad input
+  private lastSentRoll = 0.0;
+  private lastSentPitch = 0.0;
+  private lastSentThrottle = 0.5;
+  private lastSentYaw = 0.0;
+  private lastSentSource: 'keyboard' | 'virtual' | 'gamepad' = 'virtual';
+  private lastTelemetryArm: RCArmState | null = null;
+  private lastGamepadThrottle = 0.5;
+  private heartbeatDivider = 0;
 
   // Smoothed keyboard stick state for fluid flight control
   private kRollCur = 0.0;
@@ -76,6 +88,8 @@ export class RCCockpit {
   private rightDragging = false;
   private onEmit: (payload: RCInputPayload) => void;
   private onGamepadStatus: (name: string | null) => void;
+  private onHeartbeat?: () => void;
+  private stickCleanups: (() => void)[] = [];
 
   private refs: RCStickVisualRefs | null = null;
   private cachedLeftMaxTravel = 52;
@@ -101,12 +115,14 @@ export class RCCockpit {
   constructor(
     onEmit: (payload: RCInputPayload) => void,
     onGamepadStatus: (name: string | null) => void,
+    onHeartbeat?: () => void,
   ) {
     this.onEmit = onEmit;
     this.onGamepadStatus = onGamepadStatus;
+    this.onHeartbeat = onHeartbeat;
 
     this.onKeyDown = (e: KeyboardEvent) => {
-      if (!this.active) return;
+      if (!this.active || this.heartbeatOnly) return;
       if (
         e.target instanceof HTMLInputElement
         || e.target instanceof HTMLTextAreaElement
@@ -131,6 +147,7 @@ export class RCCockpit {
     };
     this.onBlur = () => {
       this.clearKeyboardState();
+      this.resetVirtualDrag(true);
     };
     this.onGpConn = (e: GamepadEvent) => {
       this.gamepadName = e.gamepad.id;
@@ -159,6 +176,41 @@ export class RCCockpit {
     this.syncKeyHighlights();
   }
 
+  /** Force-release any virtual stick drag (on window blur, lostpointercapture, tab hide, or deactivation). */
+  public resetVirtualDrag(emitNeutral = false): void {
+    const hadDrag = this.leftDragging || this.rightDragging || this.vRoll !== 0 || this.vPitch !== 0 || this.vYaw !== 0;
+    this.leftDragging = false;
+    this.rightDragging = false;
+    this.vRoll = 0;
+    this.vPitch = 0;
+    this.vYaw = 0;
+    if (this.flightMode === 'pos_hold') {
+      this.vThrottle = 0.5;
+    }
+    this.refs?.leftWell.classList.remove('dragging');
+    this.refs?.rightWell.classList.remove('dragging');
+    this.renderKnobs(this.vRoll, this.vPitch, this.vThrottle, this.vYaw, true);
+    if (emitNeutral && hadDrag && this.active) {
+      this.lastSentRoll = 0;
+      this.lastSentPitch = 0;
+      this.lastSentYaw = 0;
+      this.lastSentThrottle = this.vThrottle;
+      this.lastSentSource = 'virtual';
+      this.onEmit({
+        type: 'rc_input',
+        roll: 0,
+        pitch: 0,
+        throttle: this.vThrottle,
+        yaw: 0,
+        flight_mode: this.flightMode,
+        alpha_switch: this.alphaSwitch,
+        dphi_deg: this.dphiDeg,
+        arm_state: this.armState,
+        source: 'virtual',
+      });
+    }
+  }
+
   public dispose(): void {
     window.clearInterval(this.tickTimer);
     window.removeEventListener('keydown', this.onKeyDown);
@@ -166,10 +218,24 @@ export class RCCockpit {
     window.removeEventListener('blur', this.onBlur);
     window.removeEventListener('gamepadconnected', this.onGpConn);
     window.removeEventListener('gamepaddisconnected', this.onGpDisc);
+    for (const fn of this.stickCleanups) fn();
+    this.stickCleanups = [];
+  }
+
+  /** Synchronize arm state directly from UI flight actions (takeoff / emergency_kill) so 30Hz loop never fights backend. */
+  public syncArmState(arm: RCArmState): void {
+    this.armState = arm;
+    this.lastTelemetryArm = arm;
   }
 
   public syncSwitchesFromTelemetry(rc: RCTelemetry, forceSync = false): void {
-    // Sync on external hardware link (SBUS/CRSF/HIL) OR upon entering RC mode so stale UI switches never clobber backend
+    // Always adopt backend arm_state edge transitions (e.g. emergency_kill / takeoff) so 30Hz ticks never overwrite CH8
+    if (this.lastTelemetryArm !== null && rc.arm_state !== this.lastTelemetryArm) {
+      this.armState = rc.arm_state;
+    }
+    this.lastTelemetryArm = rc.arm_state;
+
+    // Full switch sync on external hardware link (SBUS/CRSF/HIL) OR upon entering RC mode
     if (forceSync || rc.source === 'sbus' || rc.source === 'crsf' || rc.source === 'hil') {
       this.flightMode = rc.submode;
       this.alphaSwitch = rc.alpha_switch;
@@ -241,19 +307,21 @@ export class RCCockpit {
     if (!this.active) return;
     this.onEmit({
       type: 'rc_input',
-      roll: this.vRoll,
-      pitch: this.vPitch,
-      throttle: this.vThrottle,
-      yaw: this.vYaw,
+      roll: this.lastSentRoll,
+      pitch: this.lastSentPitch,
+      throttle: this.lastSentThrottle,
+      yaw: this.lastSentYaw,
       flight_mode: this.flightMode,
       alpha_switch: this.alphaSwitch,
       dphi_deg: this.dphiDeg,
       arm_state: this.armState,
-      source: 'virtual',
+      source: this.lastSentSource,
     });
   }
 
   public bindVirtualSticks(refs: RCStickVisualRefs): void {
+    for (const fn of this.stickCleanups) fn();
+    this.stickCleanups = [];
     this.refs = refs;
     this.geomDirty = true;
     this.setupStickDrag(refs.leftWell, refs.leftKnob, true);
@@ -287,8 +355,8 @@ export class RCCockpit {
       this.renderKnobs(this.vRoll, this.vPitch, this.vThrottle, this.vYaw);
     };
 
-    well.addEventListener('pointerdown', (ev) => {
-      if (!this.active) return;
+    const onDown = (ev: PointerEvent) => {
+      if (!this.active || this.heartbeatOnly) return;
       ev.preventDefault();
       ev.stopPropagation();
       pointerId = ev.pointerId;
@@ -298,19 +366,22 @@ export class RCCockpit {
       else this.rightDragging = true;
       this.gamepadActive = false;
       well.classList.add('dragging');
-      well.setPointerCapture(ev.pointerId);
+      try {
+        well.setPointerCapture(ev.pointerId);
+      } catch {
+        // Ignore capture failure on synthetic pointers
+      }
       update(ev);
-    });
+    };
 
-    well.addEventListener('pointermove', (ev) => {
+    const onMove = (ev: PointerEvent) => {
       if (pointerId === ev.pointerId) {
         ev.preventDefault();
         update(ev);
       }
-    });
+    };
 
-    const end = (ev: PointerEvent) => {
-      if (pointerId !== ev.pointerId) return;
+    const releaseStick = () => {
       pointerId = null;
       cachedRect = null;
       if (isLeft) this.leftDragging = false;
@@ -326,12 +397,35 @@ export class RCCockpit {
       this.renderKnobs(this.vRoll, this.vPitch, this.vThrottle, this.vYaw, true);
     };
 
-    well.addEventListener('pointerup', end);
-    well.addEventListener('pointercancel', end);
-    well.addEventListener('dblclick', () => {
+    const onEnd = (ev: PointerEvent) => {
+      if (pointerId !== ev.pointerId) return;
+      releaseStick();
+    };
+
+    const onLostCapture = () => {
+      if (pointerId !== null) releaseStick();
+    };
+
+    const onDblClick = () => {
       if (isLeft) this.centerThrottle();
-    });
+    };
+
+    well.addEventListener('pointerdown', onDown);
+    well.addEventListener('pointermove', onMove);
+    well.addEventListener('pointerup', onEnd);
+    well.addEventListener('pointercancel', onEnd);
+    well.addEventListener('lostpointercapture', onLostCapture);
+    well.addEventListener('dblclick', onDblClick);
     knob.style.touchAction = 'none';
+
+    this.stickCleanups.push(() => {
+      well.removeEventListener('pointerdown', onDown);
+      well.removeEventListener('pointermove', onMove);
+      well.removeEventListener('pointerup', onEnd);
+      well.removeEventListener('pointercancel', onEnd);
+      well.removeEventListener('lostpointercapture', onLostCapture);
+      well.removeEventListener('dblclick', onDblClick);
+    });
   }
 
   private syncKeyHighlights(): void {
@@ -436,14 +530,18 @@ export class RCCockpit {
       } else if (this.gamepadActive) {
         this.gamepadIdleTicks += 1;
         if (this.gamepadIdleTicks > 45) {
+          // Hand off last gamepad throttle smoothly to virtual throttle (no sudden 1.5s altitude jump)
+          this.vThrottle = this.flightMode === 'pos_hold' ? 0.5 : this.lastGamepadThrottle;
           this.gamepadActive = false;
         }
       }
       if (this.gamepadActive && !this.leftDragging && !this.rightDragging) {
+        const thr = Math.max(0, Math.min(1, (ly + 1) * 0.5));
+        this.lastGamepadThrottle = thr;
         return {
           roll: rx,
           pitch: ry,
-          throttle: Math.max(0, Math.min(1, (ly + 1) * 0.5)),
+          throttle: thr,
           yaw: -lx,
         };
       }
@@ -456,10 +554,26 @@ export class RCCockpit {
       if (this.wasActive) {
         this.wasActive = false;
         this.clearKeyboardState();
+        this.resetVirtualDrag(false);
       }
       return;
     }
     this.wasActive = true;
+
+    // When modal/replay/pause suppresses stick driving in RC mode, keep link alive via 5 Hz heartbeat without 30 Hz spam
+    if (this.heartbeatOnly) {
+      if (this.leftDragging || this.rightDragging) {
+        this.resetVirtualDrag(true);
+      }
+      if (this.keys.size > 0) {
+        this.clearKeyboardState();
+      }
+      this.heartbeatDivider = (this.heartbeatDivider + 1) % 6;
+      if (this.heartbeatDivider === 0) {
+        this.onHeartbeat?.();
+      }
+      return;
+    }
 
     const gp = this.pollGamepad();
     let roll = this.vRoll;
@@ -479,7 +593,10 @@ export class RCCockpit {
     if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) { tRoll -= 1; kbUsed = true; }
     if (this.keys.has('KeyQ')) { tYaw += 1; kbUsed = true; }
     if (this.keys.has('KeyE')) { tYaw -= 1; kbUsed = true; }
-    if (this.keys.has('KeyR') || this.keys.has('ShiftLeft') || this.keys.has('PageUp')) { tThr += 1; kbUsed = true; }
+    if (this.keys.has('KeyR') || this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || this.keys.has('PageUp')) {
+      tThr += 1;
+      kbUsed = true;
+    }
     // Never bind ControlLeft (prevents Ctrl+W closing browser tab or Ctrl+R reloading!)
     if (this.keys.has('KeyF') || this.keys.has('KeyC') || this.keys.has('PageDown')) { tThr -= 1; kbUsed = true; }
 
@@ -494,27 +611,29 @@ export class RCCockpit {
     this.kYawCur = ramp(this.kYawCur, tYaw * 0.85);
     this.kThrCur = ramp(this.kThrCur, tThr * 0.42);
 
-    const kbActiveNow =
-      kbUsed
-      || Math.abs(this.kRollCur) > 0.01
-      || Math.abs(this.kPitchCur) > 0.01
-      || Math.abs(this.kYawCur) > 0.01
-      || Math.abs(this.kThrCur) > 0.01;
+    const kbRightActive = Math.abs(this.kRollCur) > 0.01 || Math.abs(this.kPitchCur) > 0.01 || tRoll !== 0 || tPitch !== 0;
+    const kbLeftActive = Math.abs(this.kYawCur) > 0.01 || Math.abs(this.kThrCur) > 0.01 || tYaw !== 0 || tThr !== 0;
+    const kbActiveNow = kbUsed || kbRightActive || kbLeftActive;
 
-    if (kbActiveNow && !this.leftDragging && !this.rightDragging) {
+    // Decoupled per-stick blending: dragging one virtual gimbal still lets keyboard drive the other stick!
+    if (kbActiveNow && (!this.leftDragging || !this.rightDragging)) {
       this.gamepadActive = false;
-      roll = this.kRollCur;
-      pitch = this.kPitchCur;
-      yaw = this.kYawCur;
-      if (this.flightMode === 'pos_hold') {
-        throttle = Math.max(0, Math.min(1, 0.5 + this.kThrCur));
-      } else {
-        if (tThr !== 0) {
-          this.vThrottle = Math.max(0, Math.min(1, this.vThrottle + tThr * 0.022));
-        }
-        throttle = this.vThrottle;
+      if (!this.rightDragging) {
+        roll = this.kRollCur;
+        pitch = this.kPitchCur;
       }
-      source = 'keyboard';
+      if (!this.leftDragging) {
+        yaw = this.kYawCur;
+        if (this.flightMode === 'pos_hold') {
+          throttle = Math.max(0, Math.min(1, 0.5 + this.kThrCur));
+        } else {
+          if (tThr !== 0) {
+            this.vThrottle = Math.max(0, Math.min(1, this.vThrottle + tThr * 0.022));
+          }
+          throttle = this.vThrottle;
+        }
+      }
+      source = (this.leftDragging || this.rightDragging) ? 'virtual' : 'keyboard';
     } else if (gp) {
       roll = gp.roll;
       pitch = gp.pitch;
@@ -522,6 +641,12 @@ export class RCCockpit {
       yaw = gp.yaw;
       source = 'gamepad';
     }
+
+    this.lastSentRoll = roll;
+    this.lastSentPitch = pitch;
+    this.lastSentThrottle = throttle;
+    this.lastSentYaw = yaw;
+    this.lastSentSource = source;
 
     this.renderKnobs(roll, pitch, throttle, yaw);
     this.onEmit({

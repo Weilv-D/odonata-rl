@@ -176,6 +176,8 @@ class MinimumJerkTrajectory:
         v0_h = float(math.hypot(self.v0[0], self.v0[2]))
         vf_h = float(math.hypot(self.vf[0], self.vf[2]))
         dv_h = float(math.hypot(self.vf[0] - self.v0[0], self.vf[2] - self.v0[2]))
+        a0_h = float(math.hypot(self.a0[0], self.a0[2]))
+        af_h = float(math.hypot(self.af[0], self.af[2]))
 
         # Analytical lower bound from rest-to-rest minimum-jerk peak factors (1.875, 5.7735)
         t_vh = 1.875 * d_h / v_max_h
@@ -183,49 +185,60 @@ class MinimumJerkTrajectory:
         t_vy = 1.875 * abs(dy) / v_y_eff
         t_ay = math.sqrt(5.7735 * abs(dy) / a_y_eff)
         t_brake = max(v0_h, vf_h, dv_h) / max(0.75 * a_dec_h, 0.3)
-        T = max(float(min_duration), t_vh, t_ah, t_vy, t_ay, t_brake)
+        t_init = max(float(min_duration), t_vh, t_ah, t_vy, t_ay, t_brake)
+        T = t_init
+        T_max_safe = max(14.0, 6.0 * t_init)
 
         u_grid = np.linspace(0.0, 1.0, 37)
+        # Boundary-consistent dynamic ceilings: at u=0/1, v(0)=v0 and a(0)=a0 are fixed boundary
+        # conditions that cannot be reduced by stretching T. Enveloping boundary excess prevents
+        # T from diverging exponentially when entering waypoint/RTH from high cruise speed.
+        v_lim_h_u = np.maximum(v_max_h, v0_h * (1.0 - u_grid) + vf_h * u_grid)
+        v_up_lim_u = np.maximum(v_up_lim, max(0.0, float(self.v0[1])) * (1.0 - u_grid) + max(0.0, float(self.vf[1])) * u_grid)
+        v_dn_lim_u = np.maximum(v_dn_lim, max(0.0, -float(self.v0[1])) * (1.0 - u_grid) + max(0.0, -float(self.vf[1])) * u_grid)
+        a_horiz_u = np.maximum(a_horiz, a0_h * (1.0 - u_grid) + af_h * u_grid)
+        a_acc_u = np.maximum(a_acc_h, a0_h * (1.0 - u_grid) + af_h * u_grid)
+        a_dec_u = np.maximum(a_dec_h, a0_h * (1.0 - u_grid) + af_h * u_grid)
+        a_up_u = np.maximum(a_up_lim, max(0.0, float(self.a0[1])) * (1.0 - u_grid) + max(0.0, float(self.af[1])) * u_grid)
+        a_dn_u = np.maximum(a_dn_lim, max(0.0, -float(self.a0[1])) * (1.0 - u_grid) + max(0.0, -float(self.af[1])) * u_grid)
+
         coeffs = [
             _solve_quintic_1d(self.p0[i], self.v0[i], self.a0[i], self.pf[i], self.vf[i], self.af[i], T)
             for i in range(3)
         ]
         for _ in range(12):
             ts = u_grid * T
-            vx = np.array([_eval_quintic_1d(coeffs[0], float(tt))[1] for tt in ts])
-            vy = np.array([_eval_quintic_1d(coeffs[1], float(tt))[1] for tt in ts])
-            vz = np.array([_eval_quintic_1d(coeffs[2], float(tt))[1] for tt in ts])
-            ax = np.array([_eval_quintic_1d(coeffs[0], float(tt))[2] for tt in ts])
-            ay = np.array([_eval_quintic_1d(coeffs[1], float(tt))[2] for tt in ts])
-            az = np.array([_eval_quintic_1d(coeffs[2], float(tt))[2] for tt in ts])
+            t2 = ts * ts
+            t3 = t2 * ts
+            t4 = t3 * ts
+            # Vectorized quintic velocity & acceleration evaluation across all 37 grid points
+            c0x, c1x, c2x, c3x, c4x, c5x = coeffs[0]
+            c0y, c1y, c2y, c3y, c4y, c5y = coeffs[1]
+            c0z, c1z, c2z, c3z, c4z, c5z = coeffs[2]
+            vx = c1x + 2.0 * c2x * ts + 3.0 * c3x * t2 + 4.0 * c4x * t3 + 5.0 * c5x * t4
+            vy = c1y + 2.0 * c2y * ts + 3.0 * c3y * t2 + 4.0 * c4y * t3 + 5.0 * c5y * t4
+            vz = c1z + 2.0 * c2z * ts + 3.0 * c3z * t2 + 4.0 * c4z * t3 + 5.0 * c5z * t4
+            ax = 2.0 * c2x + 6.0 * c3x * ts + 12.0 * c4x * t2 + 20.0 * c5x * t3
+            ay = 2.0 * c2y + 6.0 * c3y * ts + 12.0 * c4y * t2 + 20.0 * c5y * t3
+            az = 2.0 * c2z + 6.0 * c3z * ts + 12.0 * c4z * t2 + 20.0 * c5z * t3
 
             vh = np.hypot(vx, vz)
             ah = np.hypot(ax, az)
-            # Separate tangential acceleration (>0) vs braking deceleration (<0)
             a_tan = np.where(vh > 0.15, (vx * ax + vz * az) / np.maximum(vh, 0.15), 0.0)
-            peak_acc_tan = float(np.max(np.maximum(a_tan, 0.0)))
-            peak_dec_tan = float(np.max(np.maximum(-a_tan, 0.0)))
 
-            peak_vh = float(np.max(vh))
-            peak_ah = float(np.max(ah))
-            peak_v_up = float(np.max(np.maximum(vy, 0.0)))
-            peak_v_dn = float(np.max(np.maximum(-vy, 0.0)))
-            peak_a_up = float(np.max(np.maximum(ay, 0.0)))
-            peak_a_dn = float(np.max(np.maximum(-ay, 0.0)))
+            r_vh = float(np.max(vh / v_lim_h_u))
+            r_vu = float(np.max(np.maximum(vy, 0.0) / v_up_lim_u))
+            r_vd = float(np.max(np.maximum(-vy, 0.0) / v_dn_lim_u))
+            r_ah = math.sqrt(float(np.max(ah / a_horiz_u)))
+            r_ac = math.sqrt(float(np.max(np.maximum(a_tan, 0.0) / a_acc_u)))
+            r_dc = math.sqrt(float(np.max(np.maximum(-a_tan, 0.0) / a_dec_u)))
+            r_au = math.sqrt(float(np.max(np.maximum(ay, 0.0) / a_up_u)))
+            r_ad = math.sqrt(float(np.max(np.maximum(-ay, 0.0) / a_dn_u)))
 
-            ratio = max(
-                peak_vh / v_max_h,
-                peak_v_up / v_up_lim,
-                peak_v_dn / v_dn_lim,
-                math.sqrt(peak_ah / a_horiz),
-                math.sqrt(peak_acc_tan / a_acc_h),
-                math.sqrt(peak_dec_tan / a_dec_h),
-                math.sqrt(peak_a_up / a_up_lim),
-                math.sqrt(peak_a_dn / a_dn_lim),
-            )
-            if ratio <= 1.03:
+            ratio = max(r_vh, r_vu, r_vd, r_ah, r_ac, r_dc, r_au, r_ad)
+            if ratio <= 1.03 or T >= T_max_safe:
                 break
-            T *= min(1.8, max(1.08, ratio))
+            T = min(T_max_safe, T * min(1.8, max(1.08, ratio)))
             coeffs = [
                 _solve_quintic_1d(self.p0[i], self.v0[i], self.a0[i], self.pf[i], self.vf[i], self.af[i], T)
                 for i in range(3)
@@ -387,13 +400,16 @@ class SmoothSplineTrajectory:
                 m_b = mid - np.array([nx * lat, 0.0, nz * lat], dtype=np.float64)
                 spline_wps = np.stack([w0, m_a, w1, m_b], axis=0)
                 self._wp_map = [0, 1, 1, 0]
+                self._wp_knot_indices = [0, 2]
             else:
                 spline_wps = self.waypoints
                 self._wp_map = list(range(self.n_wps))
+                self._wp_knot_indices = list(range(self.n_wps))
             self._h, self._a, self._b, self._c, self._d = _solve_periodic_cubic_spline(spline_wps)
         else:
             spline_wps = self.waypoints
             self._wp_map = list(range(self.n_wps))
+            self._wp_knot_indices = list(range(self.n_wps))
             st_vec: Optional[np.ndarray] = None
             if start_tangent is not None:
                 tv = np.asarray(start_tangent, dtype=np.float64)
@@ -456,36 +472,43 @@ class SmoothSplineTrajectory:
             lim.v_climb_max / np.maximum(t_y, 1e-4),
             np.where(t_y < -1e-4, lim.v_descent_max / np.maximum(-t_y, 1e-4), self.v_max),
         )
-        # Curvature speed cap from horizontal friction-circle radius a_horiz_max
+        # Curvature speed cap from horizontal friction-circle radius a_horiz_max + vertical curvature limit
         v_curv = np.sqrt(lim.a_horiz_max / np.maximum(kappa, 1e-4))
         v_cap = np.minimum(self.v_max, np.minimum(v_curv, v_vert))
         if self.closed:
-            v_cap = np.maximum(v_cap, 0.70)
+            # Keep only a safe numerical floor (0.20 m/s) so sharp corners strictly obey the lateral friction circle
+            v_cap = np.maximum(v_cap, 0.20)
         else:
             v_cap = np.maximum(v_cap, 0.0)
 
         v_prof = v_cap.copy()
         n_nodes = len(v_prof)
         a_horiz_sq = lim.a_horiz_max * lim.a_horiz_max
+        a_climb_lim = max(0.3, float(lim.a_climb_max))
+        a_desc_lim = max(0.3, float(lim.a_descent_max))
 
         if self.closed:
-            # 2 periodic forward passes (coupled friction-circle acceleration a_acc_max)
+            # 2 periodic forward passes (coupled friction-circle + vertical acceleration)
             for _ in range(2):
                 for k in range(n_nodes):
                     kn = (k + 1) % n_nodes
                     a_lat = (v_prof[k] * v_prof[k]) * float(kappa_xz[k])
                     a_tan_avail = math.sqrt(max(0.0, a_horiz_sq - a_lat * a_lat))
-                    a_acc_eff = min(lim.a_acc_max, a_tan_avail)
+                    ty_k = float(t_y[k])
+                    a_vert_cap = (a_climb_lim / ty_k) if ty_k > 1e-3 else ((a_desc_lim / (-ty_k)) if ty_k < -1e-3 else lim.a_acc_max)
+                    a_acc_eff = min(lim.a_acc_max, a_tan_avail, a_vert_cap)
                     v_next_max = math.sqrt(v_prof[k] * v_prof[k] + 2.0 * a_acc_eff * self._ds)
                     if v_next_max < v_prof[kn]:
                         v_prof[kn] = v_next_max
-            # 2 periodic backward passes (coupled friction-circle conservative braking a_dec_max)
+            # 2 periodic backward passes (coupled friction-circle + vertical braking)
             for _ in range(2):
                 for k in range(n_nodes - 1, -1, -1):
                     kp = (k - 1) % n_nodes
                     a_lat = (v_prof[k] * v_prof[k]) * float(kappa_xz[k])
                     a_tan_avail = math.sqrt(max(0.0, a_horiz_sq - a_lat * a_lat))
-                    a_dec_eff = min(lim.a_dec_max, a_tan_avail)
+                    ty_k = float(t_y[k])
+                    a_vert_cap = (a_desc_lim / ty_k) if ty_k > 1e-3 else ((a_climb_lim / (-ty_k)) if ty_k < -1e-3 else lim.a_dec_max)
+                    a_dec_eff = min(lim.a_dec_max, a_tan_avail, a_vert_cap)
                     v_prev_max = math.sqrt(v_prof[k] * v_prof[k] + 2.0 * a_dec_eff * self._ds)
                     if v_prev_max < v_prof[kp]:
                         v_prof[kp] = v_prev_max
@@ -498,7 +521,7 @@ class SmoothSplineTrajectory:
                 + 0.20 * np.roll(v_prof, -1)
                 + 0.10 * np.roll(v_prof, -2)
             )
-            self._v_grid = np.maximum(0.65, np.minimum(v_prof, v_sm))
+            self._v_grid = np.maximum(0.20, np.minimum(v_prof, v_sm))
 
             v_next = np.roll(self._v_grid, -1)
             dt_seg = 2.0 * self._ds / np.maximum(self._v_grid + v_next, 0.20)
@@ -615,8 +638,9 @@ class SmoothSplineTrajectory:
         return p, v, acc, wp_idx
 
     def time_for_waypoint(self, wp_index: int) -> float:
-        idx = int(wp_index) % len(self._wp_s)
-        s_target = float(self._wp_s[idx])
+        target_wp = int(wp_index) % max(1, self.n_wps)
+        knot_idx = self._wp_knot_indices[target_wp]
+        s_target = float(self._wp_s[knot_idx])
         k = int(np.clip(s_target / self._ds, 0, self._M - 1))
         return float(self._t_grid[k])
 

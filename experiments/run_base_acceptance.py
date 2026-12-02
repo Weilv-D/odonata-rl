@@ -106,6 +106,8 @@ def main() -> None:
     (OUT_DIR / "base_acceptance.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
     print(f"\nSaved {OUT_DIR / 'base_acceptance.json'}")
     print(f"ALL GATES {'PASS' if out['all_gates_pass'] else 'FAIL'}")
+    if not out["all_gates_pass"]:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

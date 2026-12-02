@@ -109,15 +109,42 @@ impl RustGruActor {
         ah2_w: Vec<f32>,
         ah2_b: Vec<f32>,
     ) -> PyResult<Self> {
-        let obs_dim = frame_dim * history_len;
-        if rms_mean.len() != obs_dim || rms_var.len() != obs_dim {
+        if frame_dim == 0 || history_len == 0 || hidden_size == 0 || latent_dim == 0 || est_dim == 0 || action_dim == 0 {
             return Err(pyo3::exceptions::PyValueError::new_err(
-                "rms_mean/rms_var length mismatch",
+                "actor dimensions must all be > 0",
             ));
         }
-        let rms_inv_std = rms_var.iter().map(|&v| 1.0 / (v + 1e-6).sqrt()).collect();
+        let obs_dim = frame_dim * history_len;
         let ah_h1 = ah0_b.len();
         let ah_h2 = ah1_b.len();
+        if ah_h1 == 0 || ah_h2 == 0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "actor_head hidden widths must be > 0",
+            ));
+        }
+        for (name, len, exp) in [
+            ("rms_mean", rms_mean.len(), obs_dim),
+            ("rms_var", rms_var.len(), obs_dim),
+            ("w_ih", w_ih.len(), 3 * hidden_size * frame_dim),
+            ("w_hh", w_hh.len(), 3 * hidden_size * hidden_size),
+            ("b_ih", b_ih.len(), 3 * hidden_size),
+            ("b_hh", b_hh.len(), 3 * hidden_size),
+            ("lp_w", lp_w.len(), latent_dim * hidden_size),
+            ("lp_b", lp_b.len(), latent_dim),
+            ("est_w", est_w.len(), est_dim * latent_dim),
+            ("est_b", est_b.len(), est_dim),
+            ("ah0_w", ah0_w.len(), ah_h1 * (frame_dim + latent_dim)),
+            ("ah1_w", ah1_w.len(), ah_h2 * ah_h1),
+            ("ah2_w", ah2_w.len(), action_dim * ah_h2),
+            ("ah2_b", ah2_b.len(), action_dim),
+        ] {
+            if len != exp {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "{name} length {len} != expected {exp}"
+                )));
+            }
+        }
+        let rms_inv_std = rms_var.iter().map(|&v| 1.0 / (v + 1e-6).sqrt()).collect();
         Ok(Self {
             frame_dim,
             history_len,

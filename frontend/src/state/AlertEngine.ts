@@ -12,7 +12,17 @@ export interface LogEntry {
   message: string;
 }
 
-export type AlertId = 'stall' | 'failsafe' | 'fault' | 'low_batt' | 'glide' | 'ground_effect' | 'thermal';
+export type AlertId =
+  | 'stall'
+  | 'failsafe'
+  | 'fault'
+  | 'low_batt'
+  | 'low_soc'
+  | 'root_overload'
+  | 'motor_overtemp'
+  | 'glide'
+  | 'ground_effect'
+  | 'thermal';
 
 export interface ActiveAlert {
   id: AlertId;
@@ -64,8 +74,21 @@ const RULES: AlertRule[] = [
     exitMsg: '气动附着恢复，失速告警解除',
     category: 'SAFETY',
     enterLevel: 'error',
-    testEnter: (f) => f.telemetry.stall_ratio > 0.22,
-    testExit: (f) => f.telemetry.stall_ratio < 0.12,
+    testEnter: (f) => f.flight_phase !== 'IDLE' && f.telemetry.stall_ratio > 0.22,
+    testExit: (f) => f.flight_phase === 'IDLE' || f.telemetry.stall_ratio < 0.12,
+  },
+  {
+    id: 'root_overload',
+    label: '翼根弯矩超载 >85%',
+    severity: 'danger',
+    onDelayMs: 150,
+    minHoldMs: 1400,
+    enterMsg: '碳纤翼根结构弯矩超过 85% 许用载荷',
+    exitMsg: '翼根结构载荷回落至安全包线 (< 72%)',
+    category: 'SAFETY',
+    enterLevel: 'error',
+    testEnter: (f) => f.flight_phase !== 'IDLE' && f.structural.root_load_pct > 85,
+    testExit: (f) => f.flight_phase === 'IDLE' || f.structural.root_load_pct < 72,
   },
   {
     id: 'fault',
@@ -90,8 +113,34 @@ const RULES: AlertRule[] = [
     exitMsg: '电池电压恢复正常包线',
     category: 'SAFETY',
     enterLevel: 'warn',
-    testEnter: (f) => f.powertrain.low_voltage,
-    testExit: (f) => !f.powertrain.low_voltage && f.powertrain.voltage_V > 7.2,
+    testEnter: (f) => !f.session?.infinite_battery && f.powertrain.low_voltage,
+    testExit: (f) => Boolean(f.session?.infinite_battery) || (!f.powertrain.low_voltage && f.powertrain.voltage_V > 7.2),
+  },
+  {
+    id: 'low_soc',
+    label: '电池余量告警 <15%',
+    severity: 'warn',
+    onDelayMs: 250,
+    minHoldMs: 2000,
+    enterMsg: '2S LiPo 剩余电量低于 15%，请准备返航降落',
+    exitMsg: '电池电量已恢复 (> 20%)',
+    category: 'SAFETY',
+    enterLevel: 'warn',
+    testEnter: (f) => !f.session?.infinite_battery && f.powertrain.soc_pct < 15,
+    testExit: (f) => Boolean(f.session?.infinite_battery) || f.powertrain.soc_pct > 20,
+  },
+  {
+    id: 'motor_overtemp',
+    label: '电机温升告警 >75°C',
+    severity: 'warn',
+    onDelayMs: 300,
+    minHoldMs: 2000,
+    enterMsg: '驱动电机绕组温度超过 75°C，请降低高频满载输出',
+    exitMsg: '驱动电机温度回落至安全区间 (< 68°C)',
+    category: 'SAFETY',
+    enterLevel: 'warn',
+    testEnter: (f) => f.powertrain.motor_temp_C > 75,
+    testExit: (f) => f.powertrain.motor_temp_C < 68,
   },
   {
     id: 'glide',
@@ -124,8 +173,8 @@ const RULES: AlertRule[] = [
     exitMsg: '离地高度抬升，退出近地增升区',
     category: 'ENV',
     enterLevel: 'info',
-    testEnter: (f) => f.physics.ground_effect_pct > 6.0,
-    testExit: (f) => f.physics.ground_effect_pct < 2.5,
+    testEnter: (f) => f.control_mode !== 'manual' && f.flight_phase !== 'IDLE' && f.physics.ground_effect_pct > 6.0,
+    testExit: (f) => f.control_mode === 'manual' || f.flight_phase === 'IDLE' || f.physics.ground_effect_pct < 2.5,
   },
   {
     id: 'thermal',
@@ -153,6 +202,7 @@ export class AlertEngine {
   private lastTaskId: number | null = null;
 
   private lastSimT: number | null = null;
+  private lastWallMs: number | null = null;
   private accumMs = 0;
 
   constructor() {
@@ -163,6 +213,7 @@ export class AlertEngine {
 
   public reset(): void {
     this.lastSimT = null;
+    this.lastWallMs = null;
     this.accumMs = 0;
     for (const r of RULES) {
       this.states.set(r.id, { active: false, pendingSince: null, activatedAt: 0 });
@@ -171,16 +222,23 @@ export class AlertEngine {
 
   public update(
     frame: SimFrame,
-    _wallNowMs: number,
+    wallNowMs: number,
     onLog: (level: LogLevel, category: LogCategory, message: string, simT: number) => void,
   ): ActiveAlert[] {
-    // Advance debounce clock in simulation time so 0.1x / 2.0x / pause behave consistently
+    // Advance debounce clock in simulation time while running; use bounded wall-clock fallback when paused
+    // so resolved alerts (e.g., resetting battery or fault while paused) expire cleanly instead of freezing.
+    const dtWallMs = this.lastWallMs !== null ? Math.max(0, Math.min(500, wallNowMs - this.lastWallMs)) : 0;
+    this.lastWallMs = wallNowMs;
+
     if (this.lastSimT !== null) {
       const dtSim = frame.t - this.lastSimT;
-      if (dtSim > 0 && dtSim < 2.0) {
-        this.accumMs += dtSim * 1000;
+      if (dtSim > 0) {
+        this.accumMs += Math.min(2.0, dtSim) * 1000;
       } else if (dtSim < -0.5) {
         this.reset();
+        this.lastWallMs = wallNowMs;
+      } else if (!frame.running) {
+        this.accumMs += dtWallMs;
       }
     }
     this.lastSimT = frame.t;
