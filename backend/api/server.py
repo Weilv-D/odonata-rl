@@ -1377,21 +1377,50 @@ class LiveDigitalTwinSession:
     def _set_rc_arm_pwm(self, state: str) -> None:
         self.rc.pwm[7] = 1000 if state == "kill" else (2000 if state == "rth" else 1500)
 
+    def _ensure_battery_ready_for_flight(self) -> None:
+        """Auto-swap depleted 2S LiPo on explicit takeoff/recovery so craft never bounces TAKEOFF->LANDING->IDLE."""
+        if self.infinite_battery:
+            return
+        sim = self.env.sim
+        soc = float(sim.batt_soc[0].item())
+        volt = float(sim.batt_voltage_v[0].item())
+        if soc <= 0.05 or volt <= 6.70:
+            self._reset_battery()
+
+    def _arm_rc_for_flight(self, *, ensure_hover_authority: bool = False) -> None:
+        """Clear RC CH8 kill/rth locks and forced failsafe on explicit takeoff/reset/abort commands."""
+        if self.rc.arm_state != "armed":
+            self._set_rc_arm_pwm("armed")
+            self._rc_prev_arm = "armed"
+        if ensure_hover_authority:
+            if self.rc.flight_submode == "glide":
+                self.rc.pwm[4] = 1000  # pos_hold: avoid 0 Hz motor cut at 0 m/s right after takeoff
+                self._rc_prev_submode = "pos_hold"
+            elif self.rc.flight_submode == "stabilize" and self.rc.throttle_unit < 0.70:
+                self.rc.pwm[2] = 1720  # ~72% hover throttle (~11.9 Hz) so stabilize handoff doesn't drop
+        self.rc.failsafe_forced = False
+        self.rc.heartbeat()
+        self._rc_prev_failsafe = False
+
     def _handle_flight_action(self, action: str) -> None:
         sim = self.env.sim
         self._state_dirty = True
         if action == "takeoff":
             was_manual = (self.control_mode == "manual")
-            # Guard against yanking an already airborne FLYING craft down to 2.0 m
+            on_ground = bool(sim.last_on_ground[0].item()) or float(sim.pos[0, 1].item()) <= 0.28
+            # Guard against yanking an already airborne FLYING craft down to 2.0 m,
+            # while still allowing takeoff when resting on the ground (e.g. RC stabilize throttle=0) or tethered.
             if (
                 not was_manual
+                and self.free_flight
                 and not self.emergency_killed
                 and self.flight_phase == "FLYING"
+                and not on_ground
             ):
                 return
+            self.free_flight = True
             if was_manual:
                 self.control_mode = "residual_rl" if (self.policy_loaded and self.alpha_rl > 1e-6) else "classical"
-                self.free_flight = True
                 self.env.task_id[0] = 0 if self.task_id == 4 else self.task_id
                 if self.task_id != 3:
                     self._clear_t3_auto_fault_if_needed()
@@ -1400,11 +1429,16 @@ class LiveDigitalTwinSession:
                 self._sync_obs_history_snapshot()
             if self.flight_phase == "CRASHED":
                 self.reset(task_id=self.task_id if self.control_mode not in ("rc", "waypoint") else None, ground_start=True, reset_battery=False)
-            if self.control_mode == "rc" and self.rc.arm_state == "kill":
-                self._set_rc_arm_pwm("armed")
-                self._rc_prev_arm = "armed"
+            self._ensure_battery_ready_for_flight()
+            if self.control_mode == "rc":
+                self._arm_rc_for_flight(ensure_hover_authority=True)
+            self._rth_planner.clear()
             self.emergency_killed = False
             self._low_batt_landing = False
+            if self.flight_phase == "IDLE" or on_ground:
+                self._reset_base_ctrl()
+                self.env.prev_res_action.zero_()
+                self._sync_obs_history_snapshot()
             self._takeoff_target_y = max(1.8, float(self.free_env["target_alt"]) if self.task_id == 4 else 2.0)
             self._land_anchor = [float(sim.pos[0, 0]), self._takeoff_target_y, float(sim.pos[0, 2])]
             _, _, y_now = quat_to_euler_yxz(sim.quat)
@@ -1429,11 +1463,16 @@ class LiveDigitalTwinSession:
                 self.running = True
                 self._ctrl_sub_idx = 0
         elif action == "reset_air" or action == "recover_crash":
+            self._ensure_battery_ready_for_flight()
+            if self.control_mode != "manual":
+                self.free_flight = True
             self.reset(
                 task_id=self.task_id if self.control_mode not in ("rc", "waypoint") else None,
                 ground_start=False,
                 reset_battery=False,
             )
+            if self.control_mode == "rc":
+                self._arm_rc_for_flight(ensure_hover_authority=True)
             self.running = True
         elif action == "reset_ground":
             self.reset(
@@ -1459,9 +1498,13 @@ class LiveDigitalTwinSession:
             self._ctrl_sub_idx = 0
         elif action == "abort_hold":
             if self.flight_phase in ("TAKEOFF", "LANDING", "RTH"):
+                self._rth_planner.clear()
                 self.flight_phase = "FLYING"
                 self._low_batt_landing = False
                 if self.control_mode == "rc":
+                    if self.rc.arm_state == "rth":
+                        self._set_rc_arm_pwm("armed")
+                        self._rc_prev_arm = "armed"
                     self._latch_rc_hold()
                 self.running = True
                 self._ctrl_sub_idx = 0
@@ -1787,22 +1830,45 @@ class LiveDigitalTwinSession:
                     self._rth_planner.clear()
                     self.flight_phase = "FLYING"
                     self._latch_rc_hold()
-            if in_rc and self.emergency_killed and self.rc.arm_state in ("armed", "rth") and prev_arm == "kill":
+            if in_rc and prev_arm == "kill" and self.rc.arm_state in ("armed", "rth"):
                 self.emergency_killed = False
                 if self.rc.arm_state == "armed":
                     if self.flight_phase == "IDLE":
                         if self.rc.flight_submode == "pos_hold":
                             self._handle_flight_action("takeoff")
                         else:
+                            self._ensure_battery_ready_for_flight()
+                            self._reset_base_ctrl()
+                            self.env.prev_res_action.zero_()
                             self.flight_phase = "FLYING"
                             self.running = True
+                            self._ctrl_sub_idx = 0
                     else:
                         # Airborne re-arm: latch current pose so aircraft does not lunge to pre-kill hold point
                         self._latch_rc_hold()
                         self.flight_phase = "FLYING"
+                        self._ctrl_sub_idx = 0
                 elif self.rc.arm_state == "rth" and self.flight_phase != "IDLE":
                     self._replan_rth_trajectory()
                     self.flight_phase = "FLYING"
+                    self._ctrl_sub_idx = 0
+            # Direct RC throttle liftoff from ground IDLE (stick / W key / gamepad) when armed & link healthy
+            if (
+                in_rc
+                and self.flight_phase == "IDLE"
+                and not self.emergency_killed
+                and self.rc.arm_state == "armed"
+                and not self.rc.is_failsafe
+            ):
+                if self.rc.flight_submode == "pos_hold" and self.rc.throttle_unit > 0.62:
+                    self._handle_flight_action("takeoff")
+                elif self.rc.flight_submode == "stabilize" and self.rc.throttle_unit > 0.56:
+                    self._ensure_battery_ready_for_flight()
+                    self._reset_base_ctrl()
+                    self.env.prev_res_action.zero_()
+                    self.flight_phase = "FLYING"
+                    self.running = True
+                    self._ctrl_sub_idx = 0
 
         elif mtype == "rc_heartbeat":
             self.rc.heartbeat()
@@ -2062,6 +2128,8 @@ class LiveDigitalTwinSession:
             if a_rc <= 1e-6:
                 return 0.0, "CLASSICAL_SELECTED"
             if self.env.base_mode == "pure_rl":
+                if self.flight_phase in ("TAKEOFF", "LANDING", "RTH"):
+                    return 0.0, "LIFECYCLE_CLASSICAL_GUARD"
                 return 1.0, "PURE_RL_ACTIVE"
             return a_rc, ""
         if self.control_mode == "classical" or self.alpha_rl <= 1e-6:
@@ -2069,6 +2137,8 @@ class LiveDigitalTwinSession:
         if self.policy is None:
             return 0.0, ("CLASSICAL_SELECTED" if self._user_selected_classical else "NO_COMPATIBLE_POLICY")
         if self.env.base_mode == "pure_rl":
+            if self.flight_phase in ("TAKEOFF", "LANDING", "RTH"):
+                return 0.0, "LIFECYCLE_CLASSICAL_GUARD"
             return 1.0, "PURE_RL_ACTIVE"
         return self.alpha_rl, ""
 
@@ -2304,7 +2374,7 @@ class LiveDigitalTwinSession:
                 use_pos_ctrl=torch.tensor([1.0], dtype=torch.float32, device=dev),
                 lookahead_pos=torch.tensor([sample.lookahead_pos], dtype=torch.float32, device=dev),
             )
-            return goal, rc_eff_alpha, False
+            return goal, (0.0 if self.env.base_mode == "pure_rl" else rc_eff_alpha), False
 
         if submode in ("stabilize", "glide"):
             self._rc_prev_submode = submode

@@ -481,7 +481,8 @@ export class ViewportHud {
       const f = this.store.activeFrame;
       const wasKilled = f?.rc.arm_state === 'kill';
       const wasRth = f?.rc.arm_state === 'rth';
-      const needsTakeoff = f?.flight_phase === 'IDLE' || f?.flight_phase === 'CRASHED';
+      const onGround = Boolean(f?.physics?.on_ground) || (f ? f.pos[1] <= 0.28 : false);
+      const needsTakeoff = f?.flight_phase === 'IDLE' || f?.flight_phase === 'CRASHED' || onGround;
       if (wasKilled || wasRth) {
         this.rcCockpit.setArmState('armed');
       }
@@ -790,9 +791,12 @@ export class ViewportHud {
         || f.flight_phase === 'CRASHED';
       this.rcSafetyBanner.hidden = !needsAction;
       if (needsAction) {
-        this.rcSafetyFix.hidden = f.rc.failsafe;
+        const isHwLink = f.rc.source === 'sbus' || f.rc.source === 'crsf' || f.rc.source === 'hil';
+        const canRecoverFailsafeIdle = f.rc.failsafe && !isHwLink && f.flight_phase === 'IDLE';
+        this.rcSafetyFix.hidden = f.rc.failsafe && !canRecoverFailsafeIdle;
         if (f.rc.failsafe) {
-          setText(this.rcSafetyTxt, 'RC 失控保护激活中，摇杆已旁路（经典底座缓降）');
+          setText(this.rcSafetyTxt, canRecoverFailsafeIdle ? '失控保护已安全着陆，可一键恢复起飞' : 'RC 失控保护激活中，摇杆已旁路（经典底座缓降）');
+          if (canRecoverFailsafeIdle) setText(this.rcSafetyFix, '解除保护并起飞');
         } else if (f.flight_phase === 'CRASHED') {
           setText(this.rcSafetyTxt, '飞行器已坠机暂停，请先复飞解锁');
           setText(this.rcSafetyFix, '复飞并解锁');
@@ -800,10 +804,10 @@ export class ViewportHud {
           setText(this.rcSafetyTxt, 'CH8 处于停机锁定态，电机无输出');
           setText(this.rcSafetyFix, f.flight_phase === 'IDLE' ? '解锁并起飞' : '一键解锁');
         } else if (f.rc.arm_state === 'rth') {
-          setText(this.rcSafetyTxt, 'CH8 自动返航接管中，摇杆输入已屏蔽');
-          setText(this.rcSafetyFix, '退出返航接管');
+          setText(this.rcSafetyTxt, f.flight_phase === 'IDLE' ? 'CH8 仍处于返航挡位，已停机待命' : 'CH8 自动返航接管中，摇杆输入已屏蔽');
+          setText(this.rcSafetyFix, f.flight_phase === 'IDLE' ? '退出返航并起飞' : '退出返航接管');
         } else {
-          setText(this.rcSafetyTxt, '飞行器地面待命中，请先起飞再推杆');
+          setText(this.rcSafetyTxt, '飞行器地面待命中，请推油门或点击一键起飞');
           setText(this.rcSafetyFix, '一键起飞');
         }
       }

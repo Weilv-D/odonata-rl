@@ -707,3 +707,159 @@ def test_ws_async_policy_hotswap_nonblocking_and_generation_safe(monkeypatch: py
             latest = ws.receive_json()
         assert latest["policy_id"] == "classical", f"Stale slow policy overwrote alpha_rl=0.0: {latest['policy_id']}"
         assert float(latest["alpha_rl"]) <= 1e-6
+
+
+def test_takeoff_and_recovery_state_machine_invariants() -> None:
+    """Comprehensive falsifiable coverage of every takeoff & recovery deadlock:
+    1) RC ground IDLE throttle stick liftoff (pos_hold & stabilize; neutral stays IDLE)
+    2) RC CH8 kill->armed without emergency_kill button exits IDLE into TAKEOFF
+    3) Depleted-battery IDLE -> takeoff auto-swaps battery instead of bouncing TAKEOFF->LANDING->IDLE
+    4) RC CH8 rth / failsafe / glide / stabilize(thr=0 on-ground) -> takeoff launches & holds cleanly
+    5) RC CH8 kill + reset_air and CH8 rth + abort_hold clear CH8 locks cleanly
+    6) Pure-RL policy uses LIFECYCLE_CLASSICAL_GUARD during TAKEOFF/LANDING/RTH and hands off cleanly to FLYING."""
+
+    def _step_until(sess: LiveDigitalTwinSession, n: int, hb: bool = False) -> dict:
+        last = {}
+        for i in range(n):
+            if hb and i % 10 == 0:
+                sess.handle_message({"type": "rc_heartbeat"})
+            last = sess.step_and_pack()
+            assert not last["crash_reason"], f"Unexpected crash at step {i}: {last['crash_reason']}"
+        return last
+
+    # 1) RC ground IDLE: neutral throttle stays IDLE; pushing throttle initiates liftoff in both pos_hold & stabilize
+    s_rc = LiveDigitalTwinSession()
+    s_rc.handle_message({"type": "set_params", "primary_mode": "rc"})
+    s_rc.handle_message({"type": "flight_action", "action": "reset_ground"})
+    s_rc.step_and_pack()
+    s_rc.handle_message({"type": "rc_input", "throttle": 0.50, "arm_state": "armed", "flight_mode": "pos_hold"})
+    assert s_rc.step_and_pack()["flight_phase"] == "IDLE"
+    s_rc.handle_message({"type": "rc_input", "throttle": 0.90, "arm_state": "armed", "flight_mode": "pos_hold"})
+    assert s_rc.flight_phase == "TAKEOFF"
+    f_ph = _step_until(s_rc, 260, hb=True)
+    assert f_ph["flight_phase"] == "FLYING" and f_ph["pos"][1] > 1.7
+
+    s_stab = LiveDigitalTwinSession()
+    s_stab.handle_message({"type": "set_params", "primary_mode": "rc"})
+    s_stab.handle_message({"type": "flight_action", "action": "reset_ground"})
+    s_stab.step_and_pack()
+    s_stab.handle_message({"type": "rc_input", "throttle": 0.90, "arm_state": "armed", "flight_mode": "stabilize"})
+    assert s_stab.flight_phase == "FLYING"
+    f_st = _step_until(s_stab, 140, hb=True)
+    assert f_st["pos"][1] > 0.45
+
+    # 2) RC CH8 kill -> armed directly on RC cockpit (emergency_killed=False) exits IDLE into TAKEOFF
+    s_ch8 = LiveDigitalTwinSession()
+    s_ch8.handle_message({"type": "set_params", "primary_mode": "rc"})
+    s_ch8.handle_message({"type": "flight_action", "action": "reset_ground"})
+    s_ch8.handle_message({"type": "rc_input", "arm_state": "kill", "flight_mode": "pos_hold"})
+    s_ch8.step_and_pack()
+    assert s_ch8.emergency_killed is False and s_ch8.flight_phase == "IDLE"
+    s_ch8.handle_message({"type": "rc_input", "arm_state": "armed", "flight_mode": "pos_hold"})
+    assert s_ch8.flight_phase == "TAKEOFF"
+    f_ch8 = _step_until(s_ch8, 260, hb=True)
+    assert f_ch8["flight_phase"] == "FLYING" and f_ch8["pos"][1] > 1.7
+
+    # 3) Depleted battery IDLE -> takeoff auto-swaps battery and reaches FLYING
+    s_bat = LiveDigitalTwinSession()
+    s_bat.handle_message({"type": "flight_action", "action": "reset_ground"})
+    cap = float(s_bat.env.sim.batt_cap_mah)
+    s_bat.env.sim.batt_mah_used[0] = 0.99 * cap
+    s_bat.env.sim.batt_soc[0] = 0.01
+    s_bat.env.sim.batt_voltage_v[0] = 6.40
+    s_bat._patch_fast_sim()
+    s_bat.step_and_pack()
+    s_bat.handle_message({"type": "flight_action", "action": "takeoff"})
+    f_bat = _step_until(s_bat, 260)
+    assert f_bat["flight_phase"] == "FLYING" and f_bat["pos"][1] > 1.7
+    assert f_bat["powertrain"]["soc_pct"] > 90.0
+
+    # 4a) RC CH8=RTH + failsafe_forced in IDLE -> takeoff clears both and stays FLYING
+    s_rth = LiveDigitalTwinSession()
+    s_rth.handle_message({"type": "set_params", "primary_mode": "rc"})
+    s_rth.handle_message({"type": "flight_action", "action": "reset_ground"})
+    s_rth.handle_message({"type": "rc_input", "arm_state": "rth", "flight_mode": "pos_hold"})
+    s_rth.handle_message({"type": "trigger_failsafe", "active": True})
+    s_rth.step_and_pack()
+    s_rth.handle_message({"type": "flight_action", "action": "takeoff"})
+    assert s_rth.rc.arm_state == "armed" and s_rth.rc.is_failsafe is False
+    f_rth = _step_until(s_rth, 320, hb=True)
+    assert f_rth["flight_phase"] == "FLYING" and f_rth["pos"][1] > 1.7
+
+    # 4b) RC stabilize resting on ground (phase=FLYING, throttle=0) -> takeoff launches & holds without slamming down
+    s_gs = LiveDigitalTwinSession()
+    s_gs.handle_message({"type": "set_params", "primary_mode": "rc"})
+    s_gs.env.sim.pos[0] = torch.tensor([0.0, 0.125, 0.0])
+    s_gs.env.sim.vel[0] = torch.zeros(3)
+    s_gs.env.sim.last_on_ground[0] = True
+    s_gs._patch_fast_sim()
+    s_gs.handle_message({"type": "rc_input", "throttle": 0.0, "arm_state": "armed", "flight_mode": "stabilize"})
+    s_gs.step_and_pack()
+    s_gs.handle_message({"type": "flight_action", "action": "takeoff"})
+    assert s_gs.flight_phase == "TAKEOFF" and s_gs.rc.throttle_unit >= 0.70
+    f_gs = _step_until(s_gs, 260, hb=True)
+    assert f_gs["flight_phase"] == "FLYING" and f_gs["pos"][1] > 1.5
+
+    # 4c) RC glide IDLE -> takeoff switches CH5 to pos_hold and hovers cleanly
+    s_gl = LiveDigitalTwinSession()
+    s_gl.handle_message({"type": "set_params", "primary_mode": "rc"})
+    s_gl.handle_message({"type": "flight_action", "action": "reset_ground"})
+    s_gl.handle_message({"type": "rc_input", "arm_state": "armed", "flight_mode": "glide"})
+    s_gl.step_and_pack()
+    s_gl.handle_message({"type": "flight_action", "action": "takeoff"})
+    assert s_gl.rc.flight_submode == "pos_hold"
+    f_gl = _step_until(s_gl, 260, hb=True)
+    assert f_gl["flight_phase"] == "FLYING" and f_gl["pos"][1] > 1.7
+
+    # 5) RC CH8=KILL + reset_air stays airborne; CH8=RTH + abort_hold clears RTH and holds FLYING
+    s_ra = LiveDigitalTwinSession()
+    s_ra.handle_message({"type": "set_params", "primary_mode": "rc"})
+    s_ra.handle_message({"type": "rc_input", "arm_state": "kill", "flight_mode": "pos_hold"})
+    s_ra.step_and_pack()
+    s_ra.handle_message({"type": "flight_action", "action": "reset_air"})
+    assert s_ra.rc.arm_state == "armed"
+    f_ra = _step_until(s_ra, 120, hb=True)
+    assert f_ra["flight_phase"] == "FLYING" and f_ra["pos"][1] > 1.7
+
+    s_ra.handle_message({"type": "rc_input", "arm_state": "rth", "flight_mode": "pos_hold"})
+    s_ra.handle_message({"type": "flight_action", "action": "rth"})
+    s_ra.step_and_pack()
+    s_ra.handle_message({"type": "flight_action", "action": "abort_hold"})
+    assert s_ra.rc.arm_state == "armed" and s_ra.flight_phase == "FLYING"
+
+    # 6) Non-manual free_flight=False -> takeoff restores free_flight=True; pure_rl uses classical guard during TAKEOFF
+    s_ff = LiveDigitalTwinSession()
+    s_ff.handle_message({"type": "set_params", "control_mode": "classical", "free_flight": False})
+    s_ff.handle_message({"type": "flight_action", "action": "takeoff"})
+    assert s_ff.free_flight is True and s_ff.flight_phase == "TAKEOFF"
+
+    from backend.rl.ppo import AsymmetricResidualActorCritic
+
+    s_prl = LiveDigitalTwinSession()
+    s_prl.policy = AsymmetricResidualActorCritic(
+        actor_obs_dim=41 * 20,
+        critic_obs_dim=41 + 14,
+        action_dim=8,
+        frame_dim=41,
+        history_len=20,
+        encoder_type="gru",
+        base_mode="pure_rl",
+    )
+    s_prl._fast_actor = None
+    s_prl.policy_loaded = True
+    s_prl.env.base_mode = "pure_rl"
+    s_prl.control_mode = "residual_rl"
+    s_prl.handle_message({"type": "reset", "task_id": 0, "ground_start": True})
+    s_prl.step_and_pack()
+    s_prl.handle_message({"type": "flight_action", "action": "takeoff"})
+    f_prl_to = s_prl.step_and_pack()
+    assert f_prl_to["flight_phase"] == "TAKEOFF"
+    assert f_prl_to["alpha_override_reason"] == "LIFECYCLE_CLASSICAL_GUARD"
+    assert f_prl_to["alpha_rl"] == 0.0
+    for _ in range(260):
+        f_prl = s_prl.step_and_pack()
+        if f_prl["flight_phase"] == "FLYING":
+            break
+    assert f_prl["flight_phase"] == "FLYING"
+    assert f_prl["alpha_override_reason"] == "PURE_RL_ACTIVE"
+    assert f_prl["alpha_rl"] == 1.0

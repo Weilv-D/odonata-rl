@@ -40,6 +40,7 @@ const OVERRIDE_ZH: Record<string, string> = {
   NO_COMPATIBLE_POLICY: '无兼容 RL 权重（经典运行）',
   CLASSICAL_SELECTED: '经典底座模式',
   PURE_RL_ACTIVE: '纯 RL 端到端控制 (α=1.0)',
+  LIFECYCLE_CLASSICAL_GUARD: '起降/返航经典保护',
 };
 
 const WING_LABELS = ['FL 前左', 'FR 前右', 'HL 后左', 'HR 后右'];
@@ -698,8 +699,8 @@ export class LeftDock {
         }
         if (act === 'emergency_kill') {
           this.rcCockpit.syncArmState('kill');
-        } else if (act === 'takeoff' && this.rcCockpit.armState === 'kill') {
-          this.rcCockpit.syncArmState('armed');
+        } else if (act === 'takeoff' || act === 'reset_air' || act === 'recover_crash') {
+          this.rcCockpit.prepareForTakeoff();
         }
         this.client.sendFlightAction(act);
         this.store.addLog(act === 'emergency_kill' ? 'warn' : 'info', act === 'emergency_kill' ? 'SAFETY' : 'CTRL', `执行飞行动作: ${btn.textContent}`);
@@ -709,6 +710,9 @@ export class LeftDock {
     });
     this.q('#ld-abort-hold').addEventListener('click', () => {
       if (!this.client.isOnline || this.store.isReplaying) return;
+      if (this.rcCockpit.armState === 'rth') {
+        this.rcCockpit.syncArmState('armed');
+      }
       this.client.sendFlightAction('abort_hold');
       this.store.addLog('info', 'CTRL', '已中止起降/返航并切回空中悬停接管');
       this.store.showToast('已中止起降/返航，恢复空中飞行', 'ok');
@@ -1292,9 +1296,10 @@ export class LeftDock {
           b.classList.toggle('active', f.alpha_override_reason === 'EMERGENCY_KILL');
           return;
         }
+        const onGround = Boolean(f.physics?.on_ground) || f.pos[1] <= 0.28;
         const isPrimary =
-          ((phase === 'IDLE' || phase === 'CRASHED') && (act === 'takeoff' || act === 'reset_air'))
-          || (phase === 'FLYING' && (act === 'land' || act === 'rth'));
+          ((phase === 'IDLE' || phase === 'CRASHED' || (phase === 'FLYING' && onGround)) && (act === 'takeoff' || act === 'reset_air'))
+          || (phase === 'FLYING' && !onGround && (act === 'land' || act === 'rth'));
         const isActivePhase =
           (phase === 'TAKEOFF' && act === 'takeoff')
           || (phase === 'LANDING' && act === 'land')

@@ -225,6 +225,21 @@ export class RCCockpit {
     this.lastTelemetryArm = arm;
   }
 
+  /** Align virtual RC switches & throttle before explicit takeoff/air-reset so 30Hz ticks never fight backend handoff. */
+  public prepareForTakeoff(): void {
+    if (this.armState !== 'armed') {
+      this.syncArmState('armed');
+    }
+    if (this.flightMode === 'glide') {
+      this.flightMode = 'pos_hold';
+      this.vThrottle = 0.5;
+      this.renderKnobs(this.vRoll, this.vPitch, this.vThrottle, this.vYaw, true);
+    } else if (this.flightMode === 'stabilize' && this.vThrottle < 0.70) {
+      this.vThrottle = 0.72;
+      this.renderKnobs(this.vRoll, this.vPitch, this.vThrottle, this.vYaw, true);
+    }
+  }
+
   public syncSwitchesFromTelemetry(rc: RCTelemetry, forceSync = false): void {
     // Always adopt backend arm_state edge transitions (e.g. emergency_kill / takeoff) so 30Hz ticks never overwrite CH8
     if (this.lastTelemetryArm !== null && rc.arm_state !== this.lastTelemetryArm) {

@@ -306,7 +306,9 @@ function bootstrap(): void {
       }
       if (action === 'emergency_kill') {
         rcCockpit.syncArmState('kill');
-      } else if (action === 'takeoff' && rcCockpit.armState === 'kill') {
+      } else if (action === 'takeoff' || action === 'reset_air' || action === 'recover_crash') {
+        rcCockpit.prepareForTakeoff();
+      } else if (action === 'abort_hold' && rcCockpit.armState === 'rth') {
         rcCockpit.syncArmState('armed');
       }
       client.sendFlightAction(action);

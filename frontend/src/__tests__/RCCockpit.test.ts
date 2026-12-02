@@ -211,4 +211,29 @@ describe('RCCockpit', () => {
       rangeInput.remove();
     }
   });
+
+  it('prepareForTakeoff clears kill/rth locks, exits glide to pos_hold, and raises low stabilize throttle to hover authority', () => {
+    const emitted: RCInputPayload[] = [];
+    const rc = createCockpit((p) => emitted.push(p));
+    rc.active = true;
+
+    // From CH8=rth + glide -> prepareForTakeoff arms CH8 and switches to pos_hold
+    rc.setArmState('rth');
+    rc.setFlightMode('glide');
+    rc.prepareForTakeoff();
+    expect(rc.armState).toBe('armed');
+    expect(rc.flightMode).toBe('pos_hold');
+
+    // From CH8=kill + stabilize with low throttle (50% < 70%) -> arms CH8 and lifts virtual throttle to 72%
+    rc.setArmState('kill');
+    rc.setFlightMode('stabilize');
+    emitted.length = 0;
+    rc.prepareForTakeoff();
+    expect(rc.armState).toBe('armed');
+    expect(rc.flightMode).toBe('stabilize');
+    vi.advanceTimersByTime(66);
+    expect(emitted.length).toBeGreaterThan(0);
+    expect(emitted[emitted.length - 1].arm_state).toBe('armed');
+    expect(emitted[emitted.length - 1].throttle).toBeGreaterThanOrEqual(0.70);
+  });
 });
